@@ -151,12 +151,16 @@ export function TabPricesParts({
     setSyncing(true);
     try {
       const res = await adminFetch('/api/admin/prices/sync', { method: 'POST' });
-      const data = await res.json();
+      const data = await res.json().catch(() => ({}));
       await onSaved();
-      onToast(
-        data.result?.success === false ? 'error' : 'success',
-        data.result?.message || 'Sincronização executada.'
-      );
+      if (!res.ok || data.result?.success === false) {
+        onToast(
+          'error',
+          data.result?.message || data.error || `Falha na sincronização (HTTP ${res.status}).`
+        );
+        return;
+      }
+      onToast('success', data.result?.message || 'Sincronização executada.');
     } catch {
       onToast('error', 'Erro ao sincronizar preços com o MicroWork.');
     } finally {

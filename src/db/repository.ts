@@ -368,11 +368,13 @@ async function runInitialSeedIfEmpty(): Promise<void> {
             configJson: JSON.stringify({
               auto_sync_enabled: true,
               update_mode: 'auto_api',
-              endpoint_url: '',
+              endpoint_url: 'https://microworkcloud.com.br',
+              schema: 'org000485',
+              company_id: '3',
               frequency: 'weekly',
               last_sync_at: nowIso,
               last_sync_result:
-                'Catálogo inicial carregado (aguardando endpoint ERP para atualização remota)',
+                'Catálogo inicial carregado (aguardando token ERP para atualização remota)',
             }),
             secretValue: process.env.MICROWORK_TOKEN || '',
             active: 1,

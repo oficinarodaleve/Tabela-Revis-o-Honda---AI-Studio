@@ -43,7 +43,18 @@ import {
   uploadedFiles,
 } from './src/db/schema.ts';
 import { type AuthRequest, requireAuth } from './src/middleware/auth.ts';
-import { startWeeklySyncScheduler, syncMicroWorkPrices } from './src/server/microwork.ts';
+import {
+  DEFAULT_MICROWORK_BASE_URL,
+  DEFAULT_MICROWORK_COMPANY_ID,
+  DEFAULT_MICROWORK_SCHEMA,
+  normalizeBearerToken,
+  normalizeMicroWorkBaseUrl,
+  normalizeMicroWorkCompanyId,
+  normalizeMicroWorkSchema,
+  startWeeklySyncScheduler,
+  syncMicroWorkPrices,
+  testMicroWorkConnection,
+} from './src/server/microwork.ts';
 import { INITIAL_SEO_SETTINGS } from './src/server/seedData.ts';
 
 startWeeklySyncScheduler();
@@ -490,8 +501,28 @@ app.get('/api/admin/bootstrap', requireAuth, async (_req: AuthRequest, res: Resp
     ]);
 
     const mapsCfg = mapsRow ? JSON.parse(mapsRow.configJson) : { custom_api_key: '' };
-    const mwCfg = mwRow ? JSON.parse(mwRow.configJson) : {};
-    const effectiveToken = mwRow?.secretValue || process.env.MICROWORK_TOKEN || '';
+    let mwCfg: Record<string, unknown> = {};
+    if (mwRow?.configJson) {
+      try {
+        mwCfg = JSON.parse(mwRow.configJson) as Record<string, unknown>;
+      } catch {
+        mwCfg = {};
+      }
+    }
+    let normalizedMwEndpoint = DEFAULT_MICROWORK_BASE_URL;
+    try {
+      normalizedMwEndpoint = normalizeMicroWorkBaseUrl(
+        typeof mwCfg.endpoint_url === 'string' ? mwCfg.endpoint_url : DEFAULT_MICROWORK_BASE_URL
+      );
+    } catch {
+      normalizedMwEndpoint =
+        typeof mwCfg.endpoint_url === 'string' && mwCfg.endpoint_url.trim()
+          ? mwCfg.endpoint_url.trim()
+          : DEFAULT_MICROWORK_BASE_URL;
+    }
+    const effectiveToken = normalizeBearerToken(
+      mwRow?.secretValue || process.env.MICROWORK_TOKEN || ''
+    );
     const customIntegrations = customRow ? JSON.parse(customRow.configJson) : [];
 
     res.json({
@@ -511,13 +542,25 @@ app.get('/api/admin/bootstrap', requireAuth, async (_req: AuthRequest, res: Resp
         },
         microwork: {
           auto_sync_enabled: Boolean(mwCfg.auto_sync_enabled ?? true),
-          update_mode: mwCfg.update_mode || 'auto_api',
-          endpoint_url: mwCfg.endpoint_url || '',
+          update_mode: mwCfg.update_mode === 'manual' ? 'manual' : 'auto_api',
+          endpoint_url: normalizedMwEndpoint,
+          schema: normalizeMicroWorkSchema(
+            typeof mwCfg.schema === 'string' ? mwCfg.schema : DEFAULT_MICROWORK_SCHEMA
+          ),
+          company_id: normalizeMicroWorkCompanyId(
+            mwCfg.company_id as string | number | undefined
+          ),
           has_token: Boolean(effectiveToken),
           token_masked: maskSecret(effectiveToken),
-          frequency: mwCfg.frequency || 'weekly',
-          last_sync_at: mwCfg.last_sync_at || lastPriceSync,
-          last_sync_result: mwCfg.last_sync_result || 'Pronto',
+          frequency: mwCfg.frequency === 'daily' ? 'daily' : 'weekly',
+          last_sync_at:
+            typeof mwCfg.last_sync_at === 'string' && mwCfg.last_sync_at
+              ? mwCfg.last_sync_at
+              : lastPriceSync,
+          last_sync_result:
+            typeof mwCfg.last_sync_result === 'string' && mwCfg.last_sync_result
+              ? mwCfg.last_sync_result
+              : 'Pronto',
         },
         custom_integrations: customIntegrations,
         tracking_pixels: trackingPixels,
@@ -811,7 +854,20 @@ app.post('/api/admin/prices/sync', requireAuth, async (_req: AuthRequest, res: R
     res.json({ result, parts: partRows.map(formatPartRow) });
   } catch (err) {
     console.error('Error syncing prices:', err);
-    res.status(500).json({ error: 'Falha ao sincronizar preços com o ERP.' });
+    const errMsg =
+      err instanceof Error && err.message
+        ? `Falha ao sincronizar preços com o ERP MicroWork: ${err.message}`
+        : 'Falha ao sincronizar preços com o ERP MicroWork.';
+    res.status(500).json({
+      error: errMsg,
+      result: {
+        success: false,
+        timestamp: new Date().toISOString(),
+        updatedCount: 0,
+        preservedCount: 0,
+        message: errMsg,
+      },
+    });
   }
 });
 
@@ -1451,10 +1507,22 @@ app.post('/api/admin/backup/restore', requireAuth, async (req: AuthRequest, res:
             .select({ secretValue: integrations.secretValue })
             .from(integrations)
             .where(eq(integrations.key, 'microwork'));
+          let restoredEndpoint = DEFAULT_MICROWORK_BASE_URL;
+          try {
+            restoredEndpoint = normalizeMicroWorkBaseUrl(String(ints.microwork.endpoint_url || ''));
+          } catch {
+            restoredEndpoint = DEFAULT_MICROWORK_BASE_URL;
+          }
           const cfg = JSON.stringify({
             auto_sync_enabled: Boolean(ints.microwork.auto_sync_enabled),
             update_mode: ints.microwork.update_mode === 'manual' ? 'manual' : 'auto_api',
-            endpoint_url: String(ints.microwork.endpoint_url || ''),
+            endpoint_url: restoredEndpoint,
+            schema: normalizeMicroWorkSchema(
+              ints.microwork.schema == null ? undefined : String(ints.microwork.schema)
+            ),
+            company_id: normalizeMicroWorkCompanyId(
+              ints.microwork.company_id == null ? undefined : String(ints.microwork.company_id)
+            ),
             frequency: ints.microwork.frequency === 'daily' ? 'daily' : 'weekly',
             last_sync_at: String(ints.microwork.last_sync_at || nowIso),
             last_sync_result: String(ints.microwork.last_sync_result || 'Restaurado via backup'),
@@ -1832,6 +1900,8 @@ app.put('/api/admin/integrations', requireAuth, async (req: AuthRequest, res: Re
       auto_sync_enabled: boolean;
       update_mode: 'manual' | 'auto_api';
       endpoint_url: string;
+      schema?: string;
+      company_id?: string | number;
       new_token?: string;
       frequency: 'daily' | 'weekly';
     };
@@ -1924,18 +1994,43 @@ app.put('/api/admin/integrations', requireAuth, async (req: AuthRequest, res: Re
         set: { configJson: mapsCfg, active: mapsActive, updatedAt: nowIso },
       });
 
+    let normalizedBaseUrl = DEFAULT_MICROWORK_BASE_URL;
+    try {
+      normalizedBaseUrl = normalizeMicroWorkBaseUrl(microwork?.endpoint_url);
+    } catch (urlErr) {
+      res.status(400).json({
+        error:
+          urlErr instanceof Error ? urlErr.message : 'URL Base da API MicroWork inválida.',
+      });
+      return;
+    }
+
     const existingMw = await getIntegrationRow('microwork');
-    const oldMwCfg = existingMw ? JSON.parse(existingMw.configJson) : {};
+    let oldMwCfg: Record<string, unknown> = {};
+    if (existingMw?.configJson) {
+      try {
+        oldMwCfg = JSON.parse(existingMw.configJson) as Record<string, unknown>;
+      } catch {
+        oldMwCfg = {};
+      }
+    }
+    const cleanNewToken = normalizeBearerToken(microwork?.new_token);
     const nextSecret =
-      microwork?.new_token && microwork.new_token.trim().length > 0
-        ? microwork.new_token.trim()
-        : existingMw?.secretValue || '';
+      cleanNewToken.length > 0
+        ? cleanNewToken
+        : normalizeBearerToken(existingMw?.secretValue || '');
 
     const nextMwCfg = JSON.stringify({
       ...oldMwCfg,
       auto_sync_enabled: Boolean(microwork?.auto_sync_enabled),
       update_mode: microwork?.update_mode === 'manual' ? 'manual' : 'auto_api',
-      endpoint_url: microwork?.endpoint_url?.trim() || '',
+      endpoint_url: normalizedBaseUrl,
+      schema: normalizeMicroWorkSchema(
+        microwork?.schema ?? (typeof oldMwCfg.schema === 'string' ? oldMwCfg.schema : DEFAULT_MICROWORK_SCHEMA)
+      ),
+      company_id: normalizeMicroWorkCompanyId(
+        microwork?.company_id ?? (oldMwCfg.company_id as string | number | undefined) ?? DEFAULT_MICROWORK_COMPANY_ID
+      ),
       frequency: microwork?.frequency === 'daily' ? 'daily' : 'weekly',
     });
 
@@ -2069,38 +2164,48 @@ app.put('/api/admin/integrations', requireAuth, async (req: AuthRequest, res: Re
 
 app.post('/api/admin/integrations/test', requireAuth, async (req: AuthRequest, res: Response) => {
   try {
-    const { endpoint_url, new_token } = req.body as { endpoint_url?: string; new_token?: string };
+    const { endpoint_url, schema, company_id, new_token } = req.body as {
+      endpoint_url?: string;
+      schema?: string;
+      company_id?: string | number;
+      new_token?: string;
+    };
     const existingMw = await getIntegrationRow('microwork');
-    const oldCfg = existingMw ? JSON.parse(existingMw.configJson) : {};
-
-    const targetUrl = (endpoint_url || oldCfg.endpoint_url || '').trim();
-    const token = (new_token || existingMw?.secretValue || process.env.MICROWORK_TOKEN || '').trim();
-
-    if (!targetUrl) {
-      res.json({
-        ok: false,
-        message: 'Informe uma URL de endpoint do MicroWork para testar a conexão.',
-      });
-      return;
+    let oldCfg: Record<string, unknown> = {};
+    if (existingMw?.configJson) {
+      try {
+        oldCfg = JSON.parse(existingMw.configJson) as Record<string, unknown>;
+      } catch {
+        oldCfg = {};
+      }
     }
 
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 8000);
-    const headers: Record<string, string> = { Accept: 'application/json' };
-    if (token) headers.Authorization = `Bearer ${token}`;
+    const targetUrl =
+      (endpoint_url ?? (typeof oldCfg.endpoint_url === 'string' ? oldCfg.endpoint_url : '')).trim() ||
+      DEFAULT_MICROWORK_BASE_URL;
+    const schemaVal = normalizeMicroWorkSchema(
+      schema ?? (typeof oldCfg.schema === 'string' ? oldCfg.schema : DEFAULT_MICROWORK_SCHEMA)
+    );
+    const companyIdVal = normalizeMicroWorkCompanyId(
+      company_id ?? (oldCfg.company_id as string | number | undefined) ?? DEFAULT_MICROWORK_COMPANY_ID
+    );
+    const token = normalizeBearerToken(
+      new_token || existingMw?.secretValue || process.env.MICROWORK_TOKEN || ''
+    );
 
-    const resp = await fetch(targetUrl, { headers, signal: controller.signal });
-    clearTimeout(timer);
-
-    if (!resp.ok) {
-      res.json({ ok: false, message: `Endpoint respondeu com HTTP ${resp.status}.` });
-      return;
-    }
-    res.json({ ok: true, message: `Conexão OK (HTTP ${resp.status}) com o endpoint MicroWork.` });
+    const result = await testMicroWorkConnection({
+      baseUrl: targetUrl,
+      schema: schemaVal,
+      companyId: companyIdVal,
+      token,
+    });
+    res.json(result);
   } catch (err) {
     res.json({
       ok: false,
-      message: `Não foi possível conectar ao endpoint (${err instanceof Error ? err.message : 'erro de rede'}).`,
+      message: `Não foi possível testar a conexão com o MicroWork (${
+        err instanceof Error ? err.message : 'erro inesperado'
+      }).`,
     });
   }
 });

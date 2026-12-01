@@ -301,7 +301,10 @@ export function normalizeIntegrationsData(raw: unknown): IntegrationsData {
     microwork: {
       auto_sync_enabled: r.microwork?.auto_sync_enabled !== false,
       update_mode: r.microwork?.update_mode === 'manual' ? 'manual' : 'auto_api',
-      endpoint_url: String(r.microwork?.endpoint_url || ''),
+      endpoint_url:
+        String(r.microwork?.endpoint_url || '').trim() || 'https://microworkcloud.com.br',
+      schema: String(r.microwork?.schema || '').trim() || 'org000485',
+      company_id: String(r.microwork?.company_id || '').trim() || '3',
       has_token: Boolean(r.microwork?.has_token),
       token_masked: String(r.microwork?.token_masked || ''),
       frequency: r.microwork?.frequency === 'daily' ? 'daily' : 'weekly',

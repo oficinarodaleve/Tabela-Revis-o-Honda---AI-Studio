@@ -250,6 +250,8 @@ export function buildGestorBackupFiles(source: GestorExportSource): Record<strin
       auto_sync_enabled: source.integrations.microwork.auto_sync_enabled,
       update_mode: source.integrations.microwork.update_mode,
       endpoint_url: source.integrations.microwork.endpoint_url,
+      schema: source.integrations.microwork.schema,
+      company_id: source.integrations.microwork.company_id,
       has_token: source.integrations.microwork.has_token,
       token_masked: source.integrations.microwork.token_masked,
       frequency: source.integrations.microwork.frequency,

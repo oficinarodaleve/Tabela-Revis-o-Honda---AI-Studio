@@ -166,6 +166,8 @@ export interface MicroWorkConfig {
   auto_sync_enabled: boolean;
   update_mode: 'manual' | 'auto_api';
   endpoint_url: string;
+  schema: string;
+  company_id: string;
   has_token: boolean;
   token_masked: string;
   frequency: 'daily' | 'weekly';

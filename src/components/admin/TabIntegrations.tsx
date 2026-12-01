@@ -102,12 +102,25 @@ export function TabIntegrations({
   const [mapsKey, setMapsKey] = useState(integrations.google_maps.custom_api_key);
   const [showMapsKey, setShowMapsKey] = useState(false);
 
+  const DEFAULT_MW_ENDPOINT = 'https://microworkcloud.com.br';
+  const DEFAULT_MW_SCHEMA = 'org000485';
+  const DEFAULT_MW_COMPANY_ID = '3';
+
   const [mwAuto, setMwAuto] = useState(integrations.microwork.auto_sync_enabled);
   const [mwMode, setMwMode] = useState<'manual' | 'auto_api'>(
     integrations.microwork.update_mode
   );
-  const [mwEndpoint, setMwEndpoint] = useState(integrations.microwork.endpoint_url);
+  const [mwEndpoint, setMwEndpoint] = useState(
+    integrations.microwork.endpoint_url || DEFAULT_MW_ENDPOINT
+  );
+  const [mwSchema, setMwSchema] = useState(
+    integrations.microwork.schema || DEFAULT_MW_SCHEMA
+  );
+  const [mwCompanyId, setMwCompanyId] = useState(
+    integrations.microwork.company_id || DEFAULT_MW_COMPANY_ID
+  );
   const [mwNewToken, setMwNewToken] = useState('');
+  const [showMwToken, setShowMwToken] = useState(false);
   const [mwFreq, setMwFreq] = useState<'daily' | 'weekly'>(
     integrations.microwork.frequency
   );
@@ -159,7 +172,9 @@ export function TabIntegrations({
     setMapsKey(integrations.google_maps.custom_api_key);
     setMwAuto(integrations.microwork.auto_sync_enabled);
     setMwMode(integrations.microwork.update_mode);
-    setMwEndpoint(integrations.microwork.endpoint_url);
+    setMwEndpoint(integrations.microwork.endpoint_url || DEFAULT_MW_ENDPOINT);
+    setMwSchema(integrations.microwork.schema || DEFAULT_MW_SCHEMA);
+    setMwCompanyId(integrations.microwork.company_id || DEFAULT_MW_COMPANY_ID);
     setMwFreq(integrations.microwork.frequency);
     setCustomItems(integrations.custom_integrations || []);
 
@@ -240,7 +255,12 @@ export function TabIntegrations({
       mapsKey.trim() !== (integrations.google_maps.custom_api_key || '').trim() ||
       mwAuto !== integrations.microwork.auto_sync_enabled ||
       mwMode !== integrations.microwork.update_mode ||
-      mwEndpoint.trim() !== (integrations.microwork.endpoint_url || '').trim() ||
+      (mwEndpoint.trim() || DEFAULT_MW_ENDPOINT) !==
+        (integrations.microwork.endpoint_url || DEFAULT_MW_ENDPOINT).trim() ||
+      (mwSchema.trim() || DEFAULT_MW_SCHEMA) !==
+        (integrations.microwork.schema || DEFAULT_MW_SCHEMA).trim() ||
+      (mwCompanyId.trim() || DEFAULT_MW_COMPANY_ID) !==
+        (integrations.microwork.company_id || DEFAULT_MW_COMPANY_ID).trim() ||
       mwFreq !== integrations.microwork.frequency ||
       mwNewToken.trim().length > 0 ||
       JSON.stringify(customItems) !== JSON.stringify(integrations.custom_integrations || []) ||
@@ -268,6 +288,8 @@ export function TabIntegrations({
     mwAuto,
     mwMode,
     mwEndpoint,
+    mwSchema,
+    mwCompanyId,
     mwFreq,
     mwNewToken,
     customItems,
@@ -303,7 +325,9 @@ export function TabIntegrations({
     microwork: {
       auto_sync_enabled: mwAuto,
       update_mode: mwMode,
-      endpoint_url: mwEndpoint.trim(),
+      endpoint_url: mwEndpoint.trim() || DEFAULT_MW_ENDPOINT,
+      schema: mwSchema.trim() || DEFAULT_MW_SCHEMA,
+      company_id: mwCompanyId.replace(/[^\d]/g, '') || DEFAULT_MW_COMPANY_ID,
       new_token: mwNewToken.trim() || undefined,
       frequency: mwFreq,
     },
@@ -372,6 +396,8 @@ export function TabIntegrations({
     mwAuto,
     mwMode,
     mwEndpoint,
+    mwSchema,
+    mwCompanyId,
     mwNewToken,
     mwFreq,
     customItems,
@@ -420,14 +446,30 @@ export function TabIntegrations({
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          endpoint_url: mwEndpoint.trim(),
+          endpoint_url: mwEndpoint.trim() || DEFAULT_MW_ENDPOINT,
+          schema: mwSchema.trim() || DEFAULT_MW_SCHEMA,
+          company_id: mwCompanyId.replace(/[^\d]/g, '') || DEFAULT_MW_COMPANY_ID,
           new_token: mwNewToken.trim() || undefined,
         }),
       });
-      const data = await res.json();
-      setTestFeedback({ ok: Boolean(data.ok), msg: data.message });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setTestFeedback({
+          ok: false,
+          msg: data.message || data.error || `Falha ao testar conexão (HTTP ${res.status}).`,
+        });
+        return;
+      }
+      setTestFeedback({
+        ok: Boolean(data.ok),
+        msg:
+          data.message ||
+          (data.ok
+            ? 'Conexão OK com o servidor MicroWork.'
+            : `Erro HTTP ${data.status ?? res.status} ao consultar MicroWork.`),
+      });
     } catch {
-      setTestFeedback({ ok: false, msg: 'Erro ao testar conexão.' });
+      setTestFeedback({ ok: false, msg: 'Erro de rede ao testar conexão com o MicroWork.' });
     } finally {
       setTesting(false);
     }
@@ -436,15 +478,37 @@ export function TabIntegrations({
   const handleSyncNow = async () => {
     setSyncing(true);
     try {
+      if (isDirty && !trackingValidationError) {
+        const payload = buildPayload();
+        const saveRes = await adminFetch('/api/admin/integrations', {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload),
+        });
+        const saveJson = await saveRes.json().catch(() => ({}));
+        if (!saveRes.ok) {
+          throw new Error(saveJson.error || 'Erro ao salvar configurações antes da sincronização.');
+        }
+        saveGestorDraftCache('integracoes', payload);
+        if (mwNewToken.trim()) setMwNewToken('');
+      }
+
       const res = await adminFetch('/api/admin/prices/sync', { method: 'POST' });
-      const data = await res.json();
+      const data = await res.json().catch(() => ({}));
       await onSaved();
+      if (!res.ok || data.result?.success === false) {
+        onToast(
+          'error',
+          data.result?.message || data.error || `Falha na sincronização (HTTP ${res.status}).`
+        );
+        return;
+      }
+      onToast('success', data.result?.message || 'Sincronização executada.');
+    } catch (e) {
       onToast(
-        data.result?.success === false ? 'error' : 'success',
-        data.result?.message || 'Sincronização executada.'
+        'error',
+        e instanceof Error ? e.message : 'Erro ao executar sincronização com o MicroWork.'
       );
-    } catch {
-      onToast('error', 'Erro ao executar sincronização.');
     } finally {
       setSyncing(false);
     }
@@ -561,7 +625,7 @@ export function TabIntegrations({
               Preços e estoque (ERP da oficina — MicroWork)
             </h2>
             <p className="mt-0.5 text-xs text-ink-muted">
-              Atualiza os preços das peças automaticamente a partir do seu ERP sem expor o token no front-end.
+              Atualiza apenas o valor de venda (ValorBaseVenda) das peças automaticamente pelo código Honda no ERP, sem alterar estoque e sem expor o token no front-end.
             </p>
           </div>
 
@@ -607,13 +671,40 @@ export function TabIntegrations({
 
           <div className="sm:col-span-2">
             <label className="block text-xs font-semibold text-ink">
-              URL do endpoint / webhook MicroWork
+              URL Base da API MicroWork
             </label>
             <input
               type="url"
               value={mwEndpoint}
               onChange={(e) => setMwEndpoint(e.target.value)}
-              placeholder="https://api.microwork.com.br/v1/pecas/precos"
+              placeholder="https://microworkcloud.com.br"
+              className="mt-1.5 w-full rounded-xl border border-border bg-card px-3.5 py-2 font-mono text-xs text-ink focus:border-brand focus:outline-none"
+            />
+          </div>
+
+          <div>
+            <label className="block text-xs font-semibold text-ink">
+              Schema MicroWork
+            </label>
+            <input
+              type="text"
+              value={mwSchema}
+              onChange={(e) => setMwSchema(e.target.value)}
+              placeholder="org000485"
+              className="mt-1.5 w-full rounded-xl border border-border bg-card px-3.5 py-2 font-mono text-xs text-ink focus:border-brand focus:outline-none"
+            />
+          </div>
+
+          <div>
+            <label className="block text-xs font-semibold text-ink">
+              ID da Empresa
+            </label>
+            <input
+              type="text"
+              inputMode="numeric"
+              value={mwCompanyId}
+              onChange={(e) => setMwCompanyId(e.target.value.replace(/[^\d]/g, ''))}
+              placeholder="3"
               className="mt-1.5 w-full rounded-xl border border-border bg-card px-3.5 py-2 font-mono text-xs text-ink focus:border-brand focus:outline-none"
             />
           </div>
@@ -622,17 +713,30 @@ export function TabIntegrations({
             <label className="block text-xs font-semibold text-ink">
               Token / chave de autenticação (Bearer — armazenado apenas no servidor)
             </label>
-            <input
-              type="password"
-              value={mwNewToken}
-              onChange={(e) => setMwNewToken(e.target.value)}
-              placeholder={
-                integrations.microwork.has_token
-                  ? `Token salvo (${integrations.microwork.token_masked}) — digite apenas para substituir`
-                  : 'Cole aqui o Bearer token secreto do MicroWork'
-              }
-              className="mt-1.5 w-full rounded-xl border border-border bg-card px-3.5 py-2 font-mono text-xs text-ink focus:border-brand focus:outline-none"
-            />
+            <div className="mt-1.5 flex items-center gap-2">
+              <input
+                type={showMwToken ? 'text' : 'password'}
+                value={mwNewToken}
+                onChange={(e) => setMwNewToken(e.target.value)}
+                placeholder={
+                  integrations.microwork.has_token
+                    ? `Token salvo (${integrations.microwork.token_masked}) — digite apenas para substituir`
+                    : 'Cole aqui o Bearer token secreto do MicroWork'
+                }
+                className="flex-1 rounded-xl border border-border bg-card px-3.5 py-2 font-mono text-xs text-ink focus:border-brand focus:outline-none"
+              />
+              <button
+                type="button"
+                onClick={() => setShowMwToken(!showMwToken)}
+                aria-label="Mostrar ou ocultar token MicroWork"
+                className="rounded-xl border border-border bg-card p-2 text-ink-muted hover:bg-surface-neutral hover:text-ink"
+              >
+                {showMwToken ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
+              </button>
+            </div>
+            <p className="mt-1.5 text-[11px] text-ink-muted">
+              O prefixo &ldquo;Bearer &rdquo; é removido automaticamente caso seja colado junto com o token.
+            </p>
           </div>
         </div>
 

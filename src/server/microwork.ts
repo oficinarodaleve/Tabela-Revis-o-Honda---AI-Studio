@@ -1,3 +1,4 @@
+import net from 'node:net';
 import { eq } from 'drizzle-orm';
 import { db } from '../db/index.ts';
 import {
@@ -8,6 +9,11 @@ import {
 } from '../db/repository.ts';
 import { integrations, partPrices, parts } from '../db/schema.ts';
 
+export const DEFAULT_MICROWORK_BASE_URL = 'https://microworkcloud.com.br';
+export const DEFAULT_MICROWORK_SCHEMA = 'org000485';
+export const DEFAULT_MICROWORK_COMPANY_ID = '3';
+export const MICROWORK_TEST_PART_CODE = '90401';
+
 export interface SyncResult {
   success: boolean;
   timestamp: string;
@@ -16,8 +22,517 @@ export interface SyncResult {
   message: string;
 }
 
+export interface MicroWorkConnectionTestResult {
+  ok: boolean;
+  status?: number;
+  message: string;
+}
+
+interface StoredMicroWorkConfig {
+  auto_sync_enabled?: boolean;
+  update_mode?: 'manual' | 'auto_api';
+  endpoint_url?: string;
+  schema?: string;
+  company_id?: string | number;
+  frequency?: 'daily' | 'weekly';
+  last_sync_at?: string;
+  last_sync_result?: string;
+}
+
+function safeJsonParse<T>(raw: string | null | undefined, fallback: T): T {
+  if (!raw) return fallback;
+  try {
+    const parsed = JSON.parse(raw) as T;
+    return parsed ?? fallback;
+  } catch {
+    return fallback;
+  }
+}
+
+export function normalizeBearerToken(raw?: string | null): string {
+  return String(raw || '')
+    .trim()
+    .replace(/^(bearer\s+)+/i, '')
+    .trim();
+}
+
+export function normalizeMicroWorkSchema(raw?: string | null): string {
+  const cleaned = String(raw || '')
+    .trim()
+    .replace(/[\r\n]/g, '');
+  return cleaned || DEFAULT_MICROWORK_SCHEMA;
+}
+
+export function normalizeMicroWorkCompanyId(raw?: string | number | null): string {
+  const cleaned = String(raw ?? '')
+    .trim()
+    .replace(/[^\d]/g, '');
+  return cleaned || DEFAULT_MICROWORK_COMPANY_ID;
+}
+
+function isBlockedMicroWorkHost(hostname: string): boolean {
+  const lower = hostname.trim().toLowerCase().replace(/^\[|\]$/g, '');
+  if (!lower) return true;
+  if (
+    lower === 'localhost' ||
+    lower === '0.0.0.0' ||
+    lower === '::1' ||
+    lower.endsWith('.local') ||
+    lower.endsWith('.internal') ||
+    lower === 'metadata.google.internal'
+  ) {
+    return true;
+  }
+
+  const ipVersion = net.isIP(lower);
+  if (ipVersion === 4) {
+    const octets = lower.split('.').map(Number);
+    if (octets.length !== 4 || octets.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) {
+      return true;
+    }
+    const [a, b] = octets;
+    if (a === 127 || a === 10 || a === 0) return true;
+    if (a === 169 && b === 254) return true;
+    if (a === 172 && b >= 16 && b <= 31) return true;
+    if (a === 192 && b === 168) return true;
+  } else if (ipVersion === 6) {
+    if (
+      lower === '::1' ||
+      lower.startsWith('fe80:') ||
+      lower.startsWith('fc') ||
+      lower.startsWith('fd')
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function normalizeMicroWorkBaseUrl(raw?: string | null): string {
+  const trimmed = String(raw || '').trim();
+  if (!trimmed) return DEFAULT_MICROWORK_BASE_URL;
+
+  const withScheme = /^https?:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`;
+  let parsed: URL;
+  try {
+    parsed = new URL(withScheme);
+  } catch {
+    throw new Error('URL Base da API MicroWork inválida.');
+  }
+
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    throw new Error('A URL Base da API MicroWork deve usar protocolo http ou https.');
+  }
+
+  if (isBlockedMicroWorkHost(parsed.hostname)) {
+    throw new Error('Host da URL Base da API MicroWork não permitido.');
+  }
+
+  let cleanPath = parsed.pathname.replace(/\/+$/, '');
+  const apiIdx = cleanPath.toLowerCase().indexOf('/api/mercadoria');
+  if (apiIdx >= 0) {
+    cleanPath = cleanPath.slice(0, apiIdx);
+  }
+  return `${parsed.origin}${cleanPath}`;
+}
+
+export function buildMicroWorkHeaders(token: string, schema: string): Record<string, string> {
+  const cleanToken = normalizeBearerToken(token);
+  const cleanSchema = normalizeMicroWorkSchema(schema);
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/json',
+    Accept: 'application/json',
+    'x-schema': cleanSchema,
+  };
+  if (cleanToken) {
+    headers.Authorization = `Bearer ${cleanToken}`;
+  }
+  return headers;
+}
+
 function normalizeCode(code: string): string {
-  return code.replace(/\s+/g, '').trim().toUpperCase();
+  return String(code || '')
+    .replace(/\s+/g, '')
+    .trim()
+    .toUpperCase();
+}
+
+function getPropertyCaseInsensitive(
+  obj: Record<string, unknown>,
+  targetKeys: string[]
+): { found: boolean; value: unknown } {
+  const normalizedMap = new Map<string, unknown>();
+  for (const [k, v] of Object.entries(obj)) {
+    normalizedMap.set(k.toLowerCase(), v);
+  }
+  for (const key of targetKeys) {
+    const lower = key.toLowerCase();
+    if (normalizedMap.has(lower)) {
+      return { found: true, value: normalizedMap.get(lower) };
+    }
+  }
+  return { found: false, value: undefined };
+}
+
+function stripHtmlAndTruncate(raw: string, maxLen = 220): string {
+  const noTags = raw
+    .replace(/<style[\s\S]*?<\/style>/gi, ' ')
+    .replace(/<script[\s\S]*?<\/script>/gi, ' ')
+    .replace(/<[^>]+>/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!noTags) return '';
+  return noTags.length > maxLen ? `${noTags.slice(0, maxLen)}...` : noTags;
+}
+
+function extractErrorDetail(parsed: unknown, rawText: string): string {
+  if (parsed && typeof parsed === 'object') {
+    const obj = parsed as Record<string, unknown>;
+    const candidate =
+      obj.message ??
+      obj.Message ??
+      obj.error ??
+      obj.Error ??
+      obj.detail ??
+      obj.Detail ??
+      obj.title ??
+      obj.Title;
+    if (typeof candidate === 'string' && candidate.trim()) {
+      return candidate.trim().slice(0, 220);
+    }
+    if (Array.isArray(obj.errors) && obj.errors.length > 0) {
+      return String(obj.errors[0]).slice(0, 220);
+    }
+  }
+  return stripHtmlAndTruncate(rawText, 220);
+}
+
+interface HttpJsonResult {
+  ok: boolean;
+  status?: number;
+  statusText?: string;
+  data?: unknown;
+  errorMessage?: string;
+  networkError?: boolean;
+}
+
+async function fetchMicroWorkJson(
+  url: string,
+  headers: Record<string, string>,
+  timeoutMs = 10000
+): Promise<HttpJsonResult> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const resp = await fetch(url, {
+      method: 'GET',
+      headers,
+      signal: controller.signal,
+    });
+    const rawText = await resp.text();
+    let parsed: unknown = undefined;
+    let jsonValid = false;
+    if (rawText.trim().length > 0) {
+      try {
+        parsed = JSON.parse(rawText);
+        jsonValid = true;
+      } catch {
+        jsonValid = false;
+      }
+    } else if (resp.ok) {
+      parsed = [];
+      jsonValid = true;
+    }
+
+    if (!resp.ok) {
+      const detail = extractErrorDetail(parsed, rawText);
+      const authHint =
+        resp.status === 401
+          ? 'token expirado ou inválido'
+          : resp.status === 403
+            ? 'acesso negado para este schema/empresa'
+            : '';
+      const statusLabel = `HTTP ${resp.status}${
+        authHint ? ` (${authHint})` : resp.statusText ? ` (${resp.statusText})` : ''
+      }`;
+      return {
+        ok: false,
+        status: resp.status,
+        statusText: resp.statusText,
+        data: parsed,
+        errorMessage: detail ? `${statusLabel}: ${detail}` : statusLabel,
+      };
+    }
+
+    if (!jsonValid) {
+      const looksHtml = /<!doctype|<html/i.test(rawText);
+      return {
+        ok: false,
+        status: resp.status,
+        statusText: resp.statusText,
+        errorMessage: looksHtml
+          ? `HTTP ${resp.status}, porém a resposta veio em HTML em vez de JSON. Verifique a URL Base e o token.`
+          : `HTTP ${resp.status}, porém a resposta não é um JSON válido.`,
+      };
+    }
+
+    return {
+      ok: true,
+      status: resp.status,
+      statusText: resp.statusText,
+      data: parsed,
+    };
+  } catch (err) {
+    const msg =
+      err instanceof Error && err.name === 'AbortError'
+        ? 'Tempo limite excedido (timeout) ao conectar com a API MicroWork.'
+        : err instanceof Error
+          ? err.message
+          : 'Erro de rede ao conectar com o MicroWork.';
+    return {
+      ok: false,
+      networkError: true,
+      errorMessage: msg,
+    };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function unwrapArray(payload: unknown): Record<string, unknown>[] {
+  if (Array.isArray(payload)) {
+    return payload.filter((x): x is Record<string, unknown> => Boolean(x && typeof x === 'object'));
+  }
+  if (payload && typeof payload === 'object') {
+    const obj = payload as Record<string, unknown>;
+    const candidateKeys = [
+      'data',
+      'Data',
+      'items',
+      'Items',
+      'result',
+      'Result',
+      'Resultado',
+      'resultado',
+      'lista',
+      'Lista',
+      'records',
+      'value',
+      'GridSaldo',
+      'gridSaldo',
+    ];
+    for (const key of candidateKeys) {
+      if (Array.isArray(obj[key])) {
+        return (obj[key] as unknown[]).filter(
+          (x): x is Record<string, unknown> => Boolean(x && typeof x === 'object')
+        );
+      }
+    }
+    return [obj];
+  }
+  return [];
+}
+
+function parseMicroWorkNumber(val: unknown): number | null {
+  if (typeof val === 'number') {
+    return Number.isFinite(val) ? val : null;
+  }
+  if (typeof val !== 'string') return null;
+  const trimmed = val.trim();
+  if (!trimmed) return null;
+
+  let cleaned = trimmed.replace(/R\$/gi, '').replace(/\s+/g, '');
+  if (cleaned.includes(',') && cleaned.includes('.')) {
+    if (cleaned.lastIndexOf(',') > cleaned.lastIndexOf('.')) {
+      cleaned = cleaned.replace(/\./g, '').replace(',', '.');
+    } else {
+      cleaned = cleaned.replace(/,/g, '');
+    }
+  } else if (cleaned.includes(',')) {
+    cleaned = cleaned.replace(',', '.');
+  }
+  const num = Number(cleaned);
+  return Number.isFinite(num) ? num : null;
+}
+
+function findExactMercadoriaMatch(
+  items: Record<string, unknown>[],
+  partCode: string
+): { idMercadoriaBase: string } | null {
+  const targetTrimmed = partCode.trim().toUpperCase();
+  const targetNormalized = normalizeCode(partCode);
+
+  const readCode = (item: Record<string, unknown>): string => {
+    const { value } = getPropertyCaseInsensitive(item, [
+      'CodigoMercadoria',
+      'Codigo',
+      'CodigoProduto',
+    ]);
+    return value == null ? '' : String(value);
+  };
+
+  const readIdBase = (item: Record<string, unknown>): string => {
+    const { value } = getPropertyCaseInsensitive(item, [
+      'IdMercadoriaBase',
+      'IdMercadoria',
+      'Id',
+    ]);
+    if (value === null || value === undefined) return '';
+    const str = String(value).trim();
+    return str && str !== '0' ? str : '';
+  };
+
+  let matched = items.find((item) => readCode(item).trim().toUpperCase() === targetTrimmed);
+  if (!matched) {
+    matched = items.find((item) => normalizeCode(readCode(item)) === targetNormalized);
+  }
+  if (!matched) return null;
+
+  const idMercadoriaBase = readIdBase(matched);
+  return idMercadoriaBase ? { idMercadoriaBase } : null;
+}
+
+function extractValorBaseVendaForCompany(
+  payload: unknown,
+  companyId: string
+): { salePrice: number | null; companyMatched: boolean } {
+  const rows = unwrapArray(payload);
+  if (rows.length === 0) {
+    return { salePrice: null, companyMatched: false };
+  }
+
+  const readCompanyId = (row: Record<string, unknown>): string => {
+    const { value } = getPropertyCaseInsensitive(row, [
+      'IdEmpresa',
+      'EmpresaId',
+      'CodigoEmpresa',
+      'Empresa',
+    ]);
+    if (value === null || value === undefined) return '';
+    return String(value).trim();
+  };
+
+  const targetCompanyNum = Number(companyId);
+  let targetRow = rows.find((row) => {
+    const rowCompany = readCompanyId(row);
+    if (!rowCompany) return false;
+    if (rowCompany === companyId) return true;
+    const rowCompanyNum = Number(rowCompany);
+    return (
+      Number.isFinite(targetCompanyNum) &&
+      Number.isFinite(rowCompanyNum) &&
+      rowCompanyNum === targetCompanyNum
+    );
+  });
+
+  if (!targetRow) {
+    const anyHasCompanyId = rows.some((row) => readCompanyId(row) !== '');
+    if (!anyHasCompanyId) {
+      targetRow = rows[0];
+    }
+  }
+
+  if (!targetRow) {
+    return { salePrice: null, companyMatched: false };
+  }
+
+  // Lê prioritariamente ValorBaseVenda (ou valorbasevenda); só recorre a aliases de venda se a chave não existir no registro
+  const baseVendaProp = getPropertyCaseInsensitive(targetRow, ['ValorBaseVenda']);
+  if (baseVendaProp.found) {
+    const parsed = parseMicroWorkNumber(baseVendaProp.value);
+    if (parsed !== null && parsed > 0) {
+      return { salePrice: Number(parsed.toFixed(2)), companyMatched: true };
+    }
+    return { salePrice: null, companyMatched: true };
+  }
+
+  const fallbackProp = getPropertyCaseInsensitive(targetRow, [
+    'ValorVenda',
+    'PrecoVenda',
+    'ValorVendaVarejo',
+  ]);
+  if (fallbackProp.found) {
+    const parsed = parseMicroWorkNumber(fallbackProp.value);
+    if (parsed !== null && parsed > 0) {
+      return { salePrice: Number(parsed.toFixed(2)), companyMatched: true };
+    }
+  }
+
+  return { salePrice: null, companyMatched: true };
+}
+
+export async function testMicroWorkConnection(params: {
+  baseUrl?: string | null;
+  schema?: string | null;
+  companyId?: string | number | null;
+  token?: string | null;
+}): Promise<MicroWorkConnectionTestResult> {
+  let baseUrl: string;
+  try {
+    baseUrl = normalizeMicroWorkBaseUrl(params.baseUrl);
+  } catch (err) {
+    return {
+      ok: false,
+      status: 400,
+      message: err instanceof Error ? err.message : 'URL Base da API MicroWork inválida.',
+    };
+  }
+
+  const schema = normalizeMicroWorkSchema(params.schema);
+  const companyId = normalizeMicroWorkCompanyId(params.companyId);
+  const token = normalizeBearerToken(params.token);
+
+  if (!token) {
+    return {
+      ok: false,
+      message: 'Token Bearer do MicroWork não informado. Cole o token no campo acima antes de testar.',
+    };
+  }
+
+  const testUrl = `${baseUrl}/api/mercadoria/obtermercadoriascomboboxsimples?texto=${encodeURIComponent(
+    MICROWORK_TEST_PART_CODE
+  )}&idEmpresa=${encodeURIComponent(companyId)}`;
+
+  const headers = buildMicroWorkHeaders(token, schema);
+  const result = await fetchMicroWorkJson(testUrl, headers, 12000);
+
+  if (!result.ok) {
+    return {
+      ok: false,
+      status: result.status,
+      message: result.errorMessage || 'Falha ao consultar API MicroWork.',
+    };
+  }
+
+  const items = unwrapArray(result.data);
+  const matched = findExactMercadoriaMatch(items, MICROWORK_TEST_PART_CODE);
+
+  return {
+    ok: true,
+    status: result.status,
+    message: matched
+      ? `Conexão OK (HTTP ${result.status}) · Schema "${schema}" · Empresa ${companyId} · Item teste ${MICROWORK_TEST_PART_CODE} localizado (IdMercadoriaBase: ${matched.idMercadoriaBase}).`
+      : `Conexão OK (HTTP ${result.status}) · Schema "${schema}" · Empresa ${companyId} · ${items.length} registro(s) retornado(s) para texto=${MICROWORK_TEST_PART_CODE}.`,
+  };
+}
+
+type PartLookupStatus =
+  | 'updated'
+  | 'manual'
+  | 'not_found'
+  | 'company_not_found'
+  | 'zero_or_null'
+  | 'request_error';
+
+interface PartLookupOutcome {
+  code: string;
+  mode: string;
+  currentPrice: number;
+  outcomeType: PartLookupStatus;
+  salePrice: number | null;
+  errorDetail?: string;
+  fatalError?: string;
+  fatalStatus?: number;
 }
 
 export async function syncMicroWorkPrices(manualTrigger = false): Promise<SyncResult> {
@@ -25,40 +540,41 @@ export async function syncMicroWorkPrices(manualTrigger = false): Promise<SyncRe
   await ensureDatabaseSeeded();
 
   const row = await getIntegrationRow('microwork');
-  const config = row
-    ? JSON.parse(row.configJson)
-    : {
-        auto_sync_enabled: true,
-        update_mode: 'auto_api',
-        endpoint_url: '',
-        frequency: 'weekly',
-      };
+  const config = safeJsonParse<StoredMicroWorkConfig>(row?.configJson, {
+    auto_sync_enabled: true,
+    update_mode: 'auto_api',
+    endpoint_url: DEFAULT_MICROWORK_BASE_URL,
+    schema: DEFAULT_MICROWORK_SCHEMA,
+    company_id: DEFAULT_MICROWORK_COMPANY_ID,
+    frequency: 'weekly',
+  });
 
-  const token = (row?.secretValue || process.env.MICROWORK_TOKEN || '').trim();
-  const endpointUrl = (config.endpoint_url || '').trim();
+  const token = normalizeBearerToken(row?.secretValue || process.env.MICROWORK_TOKEN || '');
+  const schema = normalizeMicroWorkSchema(config.schema);
+  const companyId = normalizeMicroWorkCompanyId(config.company_id);
+
+  let baseUrl = DEFAULT_MICROWORK_BASE_URL;
+  let urlErrorMsg = '';
+  try {
+    baseUrl = normalizeMicroWorkBaseUrl(config.endpoint_url);
+  } catch (err) {
+    urlErrorMsg = err instanceof Error ? err.message : 'URL Base da API MicroWork inválida.';
+  }
 
   const allParts = await db
     .select({ code: parts.code, price: parts.price, mode: parts.mode })
     .from(parts);
 
-  // If no endpoint URL is configured, preserve all last saved prices safely
-  if (!endpointUrl) {
-    const message = manualTrigger
-      ? 'Endpoint MicroWork não configurado. Últimos preços salvos mantidos com segurança.'
-      : 'Rotina semanal executada: sem endpoint MicroWork configurado, últimos preços salvos mantidos.';
-
+  const persistFailureState = async (message: string, statusLabel: string) => {
     await db.transaction(async (tx) => {
-      await tx
-        .update(parts)
-        .set({ syncStatus: 'Manual' })
-        .where(eq(parts.mode, 'manual'));
-      await tx
-        .update(parts)
-        .set({ syncStatus: 'Preservado (sem endpoint)' })
-        .where(eq(parts.mode, 'auto'));
+      await tx.update(parts).set({ syncStatus: 'Manual (preservado)' }).where(eq(parts.mode, 'manual'));
+      await tx.update(parts).set({ syncStatus: statusLabel }).where(eq(parts.mode, 'auto'));
 
       const updatedConfig = {
         ...config,
+        endpoint_url: baseUrl,
+        schema,
+        company_id: companyId,
         last_sync_at: nowIso,
         last_sync_result: message,
       };
@@ -69,9 +585,13 @@ export async function syncMicroWorkPrices(manualTrigger = false): Promise<SyncRe
     });
 
     await upsertSettingValue('last_price_sync', JSON.stringify({ timestamp: nowIso }));
+  };
 
+  if (urlErrorMsg) {
+    const message = `${urlErrorMsg} Últimos preços salvos mantidos com segurança.`;
+    await persistFailureState(message, 'URL inválida · mantido');
     return {
-      success: true,
+      success: false,
       timestamp: nowIso,
       updatedCount: 0,
       preservedCount: allParts.length,
@@ -79,66 +599,203 @@ export async function syncMicroWorkPrices(manualTrigger = false): Promise<SyncRe
     };
   }
 
-  let remoteMap: Record<string, number> = {};
-  try {
-    const headers: Record<string, string> = {
-      Accept: 'application/json',
+  if (!token) {
+    const message = manualTrigger
+      ? 'Token Bearer do MicroWork não configurado. Últimos preços salvos mantidos com segurança.'
+      : 'Rotina periódica executada: token MicroWork não configurado, últimos preços salvos mantidos.';
+    await persistFailureState(message, 'Token não configurado · mantido');
+    return {
+      success: false,
+      timestamp: nowIso,
+      updatedCount: 0,
+      preservedCount: allParts.length,
+      message,
     };
-    if (token) {
-      headers.Authorization = `Bearer ${token}`;
+  }
+
+  const headers = buildMicroWorkHeaders(token, schema);
+
+  // Passo inicial de verificação rápida com a 1ª peça automática para detectar token expirado/inválido (HTTP 401/403) ou falha de URL
+  const firstAutoPart = allParts.find((p) => p.mode !== 'manual') || allParts[0];
+  if (firstAutoPart) {
+    const probeUrl = `${baseUrl}/api/mercadoria/obtermercadoriascomboboxsimples?texto=${encodeURIComponent(
+      firstAutoPart.code.trim()
+    )}&idEmpresa=${encodeURIComponent(companyId)}`;
+    const probe = await fetchMicroWorkJson(probeUrl, headers, 10000);
+    if (!probe.ok) {
+      const errDetail = probe.errorMessage || 'Falha na consulta ao MicroWork.';
+      const partLabel =
+        probe.status === 401
+          ? 'HTTP 401 (token expirado/inválido) · mantido'
+          : probe.status === 403
+            ? 'HTTP 403 (sem permissão) · mantido'
+            : `Erro ${probe.status ? `HTTP ${probe.status}` : 'de rede'} · mantido`;
+      const message = `Falha ao consultar MicroWork (${errDetail}). Últimos preços salvos mantidos.`;
+      await persistFailureState(message, partLabel);
+      return {
+        success: false,
+        timestamp: nowIso,
+        updatedCount: 0,
+        preservedCount: allParts.length,
+        message,
+      };
     }
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 12000);
-    const res = await fetch(endpointUrl, { headers, signal: controller.signal });
-    clearTimeout(timer);
+  }
 
-    if (!res.ok) {
-      throw new Error(`HTTP ${res.status} ao consultar MicroWork`);
+  const outcomes: PartLookupOutcome[] = new Array(allParts.length);
+  let nextIndex = 0;
+  let fatalAbort: { message: string; status?: number } | null = null;
+  const CONCURRENCY = 6;
+
+  const lookupSinglePart = async (part: {
+    code: string;
+    price: number;
+    mode: string;
+  }): Promise<PartLookupOutcome> => {
+    // Peças em modo Manual nunca são sobrescritas
+    if (part.mode === 'manual') {
+      return {
+        code: part.code,
+        mode: part.mode,
+        currentPrice: part.price,
+        outcomeType: 'manual',
+        salePrice: null,
+      };
     }
 
-    const payload: unknown = await res.json();
-    const list = Array.isArray(payload)
-      ? payload
-      : Array.isArray((payload as { items?: unknown[] })?.items)
-        ? (payload as { items: unknown[] }).items
-        : Array.isArray((payload as { data?: unknown[] })?.data)
-          ? (payload as { data: unknown[] }).data
-          : [];
+    const cleanPartCode = part.code.trim();
+    if (!cleanPartCode) {
+      return {
+        code: part.code,
+        mode: part.mode,
+        currentPrice: part.price,
+        outcomeType: 'not_found',
+        salePrice: null,
+      };
+    }
 
-    for (const entry of list) {
-      if (!entry || typeof entry !== 'object') continue;
-      const obj = entry as Record<string, unknown>;
-      const rawCode = String(obj.code || obj.codigo || obj.part_code || obj.sku || '');
-      const rawPrice = Number(obj.price ?? obj.preco ?? obj.valor ?? obj.unit_price ?? 0);
-      if (rawCode && Number.isFinite(rawPrice) && rawPrice > 0) {
-        remoteMap[normalizeCode(rawCode)] = Number(rawPrice.toFixed(2));
+    // Passo 1: Descobrir IdMercadoriaBase em obtermercadoriascomboboxsimples
+    const step1Url = `${baseUrl}/api/mercadoria/obtermercadoriascomboboxsimples?texto=${encodeURIComponent(
+      cleanPartCode
+    )}&idEmpresa=${encodeURIComponent(companyId)}`;
+    const step1 = await fetchMicroWorkJson(step1Url, headers, 10000);
+    if (!step1.ok) {
+      if (step1.status === 401 || step1.status === 403) {
+        return {
+          code: part.code,
+          mode: part.mode,
+          currentPrice: part.price,
+          outcomeType: 'request_error',
+          salePrice: null,
+          fatalError: step1.errorMessage,
+          fatalStatus: step1.status,
+        };
+      }
+      return {
+        code: part.code,
+        mode: part.mode,
+        currentPrice: part.price,
+        outcomeType: 'request_error',
+        salePrice: null,
+        errorDetail: step1.errorMessage,
+      };
+    }
+
+    const step1Items = unwrapArray(step1.data);
+    const match = findExactMercadoriaMatch(step1Items, cleanPartCode);
+    if (!match) {
+      return {
+        code: part.code,
+        mode: part.mode,
+        currentPrice: part.price,
+        outcomeType: 'not_found',
+        salePrice: null,
+      };
+    }
+
+    // Passo 2: Obter ValorBaseVenda em consultagerencial/obtergridsaldo/{IdMercadoriaBase}/{idEmpresa}/true/true/true
+    const step2Url = `${baseUrl}/api/mercadoria/consultagerencial/obtergridsaldo/${encodeURIComponent(
+      match.idMercadoriaBase
+    )}/${encodeURIComponent(companyId)}/true/true/true`;
+    const step2 = await fetchMicroWorkJson(step2Url, headers, 10000);
+    if (!step2.ok) {
+      if (step2.status === 401 || step2.status === 403) {
+        return {
+          code: part.code,
+          mode: part.mode,
+          currentPrice: part.price,
+          outcomeType: 'request_error',
+          salePrice: null,
+          fatalError: step2.errorMessage,
+          fatalStatus: step2.status,
+        };
+      }
+      return {
+        code: part.code,
+        mode: part.mode,
+        currentPrice: part.price,
+        outcomeType: 'request_error',
+        salePrice: null,
+        errorDetail: step2.errorMessage,
+      };
+    }
+
+    const { salePrice, companyMatched } = extractValorBaseVendaForCompany(step2.data, companyId);
+    if (!companyMatched) {
+      return {
+        code: part.code,
+        mode: part.mode,
+        currentPrice: part.price,
+        outcomeType: 'company_not_found',
+        salePrice: null,
+      };
+    }
+
+    if (salePrice === null || !Number.isFinite(salePrice) || salePrice <= 0) {
+      return {
+        code: part.code,
+        mode: part.mode,
+        currentPrice: part.price,
+        outcomeType: 'zero_or_null',
+        salePrice: null,
+      };
+    }
+
+    return {
+      code: part.code,
+      mode: part.mode,
+      currentPrice: part.price,
+      outcomeType: 'updated',
+      salePrice,
+    };
+  };
+
+  const worker = async () => {
+    while (true) {
+      if (fatalAbort) return;
+      const idx = nextIndex;
+      nextIndex += 1;
+      if (idx >= allParts.length) return;
+      const outcome = await lookupSinglePart(allParts[idx]);
+      outcomes[idx] = outcome;
+      if (outcome.fatalError && !fatalAbort) {
+        fatalAbort = { message: outcome.fatalError, status: outcome.fatalStatus };
       }
     }
-  } catch (err) {
-    const errMsg = err instanceof Error ? err.message : 'Falha na consulta';
-    const message = `Falha ao consultar MicroWork (${errMsg}). Últimos preços salvos mantidos.`;
+  };
 
-    await db.transaction(async (tx) => {
-      await tx
-        .update(parts)
-        .set({ syncStatus: 'Manual' })
-        .where(eq(parts.mode, 'manual'));
-      await tx
-        .update(parts)
-        .set({ syncStatus: 'Erro MicroWork · preço mantido' })
-        .where(eq(parts.mode, 'auto'));
+  await Promise.all(
+    Array.from({ length: Math.min(CONCURRENCY, Math.max(1, allParts.length)) }, () => worker())
+  );
 
-      const updatedConfig = {
-        ...config,
-        last_sync_at: nowIso,
-        last_sync_result: message,
-      };
-      await tx
-        .update(integrations)
-        .set({ configJson: JSON.stringify(updatedConfig), updatedAt: nowIso })
-        .where(eq(integrations.key, 'microwork'));
-    });
-
+  if (fatalAbort) {
+    const errInfo = fatalAbort as { message: string; status?: number };
+    const statusLabel =
+      errInfo.status === 401
+        ? 'HTTP 401 (token expirado/inválido) · mantido'
+        : 'HTTP 403 (sem permissão) · mantido';
+    const message = `Falha de autenticação no MicroWork (${errInfo.message}). Últimos preços salvos mantidos.`;
+    await persistFailureState(message, statusLabel);
     return {
       success: false,
       timestamp: nowIso,
@@ -150,49 +807,113 @@ export async function syncMicroWorkPrices(manualTrigger = false): Promise<SyncRe
 
   let updatedCount = 0;
   let preservedCount = 0;
+  let manualCount = 0;
+  const notFoundCodes: string[] = [];
+  const companyNotFoundCodes: string[] = [];
+  const zeroOrNullCodes: string[] = [];
+  const errorCodes: string[] = [];
 
   await db.transaction(async (tx) => {
-    for (const part of allParts) {
-      const mwPrice = remoteMap[normalizeCode(part.code)];
-      if (part.mode === 'manual') {
+    for (const outcome of outcomes) {
+      if (!outcome) continue;
+
+      if (outcome.outcomeType === 'manual') {
         preservedCount += 1;
+        manualCount += 1;
         await tx
           .update(parts)
-          .set({ microworkPrice: mwPrice ?? null, syncStatus: 'Manual (preservado)' })
-          .where(eq(parts.code, part.code));
+          .set({ syncStatus: 'Manual (preservado)' })
+          .where(eq(parts.code, outcome.code));
         continue;
       }
 
-      if (mwPrice && Number.isFinite(mwPrice) && mwPrice > 0) {
+      if (
+        outcome.outcomeType === 'updated' &&
+        outcome.salePrice !== null &&
+        Number.isFinite(outcome.salePrice) &&
+        outcome.salePrice > 0
+      ) {
         updatedCount += 1;
         await tx
           .update(parts)
           .set({
-            price: mwPrice,
-            microworkPrice: mwPrice,
-            syncStatus: 'Atualizado MicroWork',
+            price: outcome.salePrice,
+            microworkPrice: outcome.salePrice,
+            syncStatus: 'Atualizado MicroWork (ValorBaseVenda)',
             updatedAt: nowIso,
           })
-          .where(eq(parts.code, part.code));
+          .where(eq(parts.code, outcome.code));
         await tx.insert(partPrices).values({
-          partCode: part.code,
-          price: mwPrice,
+          partCode: outcome.code,
+          price: outcome.salePrice,
           updatedAt: nowIso,
           source: 'microwork',
         });
-      } else {
-        preservedCount += 1;
-        await tx
-          .update(parts)
-          .set({ microworkPrice: null, syncStatus: 'Não encontrado/zero · mantido' })
-          .where(eq(parts.code, part.code));
+        continue;
       }
+
+      preservedCount += 1;
+      let syncLabel = 'Preservado';
+      if (outcome.outcomeType === 'not_found') {
+        notFoundCodes.push(outcome.code);
+        syncLabel = 'Código não encontrado · mantido';
+      } else if (outcome.outcomeType === 'company_not_found') {
+        companyNotFoundCodes.push(outcome.code);
+        syncLabel = `Empresa ${companyId} sem registro · mantido`;
+      } else if (outcome.outcomeType === 'zero_or_null') {
+        zeroOrNullCodes.push(outcome.code);
+        syncLabel = 'ValorBaseVenda nulo/zerado · mantido';
+      } else {
+        errorCodes.push(outcome.code);
+        syncLabel = outcome.errorDetail
+          ? `Erro (${outcome.errorDetail.slice(0, 48)}) · mantido`
+          : 'Erro na consulta · mantido';
+      }
+
+      await tx
+        .update(parts)
+        .set({
+          microworkPrice: null,
+          syncStatus: syncLabel,
+        })
+        .where(eq(parts.code, outcome.code));
     }
   });
 
-  const message = `Sincronização concluída: ${updatedCount} atualizada(s), ${preservedCount} preservada(s).`;
+  const formatSample = (codes: string[]) =>
+    codes.length <= 3 ? codes.join(', ') : `${codes.slice(0, 3).join(', ')}...`;
+
+  const reasons: string[] = [];
+  if (manualCount > 0) reasons.push(`Manual: ${manualCount}`);
+  if (notFoundCodes.length > 0) {
+    reasons.push(`Código não encontrado: ${notFoundCodes.length} (${formatSample(notFoundCodes)})`);
+  }
+  if (companyNotFoundCodes.length > 0) {
+    reasons.push(
+      `Empresa ${companyId} ausente no grid: ${companyNotFoundCodes.length} (${formatSample(
+        companyNotFoundCodes
+      )})`
+    );
+  }
+  if (zeroOrNullCodes.length > 0) {
+    reasons.push(
+      `ValorBaseVenda nulo/zerado: ${zeroOrNullCodes.length} (${formatSample(zeroOrNullCodes)})`
+    );
+  }
+  if (errorCodes.length > 0) {
+    reasons.push(`Erro na consulta: ${errorCodes.length} (${formatSample(errorCodes)})`);
+  }
+
+  const reasonSummary = reasons.length > 0 ? ` Motivos (preço mantido) — ${reasons.join('; ')}.` : '';
+  const allAutoErrored =
+    updatedCount === 0 && errorCodes.length > 0 && errorCodes.length === allParts.length - manualCount;
+  const message = `Sincronização concluída (${schema} · Empresa ${companyId}): ${updatedCount} atualizada(s), ${preservedCount} preservada(s).${reasonSummary}`;
+
   const updatedConfig = {
     ...config,
+    endpoint_url: baseUrl,
+    schema,
+    company_id: companyId,
     last_sync_at: nowIso,
     last_sync_result: message,
   };
@@ -203,7 +924,7 @@ export async function syncMicroWorkPrices(manualTrigger = false): Promise<SyncRe
   await upsertSettingValue('last_price_sync', JSON.stringify({ timestamp: nowIso }));
 
   return {
-    success: true,
+    success: !allAutoErrored,
     timestamp: nowIso,
     updatedCount,
     preservedCount,
@@ -218,7 +939,7 @@ export function startWeeklySyncScheduler() {
     try {
       const row = await getIntegrationRow('microwork');
       if (!row) return;
-      const cfg = JSON.parse(row.configJson);
+      const cfg = safeJsonParse<StoredMicroWorkConfig>(row.configJson, {});
       if (!cfg.auto_sync_enabled || cfg.update_mode !== 'auto_api') return;
 
       const lastSync = new Date(cfg.last_sync_at || (await getLastPriceSync())).getTime();
