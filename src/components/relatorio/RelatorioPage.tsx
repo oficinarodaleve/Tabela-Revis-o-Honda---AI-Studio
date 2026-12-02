@@ -276,11 +276,36 @@ export function RelatorioPage({
         return;
       }
 
+      if (err instanceof RelatorioSyncError && err.partialFilterOptions) {
+        const partial = err.partialFilterOptions;
+        setReportData((prev) => ({
+          ...prev,
+          filterOptions: {
+            consultores: partial.consultores?.length
+              ? Array.from(new Set([...prev.filterOptions.consultores, ...partial.consultores])).sort(
+                  (a, b) => a.localeCompare(b, "pt-BR")
+                )
+              : prev.filterOptions.consultores,
+            tecnicos: partial.tecnicos?.length
+              ? Array.from(new Set([...prev.filterOptions.tecnicos, ...partial.tecnicos])).sort(
+                  (a, b) => a.localeCompare(b, "pt-BR")
+                )
+              : prev.filterOptions.tecnicos,
+            tiposOs: partial.tiposOs?.length
+              ? Array.from(new Set([...prev.filterOptions.tiposOs, ...partial.tiposOs])).sort(
+                  (a, b) => a.localeCompare(b, "pt-BR")
+                )
+              : prev.filterOptions.tiposOs,
+          },
+        }));
+      }
+
       const isTokenLocked =
         (err instanceof RelatorioSyncError && err.isTokenLocked) ||
         (err instanceof Error && /409|locked/i.test(err.message));
-      const isAuth =
-        (err instanceof RelatorioSyncError && (err.isAuthError || err.isForbidden || err.isTokenMissing)) ||
+      const isAuthOrConfig =
+        (err instanceof RelatorioSyncError &&
+          (err.isAuthError || err.isForbidden || err.isTokenMissing || err.isConfigMissing)) ||
         (err instanceof Error && /\b401\b|\b403\b|expirad|não configurad/i.test(err.message));
 
       if (isTokenLocked) {
@@ -290,14 +315,18 @@ export function RelatorioPage({
           message:
             "Uma atualização já está em andamento no MicroWork. Os indicadores exibidos foram mantidos — tente novamente em instantes.",
         });
-      } else if (isAuth) {
+      } else if (isAuthOrConfig) {
         const errMsg = err instanceof Error ? err.message : "Falha de autenticação no MicroWork.";
+        const stagePrefix =
+          err instanceof RelatorioSyncError && err.stage ? `[Etapa: ${err.stage}] ` : "";
         setSyncNotice({
           kind: "warning",
           title: "Integração MicroWork requer atenção: ",
-          message: `${errMsg} Os dados exibidos permanecem preservados. Configure MICROWORK_TOKEN e MICROWORK_COOKIE nos segredos do servidor (Settings → Secrets).`,
+          message: `${stagePrefix}${errMsg} Os dados exibidos permanecem preservados.`,
         });
       } else {
+        const stagePrefix =
+          err instanceof RelatorioSyncError && err.stage ? `[Etapa: ${err.stage}] ` : "";
         const errMsg =
           err instanceof Error && err.message
             ? err.message
@@ -305,7 +334,7 @@ export function RelatorioPage({
         setSyncNotice({
           kind: "error",
           title: "Erro ao atualizar relatório: ",
-          message: `${errMsg} Os dados anteriores na tela foram preservados.`,
+          message: `${stagePrefix}${errMsg} Os dados anteriores na tela foram preservados.`,
         });
       }
     } finally {

@@ -49,10 +49,13 @@ import {
   DEFAULT_MICROWORK_SCHEMA,
   fetchMicroWorkBoxOsGrid,
   fetchMicroWorkConsultores,
+  fetchMicroWorkOsDetailById,
+  getCachedBoxSnapshot,
   normalizeBearerToken,
   normalizeMicroWorkBaseUrl,
   normalizeMicroWorkCompanyId,
   normalizeMicroWorkSchema,
+  resetBoxSyncLockOnStartup,
   startWeeklySyncScheduler,
   syncMicroWorkPrices,
   testMicroWorkConnection,
@@ -72,6 +75,7 @@ import {
 } from './src/server/panelAuth.ts';
 import { INITIAL_SEO_SETTINGS } from './src/server/seedData.ts';
 
+resetBoxSyncLockOnStartup();
 startWeeklySyncScheduler();
 
 const app = express();
@@ -555,6 +559,22 @@ app.post('/api/panel/unlock', async (req, res) => {
   }
 });
 
+// Snapshot em cache (leitura não-destrutiva para evitar tela zerada se o MicroWork estiver ocupado/indisponível)
+app.get('/api/box/snapshot', requirePanelAuth, async (req, res) => {
+  try {
+    const requestedDate = typeof req.query.date === 'string' ? req.query.date.trim() : undefined;
+    const snapshot = await getCachedBoxSnapshot(requestedDate);
+    res.setHeader('Cache-Control', 'no-store');
+    res.status(200).json({ ok: true, snapshot });
+  } catch (err) {
+    console.error(
+      'Error in GET /api/box/snapshot:',
+      err instanceof Error ? err.message : 'Unknown error'
+    );
+    res.status(500).json({ error: 'Falha ao consultar o snapshot em cache do BOX.' });
+  }
+});
+
 // Proxy backend seguro para consultar diretamente a grade de O.S. do MicroWork CLOUD DMS (/api/servico/os/grid/obtergrid)
 app.post('/api/box/sync', requirePanelAuth, async (req, res) => {
   try {
@@ -564,6 +584,7 @@ app.post('/api/box/sync', requirePanelAuth, async (req, res) => {
       periodoFinal: req.body?.PeriodoFinal,
       skip: req.body?.Skip,
       take: req.body?.Take ?? 100,
+      triggerType: req.body?.trigger_type,
     });
 
     res.setHeader('Cache-Control', 'no-store');
@@ -571,6 +592,11 @@ app.post('/api/box/sync', requirePanelAuth, async (req, res) => {
       res.status(result.status || 502).json({
         code: result.code || 'MICROWORK_ERROR',
         error: result.errorMessage || 'Falha ao consultar a grade de O.S. do MicroWork.',
+        ...(result.startedAt ? { started_at: result.startedAt } : {}),
+        ...(result.elapsedSeconds !== undefined ? { elapsed_seconds: result.elapsedSeconds } : {}),
+        ...(result.retryAfterSeconds !== undefined
+          ? { retry_after_seconds: result.retryAfterSeconds }
+          : {}),
       });
       return;
     }
@@ -589,7 +615,8 @@ app.post('/api/box/sync', requirePanelAuth, async (req, res) => {
 app.get('/api/box/consultores', requirePanelAuth, async (req, res) => {
   try {
     const forceRefresh = req.query.refresh === '1' || req.query.refresh === 'true';
-    const result = await fetchMicroWorkConsultores(forceRefresh);
+    const filtro = typeof req.query.filtro === 'string' ? req.query.filtro.trim().slice(0, 80) : '';
+    const result = await fetchMicroWorkConsultores(forceRefresh, filtro);
     res.setHeader('Cache-Control', 'no-store');
     res.status(200).json({
       ok: result.ok,
@@ -610,6 +637,40 @@ app.get('/api/box/consultores', requirePanelAuth, async (req, res) => {
   }
 });
 
+// Consulta sob demanda de detalhes completos de uma O.S. (ao abrir a gaveta lateral no /box)
+app.get('/api/box/os/:id', requirePanelAuth, async (req, res) => {
+  try {
+    const rawId = typeof req.params.id === 'string' ? req.params.id.trim() : '';
+    const numeroOsHint =
+      typeof req.query.numeroOs === 'string' ? req.query.numeroOs.trim() : undefined;
+    const result = await fetchMicroWorkOsDetailById(rawId, numeroOsHint);
+    res.setHeader('Cache-Control', 'no-store');
+    if (result.status === 400) {
+      res.status(400).json({
+        ok: false,
+        error: result.errorMessage || 'Identificador de O.S. inválido.',
+      });
+      return;
+    }
+    res.status(200).json({
+      ok: result.ok,
+      ...(result.skipped ? { skipped: true } : {}),
+      ...(result.ordem ? { ordem: result.ordem } : {}),
+      ...(result.errorMessage ? { message: result.errorMessage } : {}),
+    });
+  } catch (err) {
+    console.error(
+      'Error in GET /api/box/os/:id:',
+      err instanceof Error ? err.message : 'Unknown error'
+    );
+    res.status(200).json({
+      ok: false,
+      skipped: true,
+      message: 'Não foi possível carregar os detalhes adicionais da O.S.',
+    });
+  }
+});
+
 // Proxy backend seguro para consultar indicadores e faturamento da oficina (/relatorio) no MicroWork CLOUD DMS
 app.post('/api/relatorio/sync', requirePanelAuth, async (req, res) => {
   try {
@@ -624,22 +685,30 @@ app.post('/api/relatorio/sync', requirePanelAuth, async (req, res) => {
 
     res.setHeader('Cache-Control', 'no-store');
     if (!result.ok) {
-      res.status(result.status || 502).json({
+      const safeStatus = result.status && result.status >= 400 && result.status < 500
+        ? result.status
+        : result.status === 504
+          ? 504
+          : 502;
+      res.status(safeStatus).json({
         code: result.code || 'MICROWORK_ERROR',
         error: result.errorMessage || 'Falha ao consultar o relatório da oficina no MicroWork.',
+        ...(result.stage ? { stage: result.stage } : {}),
+        ...(result.missingVars ? { missingVars: result.missingVars } : {}),
+        ...(result.partialFilterOptions ? { partialFilterOptions: result.partialFilterOptions } : {}),
       });
       return;
     }
 
     res.status(200).json(result.data);
   } catch (err) {
-    console.error(
-      'Error in POST /api/relatorio/sync:',
-      err instanceof Error ? err.message : 'Unknown error'
-    );
-    res.status(500).json({
+    const errMsg = err instanceof Error ? err.message : 'Unknown error';
+    console.error('Error in POST /api/relatorio/sync:', errMsg);
+    res.setHeader('Cache-Control', 'no-store');
+    res.status(502).json({
       code: 'MICROWORK_ERROR',
-      error: err instanceof Error ? err.message : 'Falha ao consultar o relatório da oficina.',
+      stage: 'Dados do Relatório',
+      error: `Falha ao consultar o relatório da oficina: ${errMsg}`,
     });
   }
 });

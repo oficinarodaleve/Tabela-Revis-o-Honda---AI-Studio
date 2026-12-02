@@ -33,6 +33,7 @@ export interface BoxSyncResult {
   referenceDay?: string;
   referenceDate?: string;
   source?: 'microwork-proxy' | 'edge-fallback';
+  consultores?: BoxConsultorItem[];
 }
 
 export class BoxSyncError extends Error {
@@ -43,6 +44,9 @@ export class BoxSyncError extends Error {
   isAuthError: boolean;
   isCorsOrNetwork: boolean;
   isPanelAuthRequired: boolean;
+  startedAt?: string;
+  elapsedSeconds?: number;
+  retryAfterSeconds?: number;
 
   constructor(
     message: string,
@@ -54,6 +58,9 @@ export class BoxSyncError extends Error {
       isAuthError?: boolean;
       isCorsOrNetwork?: boolean;
       isPanelAuthRequired?: boolean;
+      startedAt?: string;
+      elapsedSeconds?: number;
+      retryAfterSeconds?: number;
     }
   ) {
     super(message);
@@ -65,10 +72,11 @@ export class BoxSyncError extends Error {
     this.isAuthError = Boolean(options?.isAuthError || options?.status === 401);
     this.isCorsOrNetwork = Boolean(options?.isCorsOrNetwork);
     this.isPanelAuthRequired = Boolean(options?.isPanelAuthRequired);
+    this.startedAt = options?.startedAt;
+    this.elapsedSeconds = options?.elapsedSeconds;
+    this.retryAfterSeconds = options?.retryAfterSeconds;
   }
 }
-
-const TOKEN_LOCK_RETRY_DELAY_MS = 4000;
 
 const EDGE_FALLBACK_URL = boxSyncConfig.syncUrl;
 const EDGE_FALLBACK_ANON_KEY = boxSyncConfig.anonKey;
@@ -93,12 +101,6 @@ function resolveConfiguredPrimarySyncUrl(): string {
     // Fallback para rota proxy backend local
   }
   return '/api/box/sync';
-}
-
-function waitMs(ms: number): Promise<void> {
-  return new Promise((resolve) => {
-    setTimeout(resolve, ms);
-  });
 }
 
 function isTokenLockConflict(status: number | undefined, message: string): boolean {
@@ -176,6 +178,87 @@ function extractErrorCode(payload: unknown): string | undefined {
   return typeof code === 'string' && code.trim() ? code.trim() : undefined;
 }
 
+function extractLockRetryMetadata(payload: unknown): {
+  startedAt?: string;
+  elapsedSeconds?: number;
+  retryAfterSeconds?: number;
+} {
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return {};
+  const obj = payload as Record<string, unknown>;
+  const startedAt =
+    typeof obj.started_at === 'string' && obj.started_at.trim()
+      ? obj.started_at.trim()
+      : typeof obj.startedAt === 'string' && obj.startedAt.trim()
+        ? obj.startedAt.trim()
+        : undefined;
+  const elapsedRaw = Number(obj.elapsed_seconds ?? obj.elapsedSeconds);
+  const retryRaw = Number(obj.retry_after_seconds ?? obj.retryAfterSeconds);
+  return {
+    ...(startedAt ? { startedAt } : {}),
+    ...(Number.isFinite(elapsedRaw) && elapsedRaw >= 0 ? { elapsedSeconds: elapsedRaw } : {}),
+    ...(Number.isFinite(retryRaw) && retryRaw > 0 ? { retryAfterSeconds: retryRaw } : {}),
+  };
+}
+
+function normalizeConsultoresArray(raw: unknown): BoxConsultorItem[] | undefined {
+  if (!Array.isArray(raw) || raw.length === 0) return undefined;
+  const list = raw
+    .filter((item): item is BoxConsultorItem =>
+      Boolean(item && typeof item === 'object' && typeof (item as BoxConsultorItem).nome === 'string')
+    )
+    .map((item) => ({
+      id: String(item.id || '').trim(),
+      nome: String(item.nome).trim(),
+      ...(item.apelido ? { apelido: String(item.apelido).trim() } : {}),
+      ...(item.cpf ? { cpf: String(item.cpf).trim() } : {}),
+    }))
+    .filter((item) => Boolean(item.nome) && item.nome !== '—');
+  return list.length > 0 ? list : undefined;
+}
+
+function parseSnapshotPayloadObject(
+  parsed: unknown,
+  source: 'microwork-proxy' | 'edge-fallback',
+  requestedDateIso: string
+): BoxSyncResult | null {
+  const rawArray = extractOrdersArrayFromPayload(parsed);
+  if (!rawArray) return null;
+
+  let ordens = groupAndMapRows(rawArray);
+  const responseRefDay = extractReferenceDay(parsed);
+  const responseRefDate = extractReferenceDateIso(parsed);
+  const requestedBR = formatIsoDateToBR(requestedDateIso);
+
+  // Se o fallback (ou payload agregado) retornar registros de outras datas quando o usuário escolheu uma data específica,
+  // filtra por dataReferencia (derivada de data_referencia / previsao_entrega) para manter a consistência com a data selecionada.
+  const hasMultipleDistinctDates =
+    new Set(ordens.map((o) => o.dataReferencia).filter(Boolean)).size > 1;
+  const isDifferentSnapshotDay =
+    (responseRefDate && responseRefDate !== requestedDateIso) ||
+    (source === 'edge-fallback' && responseRefDay && responseRefDay !== requestedBR);
+
+  if (isDifferentSnapshotDay || hasMultipleDistinctDates) {
+    const matching = ordens.filter((o) => o.dataReferencia === requestedDateIso);
+    if (isDifferentSnapshotDay || matching.length > 0) {
+      ordens = matching;
+    }
+  }
+
+  const consultores =
+    parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+      ? normalizeConsultoresArray((parsed as Record<string, unknown>).consultores)
+      : undefined;
+
+  return {
+    ordens,
+    lastSuccessAt: extractLastSuccessAt(parsed),
+    referenceDay: source === 'microwork-proxy' ? responseRefDay || requestedBR : requestedBR,
+    referenceDate: requestedDateIso,
+    source,
+    ...(consultores ? { consultores } : {}),
+  };
+}
+
 async function parseSyncResponse(
   res: Response,
   source: 'microwork-proxy' | 'edge-fallback',
@@ -205,6 +288,7 @@ async function parseSyncResponse(
   if (!res.ok) {
     const msg = extractErrorMessage(parsed, rawText, res.status);
     const code = extractErrorCode(parsed);
+    const lockMeta = extractLockRetryMetadata(parsed);
     throw new BoxSyncError(msg, {
       status: res.status,
       code,
@@ -212,6 +296,7 @@ async function parseSyncResponse(
       isForbidden: res.status === 403 || code === 'MICROWORK_FORBIDDEN',
       isAuthError: res.status === 401 || code === 'MICROWORK_AUTH_ERROR',
       isPanelAuthRequired: code === 'PANEL_AUTH_REQUIRED',
+      ...lockMeta,
     });
   }
 
@@ -220,51 +305,26 @@ async function parseSyncResponse(
     if (obj.ok === false || obj.success === false || obj.sucesso === false) {
       const msg = extractErrorMessage(obj, rawText, res.status);
       const code = extractErrorCode(obj);
+      const lockMeta = extractLockRetryMetadata(obj);
       throw new BoxSyncError(msg, {
         status: res.status,
         code,
         isTokenLocked: isTokenLockConflict(res.status, msg),
         isForbidden: res.status === 403 || code === 'MICROWORK_FORBIDDEN',
         isAuthError: res.status === 401 || code === 'MICROWORK_AUTH_ERROR',
+        ...lockMeta,
       });
     }
   }
 
-  const rawArray = extractOrdersArrayFromPayload(parsed);
-  if (!rawArray) {
+  const mapped = parseSnapshotPayloadObject(parsed, source, requestedDateIso);
+  if (!mapped) {
     throw new BoxSyncError(
       'Formato de resposta inesperado na sincronização: lista de O.S. não encontrada.',
       { status: res.status }
     );
   }
-
-  let ordens = groupAndMapRows(rawArray);
-  const responseRefDay = extractReferenceDay(parsed);
-  const responseRefDate = extractReferenceDateIso(parsed);
-  const requestedBR = formatIsoDateToBR(requestedDateIso);
-
-  // Se o fallback (ou payload agregado) retornar registros de outras datas quando o usuário escolheu uma data específica,
-  // filtra por dataReferencia (derivada de data_referencia / previsao_entrega) para manter a consistência com a data selecionada.
-  const hasMultipleDistinctDates =
-    new Set(ordens.map((o) => o.dataReferencia).filter(Boolean)).size > 1;
-  const isDifferentSnapshotDay =
-    (responseRefDate && responseRefDate !== requestedDateIso) ||
-    (source === 'edge-fallback' && responseRefDay && responseRefDay !== requestedBR);
-
-  if (isDifferentSnapshotDay || hasMultipleDistinctDates) {
-    const matching = ordens.filter((o) => o.dataReferencia === requestedDateIso);
-    if (isDifferentSnapshotDay || matching.length > 0) {
-      ordens = matching;
-    }
-  }
-
-  return {
-    ordens,
-    lastSuccessAt: extractLastSuccessAt(parsed),
-    referenceDay: source === 'microwork-proxy' ? responseRefDay || requestedBR : requestedBR,
-    referenceDate: requestedDateIso,
-    source,
-  };
+  return mapped;
 }
 
 async function callPrimaryMicroWorkRoute(
@@ -371,24 +431,6 @@ async function callEdgeFallbackSync(
   }
 }
 
-async function runFallbackWith409Retry(
-  triggerType: BoxSyncTriggerType,
-  selectedDateIso: string
-): Promise<BoxSyncResult> {
-  try {
-    return await callEdgeFallbackSync(triggerType, selectedDateIso);
-  } catch (err) {
-    const isLocked =
-      (err instanceof BoxSyncError && err.isTokenLocked) ||
-      (err instanceof Error && isTokenLockConflict(undefined, err.message));
-    if (!isLocked) {
-      throw err;
-    }
-    await waitMs(TOKEN_LOCK_RETRY_DELAY_MS);
-    return await callEdgeFallbackSync(triggerType, selectedDateIso);
-  }
-}
-
 async function executePrimaryOrFallbackSync(
   triggerType: BoxSyncTriggerType,
   selectedDateIso: string
@@ -400,25 +442,17 @@ async function executePrimaryOrFallbackSync(
   try {
     return await callPrimaryMicroWorkRoute(triggerType, selectedDateIso);
   } catch (err) {
-    // 1) Se HTTP 409 no endpoint primário -> aguarda 4s e tenta uma vez antes de falhar/fazer fallback
-    const isLocked =
-      (err instanceof BoxSyncError && err.isTokenLocked) ||
-      (err instanceof Error && isTokenLockConflict(undefined, err.message));
-    if (isLocked) {
-      await waitMs(TOKEN_LOCK_RETRY_DELAY_MS);
-      return await callPrimaryMicroWorkRoute(triggerType, selectedDateIso);
-    }
-
-    // 2) Fallback automático para Edge Function sync-box quando:
-    //    - token MicroWork ainda não foi configurado no backend (MICROWORK_TOKEN_MISSING)
-    //    - OU VITE_BOX_SYNC_URL customizada não está configurada/encontrada (404 / CORS / rede)
+    // Em caso de HTTP 409, propaga imediatamente com retryAfterSeconds para que a UI controle as 5 tentativas
+    // Fallback automático para Edge Function sync-box apenas quando:
+    // - token MicroWork ainda não foi configurado no backend (MICROWORK_TOKEN_MISSING)
+    // - OU VITE_BOX_SYNC_URL customizada não está configurada/encontrada (404 / CORS / rede)
     const shouldFallbackToEdge =
       err instanceof BoxSyncError &&
       (err.code === 'MICROWORK_TOKEN_MISSING' ||
         (hasExplicitViteUrl && (err.status === 404 || err.isCorsOrNetwork)));
 
     if (shouldFallbackToEdge) {
-      return await runFallbackWith409Retry(triggerType, selectedDateIso);
+      return await callEdgeFallbackSync(triggerType, selectedDateIso);
     }
 
     throw err;
@@ -445,6 +479,44 @@ export async function syncBoxFromMicroWork(
   activeSyncPromise = runPromise;
   activeSyncDateKey = targetDate;
   return runPromise;
+}
+
+export async function fetchCachedBoxSnapshot(selectedDate?: string): Promise<BoxSyncResult | null> {
+  const targetDate = isValidIsoDateString(selectedDate) ? selectedDate : getTodayBahiaIsoDate();
+  const panelToken = getPanelToken();
+  const headers: Record<string, string> = {
+    Accept: 'application/json',
+  };
+  if (panelToken) {
+    headers.Authorization = `Bearer ${panelToken}`;
+  }
+
+  try {
+    const res = await fetch(`/api/box/snapshot?date=${encodeURIComponent(targetDate)}`, {
+      method: 'GET',
+      headers,
+    });
+    if (res.status === 401) {
+      const errBody = (await res.json().catch(() => null)) as { code?: string } | null;
+      if (errBody?.code === 'PANEL_AUTH_REQUIRED') {
+        throw new BoxSyncError('Sessão do painel expirada.', {
+          status: 401,
+          code: errBody.code,
+          isPanelAuthRequired: true,
+        });
+      }
+      return null;
+    }
+    if (!res.ok) return null;
+    const parsed = (await res.json().catch(() => null)) as { snapshot?: unknown } | null;
+    if (!parsed?.snapshot) return null;
+    return parseSnapshotPayloadObject(parsed.snapshot, 'microwork-proxy', targetDate);
+  } catch (err) {
+    if (err instanceof BoxSyncError && err.isPanelAuthRequired) {
+      throw err;
+    }
+    return null;
+  }
 }
 
 export function getFallbackConsultoresList(): BoxConsultorItem[] {
@@ -515,5 +587,66 @@ export async function fetchBoxConsultores(forceRefresh = false): Promise<BoxCons
       throw err;
     }
     return getFallbackConsultoresList();
+  }
+}
+
+export async function fetchBoxOrderDetail(
+  orderId: string,
+  numeroOs?: string
+): Promise<OrdemServico | null> {
+  const cleanId = String(orderId || '').trim();
+  if (!cleanId) return null;
+
+  const panelToken = getPanelToken();
+  const headers: Record<string, string> = {
+    Accept: 'application/json',
+  };
+  if (panelToken) {
+    headers.Authorization = `Bearer ${panelToken}`;
+  }
+
+  try {
+    const query = numeroOs?.trim()
+      ? `?numeroOs=${encodeURIComponent(numeroOs.trim())}`
+      : '';
+    const res = await fetch(`/api/box/os/${encodeURIComponent(cleanId)}${query}`, {
+      method: 'GET',
+      headers,
+    });
+
+    if (res.status === 401) {
+      let code: string | undefined;
+      try {
+        const errBody = (await res.json()) as { code?: string };
+        code = errBody?.code;
+      } catch {
+        // Ignora erro de parse
+      }
+      if (code === 'PANEL_AUTH_REQUIRED') {
+        throw new BoxSyncError('Sessão do painel expirada.', {
+          status: 401,
+          code,
+          isPanelAuthRequired: true,
+        });
+      }
+      return null;
+    }
+
+    if (!res.ok) return null;
+    const parsed = (await res.json().catch(() => null)) as {
+      ok?: boolean;
+      ordem?: OrdemServico;
+    } | null;
+
+    if (!parsed?.ok || !parsed.ordem || typeof parsed.ordem !== 'object') {
+      return null;
+    }
+
+    return parsed.ordem;
+  } catch (err) {
+    if (err instanceof BoxSyncError && err.isPanelAuthRequired) {
+      throw err;
+    }
+    return null;
   }
 }

@@ -1,14 +1,23 @@
-import type { MixMercadoriaItem, RelatorioFilters, RelatorioPayload } from '../types/relatorio';
+import type {
+  MixMercadoriaItem,
+  RelatorioFilterOptions,
+  RelatorioFilters,
+  RelatorioPayload,
+} from '../types/relatorio';
 import { CONSULTOR_CATALOG, getTodayBahiaIsoDate, TECNICO_CATALOG } from './boxNormalize';
 import { getPanelToken } from './panelAuth';
 
 export class RelatorioSyncError extends Error {
   status?: number;
   code?: string;
+  stage?: string;
+  missingVars?: string[];
+  partialFilterOptions?: Partial<RelatorioFilterOptions>;
   isTokenLocked: boolean;
   isAuthError: boolean;
   isForbidden: boolean;
   isTokenMissing: boolean;
+  isConfigMissing: boolean;
   isPanelAuthRequired: boolean;
 
   constructor(
@@ -16,10 +25,14 @@ export class RelatorioSyncError extends Error {
     options?: {
       status?: number;
       code?: string;
+      stage?: string;
+      missingVars?: string[];
+      partialFilterOptions?: Partial<RelatorioFilterOptions>;
       isTokenLocked?: boolean;
       isAuthError?: boolean;
       isForbidden?: boolean;
       isTokenMissing?: boolean;
+      isConfigMissing?: boolean;
       isPanelAuthRequired?: boolean;
     }
   ) {
@@ -27,10 +40,14 @@ export class RelatorioSyncError extends Error {
     this.name = 'RelatorioSyncError';
     this.status = options?.status;
     this.code = options?.code;
+    this.stage = options?.stage;
+    this.missingVars = options?.missingVars;
+    this.partialFilterOptions = options?.partialFilterOptions;
     this.isTokenLocked = Boolean(options?.isTokenLocked);
     this.isAuthError = Boolean(options?.isAuthError);
     this.isForbidden = Boolean(options?.isForbidden);
     this.isTokenMissing = Boolean(options?.isTokenMissing);
+    this.isConfigMissing = Boolean(options?.isConfigMissing);
     this.isPanelAuthRequired = Boolean(options?.isPanelAuthRequired);
   }
 }
@@ -176,6 +193,14 @@ async function performSyncRequest(filters: RelatorioFilters): Promise<RelatorioP
   if (!res.ok) {
     const obj = parsed && typeof parsed === 'object' ? (parsed as Record<string, unknown>) : {};
     const code = typeof obj.code === 'string' ? obj.code : undefined;
+    const stage = typeof obj.stage === 'string' ? obj.stage : undefined;
+    const missingVars = Array.isArray(obj.missingVars)
+      ? obj.missingVars.filter((x): x is string => typeof x === 'string')
+      : undefined;
+    const partialFilterOptions =
+      obj.partialFilterOptions && typeof obj.partialFilterOptions === 'object'
+        ? (obj.partialFilterOptions as Partial<RelatorioFilterOptions>)
+        : undefined;
     const msg =
       typeof obj.error === 'string' && obj.error.trim()
         ? obj.error.trim()
@@ -184,6 +209,9 @@ async function performSyncRequest(filters: RelatorioFilters): Promise<RelatorioP
     throw new RelatorioSyncError(msg, {
       status: res.status,
       code,
+      stage,
+      missingVars,
+      partialFilterOptions,
       isTokenLocked:
         res.status === 409 ||
         code === 'MICROWORK_CONFLICT' ||
@@ -191,6 +219,7 @@ async function performSyncRequest(filters: RelatorioFilters): Promise<RelatorioP
       isAuthError: res.status === 401 || code === 'MICROWORK_AUTH_ERROR',
       isForbidden: res.status === 403 || code === 'MICROWORK_FORBIDDEN',
       isTokenMissing: code === 'MICROWORK_TOKEN_MISSING',
+      isConfigMissing: code === 'MICROWORK_CONFIG_MISSING',
       isPanelAuthRequired: code === 'PANEL_AUTH_REQUIRED',
     });
   }

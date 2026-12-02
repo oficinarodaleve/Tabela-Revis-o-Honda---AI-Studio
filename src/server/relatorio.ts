@@ -64,12 +64,16 @@ export interface MicroWorkRelatorioResponse {
   ok: boolean;
   status: number;
   code?:
+    | 'MICROWORK_CONFIG_MISSING'
     | 'MICROWORK_TOKEN_MISSING'
     | 'MICROWORK_AUTH_ERROR'
     | 'MICROWORK_FORBIDDEN'
     | 'MICROWORK_CONFLICT'
     | 'MICROWORK_NETWORK_ERROR'
     | 'MICROWORK_ERROR';
+  stage?: 'config' | 'ObterMultiSelect' | 'Dados do Relatório';
+  missingVars?: string[];
+  partialFilterOptions?: Partial<RelatorioFilterOptions>;
   data?: RelatorioPayload;
   errorMessage?: string;
 }
@@ -96,33 +100,221 @@ function sanitizeMicroWorkCookie(raw?: string | null): string {
     .trim();
 }
 
-function resolveRelatorioTargetUrl(baseUrl: string): { url: string; isDedicatedEndpoint: boolean } {
-  const dedicated = process.env.MICROWORK_RELATORIO_API_URL?.trim();
-  const override = dedicated || process.env.MICROWORK_API_URL?.trim() || process.env.MICROWORK_BOX_GRID_URL?.trim();
-  if (!override) {
-    return {
-      url: `${baseUrl}/api/servico/os/grid/obtergrid`,
-      isDedicatedEndpoint: false,
-    };
-  }
+function stripHtmlSnippet(raw: string, maxLen = 180): string {
+  const cleaned = String(raw || '')
+    .replace(/<style[\s\S]*?<\/style>/gi, ' ')
+    .replace(/<script[\s\S]*?<\/script>/gi, ' ')
+    .replace(/<[^>]+>/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!cleaned) return '';
+  return cleaned.length > maxLen ? `${cleaned.slice(0, maxLen)}...` : cleaned;
+}
 
-  let parsed: URL;
+function tryParseMicroWorkJsonResponse(
+  rawText: string,
+  contentTypeHeader: string | null
+): { ok: boolean; parsed?: unknown; isHtml: boolean; contentType: string } {
+  const contentType = String(contentTypeHeader || '').trim().toLowerCase();
+  const trimmed = rawText.trim();
+  const looksHtml =
+    contentType.includes('text/html') ||
+    contentType.includes('application/xhtml') ||
+    /^<!doctype|^<html/i.test(trimmed);
+
+  if (looksHtml) {
+    return { ok: false, isHtml: true, contentType: contentType || 'text/html' };
+  }
+  if (!trimmed) {
+    return { ok: true, parsed: [], isHtml: false, contentType: contentType || 'empty' };
+  }
+  if (
+    contentType &&
+    !contentType.includes('json') &&
+    !contentType.includes('text/plain') &&
+    !trimmed.startsWith('{') &&
+    !trimmed.startsWith('[')
+  ) {
+    return { ok: false, isHtml: false, contentType };
+  }
   try {
-    parsed = new URL(override);
+    return {
+      ok: true,
+      parsed: JSON.parse(trimmed),
+      isHtml: false,
+      contentType: contentType || 'application/json',
+    };
   } catch {
-    throw new Error('URL configurada para o Relatório MicroWork inválida.');
+    return { ok: false, isHtml: false, contentType: contentType || 'unknown' };
   }
-  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
-    throw new Error('A URL do Relatório MicroWork deve usar protocolo http ou https.');
-  }
-  if (isBlockedMicroWorkHost(parsed.hostname)) {
-    throw new Error('Host configurado para o Relatório MicroWork não permitido.');
+}
+
+function parseMultiSelectPayload(payload: unknown): Partial<RelatorioFilterOptions> {
+  const consultores = new Set<string>();
+  const tecnicos = new Set<string>();
+  const tiposOs = new Set<string>();
+
+  const extractLabels = (arr: unknown): string[] => {
+    if (!Array.isArray(arr)) return [];
+    return arr
+      .map((entry) => {
+        if (typeof entry === 'string' || typeof entry === 'number') {
+          return String(entry).trim();
+        }
+        if (entry && typeof entry === 'object') {
+          return pickString(entry as Record<string, unknown>, [
+            'Nome',
+            'nome',
+            'Text',
+            'text',
+            'Label',
+            'label',
+            'Descricao',
+            'descricao',
+            'Valor',
+            'valor',
+          ]);
+        }
+        return '';
+      })
+      .filter((s) => Boolean(s) && s !== '—');
+  };
+
+  if (payload && typeof payload === 'object' && !Array.isArray(payload)) {
+    const obj = payload as Record<string, unknown>;
+    const rawConsultores = pickField(obj, ['consultores', 'listaConsultores', 'Consultor']);
+    const rawTecnicos = pickField(obj, ['tecnicos', 'listaTecnicos', 'mecanicos', 'Tecnico']);
+    const rawTipos = pickField(obj, ['tiposOs', 'tipos_os', 'tipos', 'listaTiposOs', 'TipoOS']);
+
+    for (const c of extractLabels(rawConsultores)) {
+      const resolved = resolveConsultorInfo(c).name;
+      if (resolved && resolved !== '—') consultores.add(resolved);
+    }
+    for (const t of extractLabels(rawTecnicos)) {
+      const resolved = resolveTecnicoInfo(t).name;
+      if (resolved && resolved !== '—') tecnicos.add(resolved);
+    }
+    for (const tp of extractLabels(rawTipos)) {
+      tiposOs.add(tp);
+    }
   }
 
   return {
-    url: parsed.toString(),
-    isDedicatedEndpoint: Boolean(dedicated),
+    ...(consultores.size > 0
+      ? { consultores: Array.from(consultores).sort((a, b) => a.localeCompare(b, 'pt-BR')) }
+      : {}),
+    ...(tecnicos.size > 0
+      ? { tecnicos: Array.from(tecnicos).sort((a, b) => a.localeCompare(b, 'pt-BR')) }
+      : {}),
+    ...(tiposOs.size > 0
+      ? { tiposOs: Array.from(tiposOs).sort((a, b) => a.localeCompare(b, 'pt-BR')) }
+      : {}),
   };
+}
+
+async function fetchRelatorioMultiSelectOptions(ctx: {
+  baseUrl: string;
+  schema: string;
+  token: string;
+  baseToken: string;
+  cookie: string;
+  mes: string;
+  dataInicial: string;
+  dataFinal: string;
+}): Promise<{
+  ok: boolean;
+  status: number;
+  options: Partial<RelatorioFilterOptions>;
+  errorMessage?: string;
+}> {
+  const multiSelectUrl = `${ctx.baseUrl}/Relatorio/ObterMultiSelect`;
+  const headers: Record<string, string> = {
+    Accept: 'application/json, text/javascript, */*; q=0.01',
+    'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8',
+    'X-Requested-With': 'XMLHttpRequest',
+    Origin: 'https://microworkcloud.com.br',
+    Referer: 'https://microworkcloud.com.br/cloud/',
+    'x-schema': ctx.schema,
+  };
+  if (ctx.token) headers.Authorization = `Bearer ${ctx.token}`;
+  if (ctx.cookie) headers.Cookie = ctx.cookie;
+
+  const formBody = new URLSearchParams({
+    mes: ctx.mes,
+    dataInicial: ctx.dataInicial,
+    dataFinal: ctx.dataFinal,
+  }).toString();
+
+  try {
+    const { resp, rawText, contentType } = await enqueueMicroWorkSessionCall(async () => {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 15000);
+      try {
+        const r = await fetch(multiSelectUrl, {
+          method: 'POST',
+          headers,
+          body: formBody,
+          signal: controller.signal,
+        });
+        captureMicroWorkNewToken(r.headers, ctx.baseToken);
+        const bodyText = await r.text();
+        return { resp: r, rawText: bodyText, contentType: r.headers.get('content-type') };
+      } finally {
+        clearTimeout(timer);
+      }
+    });
+
+    const jsonCheck = tryParseMicroWorkJsonResponse(rawText, contentType);
+    if (!resp.ok || !jsonCheck.ok) {
+      const snippet = stripHtmlSnippet(rawText, 160);
+      console.warn(
+        `[RELATORIO SYNC] Etapa ObterMultiSelect falhou · URL=${multiSelectUrl} · HTTP=${resp.status} · Content-Type=${jsonCheck.contentType} · detalhe=${snippet || 'sem corpo'}`
+      );
+      return {
+        ok: false,
+        status: resp.status || 502,
+        options: {},
+        errorMessage: jsonCheck.isHtml
+          ? `Etapa ObterMultiSelect retornou HTML (HTTP ${resp.status}).`
+          : `Etapa ObterMultiSelect retornou HTTP ${resp.status}${snippet ? `: ${snippet}` : ''}.`,
+      };
+    }
+
+    const parsedOptions = parseMultiSelectPayload(jsonCheck.parsed);
+    console.log(
+      `[RELATORIO SYNC] Etapa ObterMultiSelect OK · URL=${multiSelectUrl} · HTTP=${resp.status}`
+    );
+    return {
+      ok: true,
+      status: resp.status,
+      options: parsedOptions,
+    };
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : 'Erro desconhecido';
+    console.warn(`[RELATORIO SYNC] Etapa ObterMultiSelect exceção · URL=${multiSelectUrl} · erro=${msg}`);
+    return {
+      ok: false,
+      status: 502,
+      options: {},
+      errorMessage: `Etapa ObterMultiSelect falhou: ${msg}`,
+    };
+  }
+}
+
+function resolveValidatedDedicatedRelatorioUrl(rawUrl: string): string {
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    throw new Error('URL configurada em MICROWORK_RELATORIO_API_URL é inválida.');
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    throw new Error('MICROWORK_RELATORIO_API_URL deve usar protocolo http ou https.');
+  }
+  if (isBlockedMicroWorkHost(parsed.hostname)) {
+    throw new Error('Host configurado em MICROWORK_RELATORIO_API_URL não permitido.');
+  }
+  return parsed.toString();
 }
 
 function parseNumberBR(val: unknown): number {
@@ -872,98 +1064,147 @@ export async function fetchMicroWorkRelatorio(params?: {
   }
 
   const run = (async (): Promise<MicroWorkRelatorioResponse> => {
-    await ensureDatabaseSeeded();
-    const row = await getIntegrationRow('microwork');
-    const config = safeJsonParse<StoredMicroWorkConfig>(row?.configJson, {
-      endpoint_url: DEFAULT_MICROWORK_BASE_URL,
-      schema: DEFAULT_MICROWORK_SCHEMA,
-      company_id: DEFAULT_MICROWORK_COMPANY_ID,
-    });
+    try {
+      await ensureDatabaseSeeded();
+      const row = await getIntegrationRow('microwork');
+      const config = safeJsonParse<StoredMicroWorkConfig>(row?.configJson, {
+        endpoint_url: DEFAULT_MICROWORK_BASE_URL,
+        schema: DEFAULT_MICROWORK_SCHEMA,
+        company_id: DEFAULT_MICROWORK_COMPANY_ID,
+      });
 
-    const baseUrl = normalizeMicroWorkBaseUrl(
-      process.env.MICROWORK_BASE_URL?.trim() || config.endpoint_url
-    );
-    const { url: targetUrl, isDedicatedEndpoint } = resolveRelatorioTargetUrl(baseUrl);
-    const schema = normalizeMicroWorkSchema(process.env.MICROWORK_SCHEMA?.trim() || config.schema);
-    const companyIdStr = normalizeMicroWorkCompanyId(
-      process.env.MICROWORK_COMPANY_ID?.trim() || config.company_id
-    );
-    const companyIdNum = Number.parseInt(companyIdStr, 10) || 3;
-    const baseToken = normalizeBearerToken(process.env.MICROWORK_TOKEN || row?.secretValue || '');
-    const token = getEffectiveMicroWorkToken(row?.secretValue);
-    const cookie = sanitizeMicroWorkCookie(process.env.MICROWORK_COOKIE);
-
-    if (!token && !cookie) {
-      return {
-        ok: false,
-        status: 503,
-        code: 'MICROWORK_TOKEN_MISSING',
-        errorMessage:
-          'Credenciais do MicroWork não configuradas no servidor (MICROWORK_TOKEN / MICROWORK_COOKIE ou Gestor → Integrações → MicroWork).',
-      };
-    }
-
-    const startRange = buildBrazilDayRangeIso(dataInicial);
-    const endRange = buildBrazilDayRangeIso(dataFinal);
-    const headers: Record<string, string> = {
-      Accept: 'application/json, text/plain, */*',
-      'Content-Type': 'application/json; charset=UTF-8',
-      Origin: 'https://microworkcloud.com.br',
-      Referer: 'https://microworkcloud.com.br/cloud/',
-      'x-schema': schema,
-    };
-    if (token) headers.Authorization = `Bearer ${token}`;
-    if (cookie) headers.Cookie = cookie;
-
-    const MAX_PAGES = isDedicatedEndpoint ? 1 : 5;
-    const PAGE_SIZE = 200;
-    const collectedRows: unknown[] = [];
-
-    for (let page = 0; page < MAX_PAGES; page += 1) {
-      const skip = page * PAGE_SIZE;
-      const bodyPayload = isDedicatedEndpoint
-        ? {
-            mes,
-            dataInicial,
-            dataFinal,
-            consultor: consultor === 'TODOS' ? null : consultor,
-            tecnico: tecnico === 'TODOS' ? null : tecnico,
-            tipoOs: tipoOs === 'TODOS' ? null : tipoOs,
-            IdEmpresa: companyIdNum,
-            PeriodoInicial: startRange.periodoInicial,
-            PeriodoFinal: endRange.periodoFinal,
-          }
-        : {
-            Params: {},
-            NumeroFrota: null,
-            Prisma: null,
-            Fabricante: null,
-            Seguradora: null,
-            Skip: skip,
-            Take: PAGE_SIZE,
-            Sort: [],
-            Group: [],
-            IdOS: null,
-            IdEmpresa: companyIdNum,
-            NumeroOS: '',
-            Placa: '',
-            Chassi: null,
-            MercadoriaAEntregar: false,
-            Pessoa: null,
-            IdOSSituacoes: [],
-            IdConsultores: [],
-            IdPeriodoSelecionado: 1,
-            PeriodoInicial: startRange.periodoInicial,
-            PeriodoFinal: endRange.periodoFinal,
-            IdsOSTipoBase: [],
-            IdOSRecepcaoTipo: null,
-            NumeroColeta: null,
-          };
-
+      let baseUrl = DEFAULT_MICROWORK_BASE_URL;
       try {
-        const { resp, rawText } = await enqueueMicroWorkSessionCall(async () => {
+        baseUrl = normalizeMicroWorkBaseUrl(
+          process.env.MICROWORK_BASE_URL?.trim() || config.endpoint_url
+        );
+      } catch (urlErr) {
+        const msg = urlErr instanceof Error ? urlErr.message : 'URL base MicroWork inválida.';
+        console.error(`[RELATORIO SYNC] Etapa config falhou: ${msg}`);
+        return {
+          ok: false,
+          status: 400,
+          code: 'MICROWORK_CONFIG_MISSING',
+          stage: 'config',
+          errorMessage: msg,
+        };
+      }
+
+      const envSchema = process.env.MICROWORK_SCHEMA?.trim() || '';
+      const rawSchema = envSchema || config.schema?.trim() || '';
+      const schema = normalizeMicroWorkSchema(rawSchema);
+      const companyIdStr = normalizeMicroWorkCompanyId(
+        process.env.MICROWORK_COMPANY_ID?.trim() || config.company_id
+      );
+      const companyIdNum = Number.parseInt(companyIdStr, 10) || 3;
+
+      const envToken = normalizeBearerToken(process.env.MICROWORK_TOKEN || '');
+      const dbToken = normalizeBearerToken(row?.secretValue || '');
+      const baseToken = envToken || dbToken;
+      const token = getEffectiveMicroWorkToken(row?.secretValue);
+      const cookie = sanitizeMicroWorkCookie(process.env.MICROWORK_COOKIE);
+      const dedicatedRelatorioRaw = process.env.MICROWORK_RELATORIO_API_URL?.trim() || '';
+
+      const missingVars: string[] = [];
+      if (!dedicatedRelatorioRaw) missingVars.push('MICROWORK_RELATORIO_API_URL');
+      if (!rawSchema) missingVars.push('MICROWORK_SCHEMA');
+      if (!token) missingVars.push('MICROWORK_TOKEN');
+      if (!cookie) missingVars.push('MICROWORK_COOKIE');
+
+      if (!rawSchema || (!token && !cookie)) {
+        const msg = `Configuração do MicroWork incompleta no servidor. Variáveis ausentes: ${missingVars.join(', ')}.`;
+        console.warn(`[RELATORIO SYNC] Etapa config falhou (HTTP 400): ${msg}`);
+        return {
+          ok: false,
+          status: 400,
+          code: 'MICROWORK_CONFIG_MISSING',
+          stage: 'config',
+          missingVars,
+          errorMessage: msg,
+        };
+      }
+
+      // Etapa 1: Busca de opções de filtro/multiselect (/Relatorio/ObterMultiSelect)
+      const multiSelectResult = await fetchRelatorioMultiSelectOptions({
+        baseUrl,
+        schema,
+        token,
+        baseToken,
+        cookie,
+        mes,
+        dataInicial,
+        dataFinal,
+      });
+
+      const effectiveTokenAfterMulti = getEffectiveMicroWorkToken(row?.secretValue);
+
+      // Etapa 2: Validação do endpoint principal de Dados Consolidados do Relatório
+      if (!dedicatedRelatorioRaw) {
+        const msg =
+          'Etapa "Dados do Relatório": variável MICROWORK_RELATORIO_API_URL não configurada no servidor (Settings → Secrets). ' +
+          (multiSelectResult.ok
+            ? 'Opções de filtro (ObterMultiSelect) carregadas.'
+            : `Etapa ObterMultiSelect: ${multiSelectResult.errorMessage || `HTTP ${multiSelectResult.status}`}`);
+        console.warn(`[RELATORIO SYNC] ${msg}`);
+        return {
+          ok: false,
+          status: 400,
+          code: 'MICROWORK_CONFIG_MISSING',
+          stage: 'Dados do Relatório',
+          missingVars,
+          partialFilterOptions: multiSelectResult.options,
+          errorMessage: msg,
+        };
+      }
+
+      let targetUrl: string;
+      try {
+        targetUrl = resolveValidatedDedicatedRelatorioUrl(dedicatedRelatorioRaw);
+      } catch (urlErr) {
+        const msg =
+          urlErr instanceof Error ? urlErr.message : 'MICROWORK_RELATORIO_API_URL inválida.';
+        console.error(`[RELATORIO SYNC] Etapa Dados do Relatório URL inválida: ${msg}`);
+        return {
+          ok: false,
+          status: 400,
+          code: 'MICROWORK_CONFIG_MISSING',
+          stage: 'Dados do Relatório',
+          partialFilterOptions: multiSelectResult.options,
+          errorMessage: msg,
+        };
+      }
+
+      const startRange = buildBrazilDayRangeIso(dataInicial);
+      const endRange = buildBrazilDayRangeIso(dataFinal);
+      const headers: Record<string, string> = {
+        Accept: 'application/json, text/plain, */*',
+        'Content-Type': 'application/json; charset=UTF-8',
+        Origin: 'https://microworkcloud.com.br',
+        Referer: 'https://microworkcloud.com.br/cloud/',
+        'x-schema': schema,
+      };
+      if (effectiveTokenAfterMulti) headers.Authorization = `Bearer ${effectiveTokenAfterMulti}`;
+      if (cookie) headers.Cookie = cookie;
+
+      const bodyPayload = {
+        mes,
+        dataInicial,
+        dataFinal,
+        consultor: consultor === 'TODOS' ? null : consultor,
+        tecnico: tecnico === 'TODOS' ? null : tecnico,
+        tipoOs: tipoOs === 'TODOS' ? null : tipoOs,
+        IdEmpresa: companyIdNum,
+        PeriodoInicial: startRange.periodoInicial,
+        PeriodoFinal: endRange.periodoFinal,
+      };
+
+      let resp: globalThis.Response;
+      let rawText: string;
+      let contentType: string | null;
+      try {
+        const callResult = await enqueueMicroWorkSessionCall(async () => {
           const controller = new AbortController();
-          const timer = setTimeout(() => controller.abort(), 15000);
+          const timer = setTimeout(() => controller.abort(), 30000);
           try {
             const r = await fetch(targetUrl, {
               method: 'POST',
@@ -973,134 +1214,190 @@ export async function fetchMicroWorkRelatorio(params?: {
             });
             captureMicroWorkNewToken(r.headers, baseToken);
             const bodyText = await r.text();
-            return { resp: r, rawText: bodyText };
+            return { resp: r, rawText: bodyText, contentType: r.headers.get('content-type') };
           } finally {
             clearTimeout(timer);
           }
         });
-
-        let parsed: unknown = undefined;
-        let jsonValid = false;
-        if (rawText.trim().length > 0) {
-          try {
-            parsed = JSON.parse(rawText);
-            jsonValid = true;
-          } catch {
-            jsonValid = false;
-          }
-        } else if (resp.ok) {
-          parsed = [];
-          jsonValid = true;
-        }
-
-        if (!resp.ok) {
-          const authHint =
-            resp.status === 401
-              ? 'sessão/token do MicroWork expirado ou inválido'
-              : resp.status === 403
-                ? 'acesso restrito pelo MicroWork para este schema/empresa'
-                : '';
-          const statusLabel = `HTTP ${resp.status}${
-            authHint ? ` (${authHint})` : resp.statusText ? ` (${resp.statusText})` : ''
-          }`;
-          const code: MicroWorkRelatorioResponse['code'] =
-            resp.status === 401
-              ? 'MICROWORK_AUTH_ERROR'
-              : resp.status === 403
-                ? 'MICROWORK_FORBIDDEN'
-                : resp.status === 409
-                  ? 'MICROWORK_CONFLICT'
-                  : 'MICROWORK_ERROR';
-
-          return {
-            ok: false,
-            status: resp.status,
-            code,
-            errorMessage: statusLabel,
-          };
-        }
-
-        if (!jsonValid) {
-          const looksHtml = /<!doctype|<html/i.test(rawText);
-          return {
-            ok: false,
-            status: 502,
-            code: 'MICROWORK_ERROR',
-            errorMessage: looksHtml
-              ? 'A resposta do MicroWork veio em HTML em vez de JSON. Verifique o token/cookie no servidor.'
-              : 'A resposta do MicroWork não retornou um JSON válido.',
-          };
-        }
-
-        if (isPreAggregatedReportPayload(parsed)) {
-          const consultoresRes = await fetchMicroWorkConsultores(false);
-          const preAggMap = buildConsultorPeopleMap(consultoresRes.consultores);
-          return {
-            ok: true,
-            status: resp.status,
-            data: normalizePreAggregatedPayload(
-              parsed,
-              dataInicial,
-              dataFinal,
-              preAggMap,
-              consultoresRes.consultores
-            ),
-          };
-        }
-
-        const pageRows = extractOrdersArrayFromPayload(parsed) || [];
-        collectedRows.push(...pageRows);
-        if (pageRows.length < PAGE_SIZE) {
-          break;
-        }
+        resp = callResult.resp;
+        rawText = callResult.rawText;
+        contentType = callResult.contentType;
       } catch (err) {
         const isTimeout = err instanceof Error && err.name === 'AbortError';
+        const msg = isTimeout
+          ? 'Tempo limite excedido ao consultar o relatório da oficina no MicroWork.'
+          : err instanceof Error
+            ? err.message
+            : 'Erro de rede ao conectar com o MicroWork.';
+        console.error(
+          `[RELATORIO SYNC] Etapa Dados do Relatório falhou · URL=${targetUrl} · erro=${msg}`
+        );
         return {
           ok: false,
           status: isTimeout ? 504 : 502,
           code: 'MICROWORK_NETWORK_ERROR',
-          errorMessage: isTimeout
-            ? 'Tempo limite excedido ao consultar o relatório da oficina no MicroWork.'
-            : err instanceof Error
-              ? err.message
-              : 'Erro de rede ao conectar com o MicroWork.',
+          stage: 'Dados do Relatório',
+          partialFilterOptions: multiSelectResult.options,
+          errorMessage: `Etapa "Dados do Relatório": ${msg}`,
         };
       }
-    }
 
-    const effectiveTokenAfter = getEffectiveMicroWorkToken(row?.secretValue);
-    const consultoresRes = await fetchMicroWorkConsultores(false);
-    const missingPeopleMap = await resolveMissingMicroWorkPeople(collectedRows, {
-      baseUrl,
-      schema,
-      token: effectiveTokenAfter,
-      cookie,
-    });
-    const combinedPeopleMap = buildConsultorPeopleMap(consultoresRes.consultores);
-    for (const [k, v] of missingPeopleMap.entries()) {
-      if (!combinedPeopleMap.has(k)) {
-        combinedPeopleMap.set(k, v);
+      const jsonCheck = tryParseMicroWorkJsonResponse(rawText, contentType);
+      const snippet = stripHtmlSnippet(rawText, 200);
+
+      if (!resp.ok) {
+        const authHint =
+          resp.status === 401
+            ? 'sessão/token do MicroWork expirado ou inválido'
+            : resp.status === 403
+              ? 'acesso restrito pelo MicroWork para este schema/empresa'
+              : resp.status === 404
+                ? 'endpoint não encontrado'
+                : '';
+        const statusLabel = `HTTP ${resp.status}${
+          authHint ? ` (${authHint})` : resp.statusText ? ` (${resp.statusText})` : ''
+        }`;
+        const code: MicroWorkRelatorioResponse['code'] =
+          resp.status === 401
+            ? 'MICROWORK_AUTH_ERROR'
+            : resp.status === 403
+              ? 'MICROWORK_FORBIDDEN'
+              : resp.status === 409
+                ? 'MICROWORK_CONFLICT'
+                : 'MICROWORK_ERROR';
+        const safeStatus = resp.status >= 500 ? 502 : resp.status;
+        const detailSuffix = snippet ? ` — ${snippet}` : '';
+        console.error(
+          `[RELATORIO SYNC] Etapa Dados do Relatório erro · URL=${targetUrl} · HTTP=${resp.status} · Content-Type=${jsonCheck.contentType} · detalhe=${snippet || 'sem corpo'}`
+        );
+        return {
+          ok: false,
+          status: safeStatus,
+          code,
+          stage: 'Dados do Relatório',
+          partialFilterOptions: multiSelectResult.options,
+          errorMessage: `Etapa "Dados do Relatório": ${statusLabel}${detailSuffix}`,
+        };
       }
+
+      if (!jsonCheck.ok) {
+        const msg = jsonCheck.isHtml
+          ? `A resposta do MicroWork veio em HTML (${jsonCheck.contentType}) em vez de JSON${snippet ? `: ${snippet}` : '.'}`
+          : `Content-Type inesperado (${jsonCheck.contentType}) ou JSON inválido recebido do MicroWork${snippet ? `: ${snippet}` : '.'}`;
+        console.error(
+          `[RELATORIO SYNC] Etapa Dados do Relatório resposta não-JSON · URL=${targetUrl} · HTTP=${resp.status} · Content-Type=${jsonCheck.contentType}`
+        );
+        return {
+          ok: false,
+          status: 502,
+          code: 'MICROWORK_ERROR',
+          stage: 'Dados do Relatório',
+          partialFilterOptions: multiSelectResult.options,
+          errorMessage: `Etapa "Dados do Relatório": ${msg}`,
+        };
+      }
+
+      const parsed = jsonCheck.parsed;
+      const effectiveTokenAfter = getEffectiveMicroWorkToken(row?.secretValue);
+      const consultoresRes = await fetchMicroWorkConsultores(false);
+
+      if (isPreAggregatedReportPayload(parsed)) {
+        const preAggMap = buildConsultorPeopleMap(consultoresRes.consultores);
+        const normalizedPre = normalizePreAggregatedPayload(
+          parsed,
+          dataInicial,
+          dataFinal,
+          preAggMap,
+          consultoresRes.consultores
+        );
+        if (multiSelectResult.options.consultores?.length) {
+          normalizedPre.filterOptions.consultores = Array.from(
+            new Set([...normalizedPre.filterOptions.consultores, ...multiSelectResult.options.consultores])
+          ).sort((a, b) => a.localeCompare(b, 'pt-BR'));
+        }
+        if (multiSelectResult.options.tecnicos?.length) {
+          normalizedPre.filterOptions.tecnicos = Array.from(
+            new Set([...normalizedPre.filterOptions.tecnicos, ...multiSelectResult.options.tecnicos])
+          ).sort((a, b) => a.localeCompare(b, 'pt-BR'));
+        }
+        if (multiSelectResult.options.tiposOs?.length) {
+          normalizedPre.filterOptions.tiposOs = Array.from(
+            new Set([...normalizedPre.filterOptions.tiposOs, ...multiSelectResult.options.tiposOs])
+          ).sort((a, b) => a.localeCompare(b, 'pt-BR'));
+        }
+        console.log(
+          `[RELATORIO SYNC] Sucesso (pré-agregado) · URL=${targetUrl} · HTTP=${resp.status}`
+        );
+        return {
+          ok: true,
+          status: 200,
+          data: normalizedPre,
+        };
+      }
+
+      const collectedRows = extractOrdersArrayFromPayload(parsed) || [];
+      const missingPeopleMap = await resolveMissingMicroWorkPeople(collectedRows, {
+        baseUrl,
+        schema,
+        token: effectiveTokenAfter,
+        cookie,
+      });
+      const combinedPeopleMap = buildConsultorPeopleMap(consultoresRes.consultores);
+      for (const [k, v] of missingPeopleMap.entries()) {
+        if (!combinedPeopleMap.has(k)) {
+          combinedPeopleMap.set(k, v);
+        }
+      }
+
+      const aggregated = aggregateOrdersToRelatorio(
+        collectedRows,
+        {
+          dataInicial,
+          dataFinal,
+          consultor,
+          tecnico,
+          tipoOs,
+        },
+        combinedPeopleMap,
+        consultoresRes.consultores
+      );
+
+      if (multiSelectResult.options.consultores?.length) {
+        aggregated.filterOptions.consultores = Array.from(
+          new Set([...aggregated.filterOptions.consultores, ...multiSelectResult.options.consultores])
+        ).sort((a, b) => a.localeCompare(b, 'pt-BR'));
+      }
+      if (multiSelectResult.options.tecnicos?.length) {
+        aggregated.filterOptions.tecnicos = Array.from(
+          new Set([...aggregated.filterOptions.tecnicos, ...multiSelectResult.options.tecnicos])
+        ).sort((a, b) => a.localeCompare(b, 'pt-BR'));
+      }
+      if (multiSelectResult.options.tiposOs?.length) {
+        aggregated.filterOptions.tiposOs = Array.from(
+          new Set([...aggregated.filterOptions.tiposOs, ...multiSelectResult.options.tiposOs])
+        ).sort((a, b) => a.localeCompare(b, 'pt-BR'));
+      }
+
+      console.log(
+        `[RELATORIO SYNC] Sucesso · URL=${targetUrl} · HTTP=${resp.status} · registros=${collectedRows.length}`
+      );
+      return {
+        ok: true,
+        status: 200,
+        data: aggregated,
+      };
+    } catch (unexpectedErr) {
+      const msg =
+        unexpectedErr instanceof Error ? unexpectedErr.message : 'Erro interno inesperado no relatório.';
+      console.error(`[RELATORIO SYNC] Exceção capturada sem propagar HTTP 500: ${msg}`);
+      return {
+        ok: false,
+        status: 502,
+        code: 'MICROWORK_ERROR',
+        stage: 'Dados do Relatório',
+        errorMessage: `Falha ao processar o relatório da oficina: ${msg}`,
+      };
     }
-
-    const aggregated = aggregateOrdersToRelatorio(
-      collectedRows,
-      {
-        dataInicial,
-        dataFinal,
-        consultor,
-        tecnico,
-        tipoOs,
-      },
-      combinedPeopleMap,
-      consultoresRes.consultores
-    );
-
-    return {
-      ok: true,
-      status: 200,
-      data: aggregated,
-    };
   })().finally(() => {
     if (inFlightRelatorioRequests.get(cacheKey) === run) {
       inFlightRelatorioRequests.delete(cacheKey);

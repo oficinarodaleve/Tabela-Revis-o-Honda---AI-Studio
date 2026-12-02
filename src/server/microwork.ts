@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import net from 'node:net';
 import { eq } from 'drizzle-orm';
 import { db } from '../db/index.ts';
@@ -5,6 +6,7 @@ import {
   ensureDatabaseSeeded,
   getIntegrationRow,
   getLastPriceSync,
+  getSettingValue,
   upsertSettingValue,
 } from '../db/repository.ts';
 import { integrations, partPrices, parts } from '../db/schema.ts';
@@ -15,9 +17,12 @@ import {
   CONSULTOR_CATALOG,
   type ExtraPersonLookupEntry,
   extractOrdersArrayFromPayload,
+  getTodayBahiaIsoDate,
+  groupAndMapRows,
   isValidIsoDateString,
   normalizeBoxRowsToCanonical,
   normalizeForSearch,
+  type OrdemServico,
   resolveConsultorInfo,
 } from '../utils/boxNormalize.ts';
 
@@ -999,6 +1004,10 @@ export function startWeeklySyncScheduler() {
 
   const checkAndRun = async () => {
     try {
+      if (isBoxSyncLocked()) {
+        console.log('[BOX SYNC] Rotina agendada adiada porque há sincronização do BOX em andamento.');
+        return;
+      }
       const row = await getIntegrationRow('microwork');
       if (!row) return;
       const cfg = safeJsonParse<StoredMicroWorkConfig>(row.configJson, {});
@@ -1020,6 +1029,21 @@ export function startWeeklySyncScheduler() {
   }, SIX_HOURS_MS);
 }
 
+export type BoxSyncTrigger = 'manual' | 'automatic' | 'scheduled';
+
+export const BOX_SYNC_LOCK_STALE_MS = 3 * 60 * 1000;
+export const BOX_SYNC_RETRY_AFTER_SECONDS = 5;
+export const BOX_SYNC_HTTP_TIMEOUT_MS = 75_000;
+const BOX_SNAPSHOT_CACHE_SETTING_KEY = 'box_last_snapshot_cache';
+
+export interface BoxSyncLockState {
+  locked: boolean;
+  lockId: string | null;
+  startedAtMs: number | null;
+  startedAtIso: string | null;
+  trigger: BoxSyncTrigger | null;
+}
+
 export interface MicroWorkBoxGridResponse {
   ok: boolean;
   status: number;
@@ -1032,6 +1056,9 @@ export interface MicroWorkBoxGridResponse {
     | 'MICROWORK_ERROR';
   data?: unknown;
   errorMessage?: string;
+  startedAt?: string;
+  elapsedSeconds?: number;
+  retryAfterSeconds?: number;
 }
 
 function parseOptionalIsoDate(value: unknown): string | null {
@@ -1070,7 +1097,222 @@ function sanitizeMicroWorkCookie(raw?: string | null): string {
     .trim();
 }
 
-let inFlightBoxGridPromise: Promise<MicroWorkBoxGridResponse> | null = null;
+let boxSyncLockState: BoxSyncLockState = {
+  locked: false,
+  lockId: null,
+  startedAtMs: null,
+  startedAtIso: null,
+  trigger: null,
+};
+
+export function getBoxSyncLockSnapshot(): BoxSyncLockState {
+  return { ...boxSyncLockState };
+}
+
+export function isBoxSyncLocked(nowMs = Date.now(), staleMs = BOX_SYNC_LOCK_STALE_MS): boolean {
+  if (!boxSyncLockState.locked || boxSyncLockState.startedAtMs === null) {
+    return false;
+  }
+  return nowMs - boxSyncLockState.startedAtMs < staleMs;
+}
+
+export function resetBoxSyncLockOnStartup(): void {
+  const hadLock = boxSyncLockState.locked;
+  boxSyncLockState = {
+    locked: false,
+    lockId: null,
+    startedAtMs: null,
+    startedAtIso: null,
+    trigger: null,
+  };
+  if (hadLock) {
+    console.warn('[BOX SYNC] Lock residual encontrado e limpo na inicialização do servidor.');
+  } else {
+    console.log('[BOX SYNC] Estado de lock inicializado limpo.');
+  }
+}
+
+export function acquireBoxSyncLock(
+  trigger: BoxSyncTrigger = 'manual',
+  options?: { nowMs?: number; staleMs?: number }
+):
+  | { acquired: true; lockId: string; startedAtMs: number; startedAtIso: string; replacedStale: boolean }
+  | {
+      acquired: false;
+      startedAt: string;
+      elapsedSeconds: number;
+      retryAfterSeconds: number;
+    } {
+  const nowMs = options?.nowMs ?? Date.now();
+  const staleMs = options?.staleMs ?? BOX_SYNC_LOCK_STALE_MS;
+  let replacedStale = false;
+
+  if (boxSyncLockState.locked && boxSyncLockState.startedAtMs !== null) {
+    const elapsedMs = Math.max(0, nowMs - boxSyncLockState.startedAtMs);
+    if (elapsedMs < staleMs) {
+      return {
+        acquired: false,
+        startedAt:
+          boxSyncLockState.startedAtIso || new Date(boxSyncLockState.startedAtMs).toISOString(),
+        elapsedSeconds: Math.floor(elapsedMs / 1000),
+        retryAfterSeconds: BOX_SYNC_RETRY_AFTER_SECONDS,
+      };
+    }
+
+    replacedStale = true;
+    console.warn(
+      `[BOX SYNC] Lock expirado (stale) liberado após ${Math.floor(elapsedMs / 1000)}s ` +
+        `(lock anterior iniciado em ${boxSyncLockState.startedAtIso || 'desconhecido'}, trigger=${boxSyncLockState.trigger}).`
+    );
+    boxSyncLockState = {
+      locked: false,
+      lockId: null,
+      startedAtMs: null,
+      startedAtIso: null,
+      trigger: null,
+    };
+  }
+
+  const lockId = crypto.randomUUID();
+  const startedAtIso = new Date(nowMs).toISOString();
+  boxSyncLockState = {
+    locked: true,
+    lockId,
+    startedAtMs: nowMs,
+    startedAtIso,
+    trigger,
+  };
+  return { acquired: true, lockId, startedAtMs: nowMs, startedAtIso, replacedStale };
+}
+
+export function releaseBoxSyncLock(lockId: string): boolean {
+  if (!boxSyncLockState.locked || boxSyncLockState.lockId !== lockId) {
+    return false;
+  }
+  boxSyncLockState = {
+    locked: false,
+    lockId: null,
+    startedAtMs: null,
+    startedAtIso: null,
+    trigger: null,
+  };
+  return true;
+}
+
+export async function runWithBoxSyncLock(
+  trigger: BoxSyncTrigger,
+  task: (lockCtx: { lockId: string; startedAtMs: number; startedAtIso: string }) => Promise<MicroWorkBoxGridResponse>,
+  options?: { nowMs?: number; staleMs?: number }
+): Promise<MicroWorkBoxGridResponse> {
+  const attempt = acquireBoxSyncLock(trigger, options);
+  if (!attempt.acquired) {
+    console.warn(
+      `[BOX SYNC] Conflito HTTP 409 (${trigger}): sincronização já em andamento desde ${attempt.startedAt} (${attempt.elapsedSeconds}s).`
+    );
+    return {
+      ok: false,
+      status: 409,
+      code: 'MICROWORK_CONFLICT',
+      startedAt: attempt.startedAt,
+      elapsedSeconds: attempt.elapsedSeconds,
+      retryAfterSeconds: attempt.retryAfterSeconds,
+      errorMessage:
+        'Uma sincronização já está em andamento no momento. Os dados atuais foram mantidos — tente novamente em alguns instantes.',
+    };
+  }
+
+  console.log(`[BOX SYNC] Início (${trigger}) em ${attempt.startedAtIso} (lock=${attempt.lockId.slice(0, 8)}).`);
+  try {
+    const result = await task({
+      lockId: attempt.lockId,
+      startedAtMs: attempt.startedAtMs,
+      startedAtIso: attempt.startedAtIso,
+    });
+    const durationMs = Date.now() - attempt.startedAtMs;
+    if (result.ok) {
+      const count = Array.isArray((result.data as { rows?: unknown[] } | undefined)?.rows)
+        ? (result.data as { rows: unknown[] }).rows.length
+        : 0;
+      console.log(`[BOX SYNC] Fim (${trigger}) com sucesso em ${durationMs}ms · ${count} O.S.`);
+    } else {
+      console.error(
+        `[BOX SYNC] Fim (${trigger}) com erro HTTP ${result.status} em ${durationMs}ms: ${result.errorMessage || 'erro desconhecido'}`
+      );
+    }
+    return result;
+  } catch (err) {
+    const durationMs = Date.now() - attempt.startedAtMs;
+    console.error(
+      `[BOX SYNC] Exceção não tratada (${trigger}) após ${durationMs}ms:`,
+      err instanceof Error ? err.message : err
+    );
+    throw err;
+  } finally {
+    releaseBoxSyncLock(attempt.lockId);
+  }
+}
+
+export interface BoxCachedSnapshot {
+  rows: unknown[];
+  totalCount: number;
+  referenceDate: string;
+  referenceDay: string;
+  lastSuccessAt: string;
+  consultores?: ConsultorPublicEntry[];
+}
+
+const boxSnapshotCacheByDate = new Map<string, BoxCachedSnapshot>();
+let boxSnapshotDbLoaded = false;
+
+async function ensureSnapshotCacheLoaded(): Promise<void> {
+  if (boxSnapshotDbLoaded) return;
+  boxSnapshotDbLoaded = true;
+  try {
+    const raw = await getSettingValue(BOX_SNAPSHOT_CACHE_SETTING_KEY);
+    if (!raw) return;
+    const parsed = JSON.parse(raw) as Record<string, BoxCachedSnapshot>;
+    if (!parsed || typeof parsed !== 'object') return;
+    for (const [dateKey, snap] of Object.entries(parsed)) {
+      if (isValidIsoDateString(dateKey) && snap && Array.isArray(snap.rows)) {
+        boxSnapshotCacheByDate.set(dateKey, snap);
+      }
+    }
+  } catch {
+    // Cache em memória segue operando normalmente mesmo se falhar leitura do DB
+  }
+}
+
+async function saveCachedBoxSnapshot(dateIso: string, snapshot: BoxCachedSnapshot): Promise<void> {
+  if (!isValidIsoDateString(dateIso)) return;
+  await ensureSnapshotCacheLoaded();
+  boxSnapshotCacheByDate.set(dateIso, snapshot);
+
+  // Mantém no máximo os últimos 7 dias para evitar crescimento indefinido
+  const keys = Array.from(boxSnapshotCacheByDate.keys()).sort();
+  while (keys.length > 7) {
+    const oldest = keys.shift();
+    if (oldest) boxSnapshotCacheByDate.delete(oldest);
+  }
+
+  try {
+    const serialized: Record<string, BoxCachedSnapshot> = {};
+    for (const [k, v] of boxSnapshotCacheByDate.entries()) {
+      serialized[k] = v;
+    }
+    await upsertSettingValue(BOX_SNAPSHOT_CACHE_SETTING_KEY, JSON.stringify(serialized));
+  } catch {
+    // Não propaga erro de escrita de cache
+  }
+}
+
+export async function getCachedBoxSnapshot(dateIso?: unknown): Promise<BoxCachedSnapshot | null> {
+  await ensureSnapshotCacheLoaded();
+  const targetDate =
+    typeof dateIso === 'string' && isValidIsoDateString(dateIso.trim())
+      ? dateIso.trim()
+      : getTodayBahiaIsoDate();
+  return boxSnapshotCacheByDate.get(targetDate) ?? null;
+}
 
 export async function fetchMicroWorkBoxOsGrid(params?: {
   date?: unknown;
@@ -1078,23 +1320,27 @@ export async function fetchMicroWorkBoxOsGrid(params?: {
   periodoFinal?: unknown;
   skip?: unknown;
   take?: unknown;
+  triggerType?: unknown;
 }): Promise<MicroWorkBoxGridResponse> {
-  if (inFlightBoxGridPromise) {
-    return inFlightBoxGridPromise;
+  const trigger: BoxSyncTrigger =
+    params?.triggerType === 'automatic'
+      ? 'automatic'
+      : params?.triggerType === 'scheduled'
+        ? 'scheduled'
+        : 'manual';
+
+  const rawDate =
+    params?.date !== undefined && params?.date !== null ? String(params.date).trim() : '';
+  if (rawDate && !isValidIsoDateString(rawDate)) {
+    return {
+      ok: false,
+      status: 400,
+      code: 'MICROWORK_ERROR',
+      errorMessage: 'Data inválida para consulta do BOX. Utilize o formato AAAA-MM-DD.',
+    };
   }
 
-  const run = (async (): Promise<MicroWorkBoxGridResponse> => {
-    const rawDate =
-      params?.date !== undefined && params?.date !== null ? String(params.date).trim() : '';
-    if (rawDate && !isValidIsoDateString(rawDate)) {
-      return {
-        ok: false,
-        status: 400,
-        code: 'MICROWORK_ERROR',
-        errorMessage: 'Data inválida para consulta do BOX. Utilize o formato AAAA-MM-DD.',
-      };
-    }
-
+  return runWithBoxSyncLock(trigger, async (lockCtx) => {
     await ensureDatabaseSeeded();
 
     const row = await getIntegrationRow('microwork');
@@ -1186,7 +1432,7 @@ export async function fetchMicroWorkBoxOsGrid(params?: {
     try {
       const { resp, rawText } = await enqueueMicroWorkSessionCall(async () => {
         const controller = new AbortController();
-        const timer = setTimeout(() => controller.abort(), 15000);
+        const timer = setTimeout(() => controller.abort(), BOX_SYNC_HTTP_TIMEOUT_MS);
         try {
           const r = await fetch(targetUrl, {
             method: 'POST',
@@ -1237,11 +1483,19 @@ export async function fetchMicroWorkBoxOsGrid(params?: {
                 ? 'MICROWORK_CONFLICT'
                 : 'MICROWORK_ERROR';
 
+        const elapsedSeconds = Math.max(0, Math.floor((Date.now() - lockCtx.startedAtMs) / 1000));
         return {
           ok: false,
           status: resp.status,
           code,
           errorMessage: detail ? `${statusLabel}: ${detail}` : statusLabel,
+          ...(resp.status === 409
+            ? {
+                startedAt: lockCtx.startedAtIso,
+                elapsedSeconds,
+                retryAfterSeconds: BOX_SYNC_RETRY_AFTER_SECONDS,
+              }
+            : {}),
         };
       }
 
@@ -1258,9 +1512,18 @@ export async function fetchMicroWorkBoxOsGrid(params?: {
       }
 
       const rawRows = extractOrdersArrayFromPayload(parsed) || [];
+      const enrichedRawRows = await enrichBoxOrdersWithDetails(rawRows, {
+        baseUrl,
+        schema,
+        dateIso: dayRange.dateIso,
+        companyIdNum,
+        dbSecretValue: row?.secretValue,
+        baseToken,
+        cookie,
+      });
       const effectiveTokenAfterGrid = getEffectiveMicroWorkToken(row?.secretValue);
       const consultoresRes = await fetchMicroWorkConsultores(false);
-      const missingPeopleMap = await resolveMissingMicroWorkPeople(rawRows, {
+      const missingPeopleMap = await resolveMissingMicroWorkPeople(enrichedRawRows, {
         baseUrl,
         schema,
         token: effectiveTokenAfterGrid,
@@ -1272,18 +1535,22 @@ export async function fetchMicroWorkBoxOsGrid(params?: {
           combinedPeopleMap.set(k, v);
         }
       }
-      const canonicalRows = normalizeBoxRowsToCanonical(rawRows, combinedPeopleMap);
+      const canonicalRows = normalizeBoxRowsToCanonical(enrichedRawRows, combinedPeopleMap);
+      const nowIso = new Date().toISOString();
+      const snapshotPayload: BoxCachedSnapshot = {
+        rows: canonicalRows,
+        totalCount: canonicalRows.length,
+        referenceDate: dayRange.dateIso,
+        referenceDay: dayRange.referenceDay,
+        lastSuccessAt: nowIso,
+        consultores: consultoresRes.consultores,
+      };
+      await saveCachedBoxSnapshot(dayRange.dateIso, snapshotPayload);
 
       return {
         ok: true,
         status: resp.status,
-        data: {
-          rows: canonicalRows,
-          totalCount: canonicalRows.length,
-          referenceDate: dayRange.dateIso,
-          referenceDay: dayRange.referenceDay,
-          lastSuccessAt: new Date().toISOString(),
-        },
+        data: snapshotPayload,
       };
     } catch (err) {
       const isTimeout = err instanceof Error && err.name === 'AbortError';
@@ -1298,14 +1565,1168 @@ export async function fetchMicroWorkBoxOsGrid(params?: {
             : 'Erro de rede ao conectar com o MicroWork.',
       };
     }
-  })().finally(() => {
-    if (inFlightBoxGridPromise === run) {
-      inFlightBoxGridPromise = null;
-    }
   });
+}
 
-  inFlightBoxGridPromise = run;
-  return run;
+interface CachedOsDetailEntry {
+  detail: Record<string, unknown> | null;
+  expiresAt: number;
+}
+
+interface CachedOsApontamentosEntry {
+  apontamentos: unknown[] | null;
+  expiresAt: number;
+}
+
+const OS_DETAIL_CACHE_TTL_MS = 2 * 60 * 1000;
+const OS_DETAIL_MISS_TTL_MS = 60 * 1000;
+const OS_DETAIL_ENDPOINT_NONE_TTL_MS = 5 * 60 * 1000;
+const OS_APONTAMENTOS_CACHE_TTL_MS = 2 * 60 * 1000;
+const OS_APONTAMENTOS_MISS_TTL_MS = 60 * 1000;
+const OS_APONTAMENTOS_UNAVAILABLE_TTL_MS = 5 * 60 * 1000;
+const osDetailCache = new Map<string, CachedOsDetailEntry>();
+const osDetailEndpointPatternCache = new Map<
+  string,
+  { patternIndex: number | 'none'; expiresAt: number }
+>();
+const osApontamentosCache = new Map<string, CachedOsApontamentosEntry>();
+const osApontamentosUnavailableCache = new Map<string, number>();
+
+function getFirstNonEmptyProperty(
+  obj: Record<string, unknown>,
+  targetKeys: string[]
+): { found: boolean; value: unknown } {
+  const normalizedMap = new Map<string, unknown>();
+  for (const [k, v] of Object.entries(obj)) {
+    normalizedMap.set(k.toLowerCase(), v);
+  }
+  for (const key of targetKeys) {
+    const lower = key.toLowerCase();
+    if (!normalizedMap.has(lower)) continue;
+    const val = normalizedMap.get(lower);
+    if (val === undefined || val === null) continue;
+    if (typeof val === 'string' && !val.trim()) continue;
+    if (Array.isArray(val) && val.length === 0) continue;
+    return { found: true, value: val };
+  }
+  return { found: false, value: undefined };
+}
+
+export function readOrderRowId(rowObj: Record<string, unknown>): string {
+  const normalizedMap = new Map<string, unknown>();
+  for (const [k, v] of Object.entries(rowObj)) {
+    normalizedMap.set(k.toLowerCase(), v);
+  }
+  const priorityKeys = [
+    'IdOS',
+    'id_os',
+    'IdOrdemServico',
+    'Id',
+    'Chave',
+    'Codigo',
+    'Numero',
+    'NumeroOS',
+  ];
+  for (const key of priorityKeys) {
+    const val = normalizedMap.get(key.toLowerCase());
+    if (val === undefined || val === null) continue;
+    const cleaned = String(val).trim();
+    if (!cleaned || cleaned === '0') continue;
+    if (/^[a-zA-Z0-9_-]{1,40}$/.test(cleaned)) {
+      return cleaned;
+    }
+  }
+  return '';
+}
+
+function rowAlreadyHasRichDetails(rowObj: Record<string, unknown>): boolean {
+  const servicosProp = getFirstNonEmptyProperty(rowObj, [
+    'Servicos',
+    'servicos',
+    'OSServicos',
+    'Itens',
+    'itens',
+  ]);
+  const hasServicos = Array.isArray(servicosProp.value) && servicosProp.value.length > 0;
+  const solicitacaoProp = getFirstNonEmptyProperty(rowObj, [
+    'solicitacao_cliente',
+    'SolicitacaoCliente',
+    'SolicitacoesReclamacoesCliente',
+    'SolicitacoesReclamacoes',
+    'Solicitacao',
+  ]);
+  const hasSolicitacao =
+    typeof solicitacaoProp.value === 'string' && solicitacaoProp.value.trim().length > 0;
+  const consultorProp = getFirstNonEmptyProperty(rowObj, [
+    'consultor',
+    'Consultor',
+    'NomeConsultor',
+    'PessoaConsultor',
+    'OSConsultores',
+    'IdConsultor',
+    'IdPessoaConsultorAbertura',
+    'IdPessoaConsultorInspecao',
+    'IdPessoaConsultorPreFechamento',
+    'IdPessoaConsultorFechamento',
+    'AutoCompletePessoaConsultorAbertura',
+    'AutoCompletePessoaConsultorInspecao',
+    'PreCheckListPessoaResponsavel',
+  ]);
+  const hasConsultor =
+    consultorProp.found &&
+    String(consultorProp.value).trim() !== '' &&
+    String(consultorProp.value).trim() !== '—';
+  const tecnicoProp = getFirstNonEmptyProperty(rowObj, [
+    'tecnico',
+    'Tecnico',
+    'NomeTecnico',
+    'IdTecnico',
+    'IdPessoaTecnico',
+    'AutoCompleteRevisaoPessoaTecnico',
+    'Responsaveis',
+  ]);
+  const hasTecnico =
+    tecnicoProp.found &&
+    String(tecnicoProp.value).trim() !== '' &&
+    String(tecnicoProp.value).trim() !== '—' &&
+    String(tecnicoProp.value).trim() !== 'SEM TÉCNICO';
+  const tmoProp = getFirstNonEmptyProperty(rowObj, [
+    'tmo_servico',
+    'TMO',
+    'tmo',
+    'Tmo',
+    'TotalTMO',
+    'TempoTMO',
+  ]);
+  const hasTmo =
+    tmoProp.found &&
+    String(tmoProp.value).trim() !== '' &&
+    String(tmoProp.value).trim() !== '—';
+  const valorProp = getFirstNonEmptyProperty(rowObj, [
+    'valor_total',
+    'ValorTotal',
+    'TotalServico',
+    'total_servico',
+  ]);
+  const hasFinanceiro = valorProp.found;
+  const apontamentoProp = getFirstNonEmptyProperty(rowObj, [
+    'situacao_apontamento',
+    'SituacaoApontamento',
+  ]);
+  const hasApontamento =
+    typeof apontamentoProp.value === 'string' &&
+    apontamentoProp.value.trim().length > 0 &&
+    normalizeForSearch(apontamentoProp.value) !== 'nao informada';
+
+  return (
+    hasServicos &&
+    hasSolicitacao &&
+    hasConsultor &&
+    hasTecnico &&
+    hasTmo &&
+    hasFinanceiro &&
+    hasApontamento
+  );
+}
+
+function rowAlreadyHasApontamentos(rowObj: Record<string, unknown>): boolean {
+  for (const [k, v] of Object.entries(rowObj)) {
+    const lower = k.toLowerCase();
+    if (lower === 'apontamentosdetalhes' || lower === 'apontamentos_detalhes') {
+      return Array.isArray(v);
+    }
+  }
+  return false;
+}
+
+function resolveValidatedOsDetailOverrideUrl(): string | null {
+  const raw = process.env.MICROWORK_OS_DETAIL_URL?.trim();
+  if (!raw) return null;
+  try {
+    const parsed = new URL(raw.replace(/\{idOS\}|\{idEmpresa\}|\{id\}/g, '1'));
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
+    if (isBlockedMicroWorkHost(parsed.hostname)) return null;
+    return raw;
+  } catch {
+    return null;
+  }
+}
+
+export function normalizeOsDetailPayload(payload: unknown): Record<string, unknown> | null {
+  if (!payload) return null;
+  if (Array.isArray(payload)) {
+    const valid = payload.filter(
+      (item): item is Record<string, unknown> => Boolean(item && typeof item === 'object')
+    );
+    return valid.length > 0 ? { Servicos: valid } : null;
+  }
+  if (typeof payload === 'object') {
+    const obj = payload as Record<string, unknown>;
+    const keys = Object.keys(obj);
+    if (keys.length === 0) return null;
+
+    // Desembrulha envelopes comuns de API ({ data: ... }, { resultado: ... }, { result: ... })
+    // preservando o objeto principal completo caso já traga campos da O.S. junto de arrays (ex.: Servicos)
+    if (keys.length <= 4) {
+      const wrapperObjProp = getPropertyCaseInsensitive(obj, [
+        'data',
+        'resultado',
+        'result',
+        'ordemServico',
+        'os',
+      ]);
+      if (
+        wrapperObjProp.value &&
+        typeof wrapperObjProp.value === 'object' &&
+        !Array.isArray(wrapperObjProp.value)
+      ) {
+        return wrapperObjProp.value as Record<string, unknown>;
+      }
+      if (Array.isArray(wrapperObjProp.value)) {
+        const valid = wrapperObjProp.value.filter(
+          (item): item is Record<string, unknown> => Boolean(item && typeof item === 'object')
+        );
+        return valid.length > 0 ? { Servicos: valid } : null;
+      }
+    }
+
+    const hasDirectOsFields =
+      getPropertyCaseInsensitive(obj, [
+        'Id',
+        'IdOS',
+        'Numero',
+        'NumeroOS',
+        'OSSituacaoTexto',
+        'DataPrevisaoEntrega',
+        'ModeloTexto',
+        'PessoaProprietarioTexto',
+        'Chassi',
+        'Consultor',
+        'NomeConsultor',
+        'IdConsultor',
+        'IdPessoaConsultorAbertura',
+        'AutoCompletePessoaConsultorAbertura',
+        'IdPessoaTecnico',
+        'AutoCompleteRevisaoPessoaTecnico',
+        'OSConsultores',
+        'SolicitacaoCliente',
+        'Solicitacao',
+        'Abertura',
+        'Principal',
+        'Totais',
+        'Veiculo',
+      ]).found;
+
+    if (!hasDirectOsFields) {
+      const gridListProp = getPropertyCaseInsensitive(obj, ['rows', 'items']);
+      if (Array.isArray(gridListProp.value)) {
+        const valid = gridListProp.value.filter(
+          (item): item is Record<string, unknown> => Boolean(item && typeof item === 'object')
+        );
+        return valid.length > 0 ? { Servicos: valid } : null;
+      }
+    }
+
+    return obj;
+  }
+  return null;
+}
+
+export function normalizeOsApontamentosPayload(payload: unknown): unknown[] | null {
+  if (!payload) return null;
+  if (Array.isArray(payload)) {
+    return payload.filter(
+      (item): item is Record<string, unknown> => Boolean(item && typeof item === 'object')
+    );
+  }
+  if (typeof payload === 'object') {
+    const obj = payload as Record<string, unknown>;
+    const listProp = getPropertyCaseInsensitive(obj, [
+      'data',
+      'resultado',
+      'result',
+      'apontamentos',
+      'itens',
+      'rows',
+      'items',
+    ]);
+    if (Array.isArray(listProp.value)) {
+      return listProp.value.filter(
+        (item): item is Record<string, unknown> => Boolean(item && typeof item === 'object')
+      );
+    }
+  }
+  return null;
+}
+
+function mergeOrderRowWithDetail(
+  rowObj: Record<string, unknown>,
+  detailObj: Record<string, unknown>
+): Record<string, unknown> {
+  const merged: Record<string, unknown> = { ...rowObj };
+  for (const [k, v] of Object.entries(detailObj)) {
+    if (v === null || v === undefined) continue;
+    if (typeof v === 'string' && !v.trim() && merged[k] !== undefined && merged[k] !== null) {
+      continue;
+    }
+    if (Array.isArray(v) && v.length === 0 && Array.isArray(merged[k]) && (merged[k] as unknown[]).length > 0) {
+      continue;
+    }
+    merged[k] = v;
+  }
+  return merged;
+}
+
+function buildOsDetailRequestSpecs(
+  safeBaseUrl: string,
+  idOS: string,
+  companyIdNum: number,
+  overrideTemplate: string | null
+): Array<{ url: string; method: 'GET' | 'POST'; body?: string }> {
+  if (overrideTemplate) {
+    if (overrideTemplate.includes('{idOS}') || overrideTemplate.includes('{id}')) {
+      const url = overrideTemplate
+        .replace(/\{idOS\}|\{id\}/g, encodeURIComponent(idOS))
+        .replace(/\{idEmpresa\}/g, encodeURIComponent(String(companyIdNum)));
+      return [{ url, method: 'GET' }];
+    }
+    const sep = overrideTemplate.includes('?') ? '&' : '?';
+    return [
+      {
+        url: `${overrideTemplate}${sep}idOS=${encodeURIComponent(idOS)}&idEmpresa=${encodeURIComponent(
+          String(companyIdNum)
+        )}`,
+        method: 'GET',
+      },
+    ];
+  }
+
+  return [
+    {
+      url: `${safeBaseUrl}/api/servico/os/obterprincipal/${encodeURIComponent(idOS)}`,
+      method: 'GET',
+    },
+    {
+      url: `${safeBaseUrl}/api/servico/os/obter/${encodeURIComponent(idOS)}`,
+      method: 'GET',
+    },
+    {
+      url: `${safeBaseUrl}/api/servico/os/obter?idOS=${encodeURIComponent(idOS)}&idEmpresa=${encodeURIComponent(
+        String(companyIdNum)
+      )}`,
+      method: 'GET',
+    },
+    {
+      url: `${safeBaseUrl}/api/servico/os/obter`,
+      method: 'POST',
+      body: JSON.stringify({ IdOS: Number(idOS) || idOS, IdEmpresa: companyIdNum }),
+    },
+    {
+      url: `${safeBaseUrl}/api/servico/os/servico/obtergrid`,
+      method: 'POST',
+      body: JSON.stringify({
+        IdOS: Number(idOS) || idOS,
+        IdEmpresa: companyIdNum,
+        Skip: 0,
+        Take: 50,
+      }),
+    },
+  ];
+}
+
+async function fetchSingleOrderApontamentos(
+  idOS: string,
+  safeBaseUrl: string,
+  ctx: {
+    schema: string;
+    companyIdNum: number;
+    dbSecretValue?: string | null;
+    baseToken: string;
+    cookie: string;
+  }
+): Promise<{
+  apontamentos: unknown[] | null;
+  authError: boolean;
+  conflict: boolean;
+  methodUnavailable: boolean;
+  transientFailure: boolean;
+}> {
+  const endpointUrl = `${safeBaseUrl}/api/servico/os/apontamentos/obterapontamentos/${encodeURIComponent(
+    idOS
+  )}/${encodeURIComponent(String(ctx.companyIdNum))}`;
+  let retried409 = false;
+
+  while (true) {
+    const token = getEffectiveMicroWorkToken(ctx.dbSecretValue);
+    if (!token && !ctx.cookie) {
+      return {
+        apontamentos: null,
+        authError: true,
+        conflict: false,
+        methodUnavailable: false,
+        transientFailure: true,
+      };
+    }
+
+    const headers: Record<string, string> = {
+      Accept: 'application/json, text/plain, */*',
+      Origin: 'https://microworkcloud.com.br',
+      Referer: 'https://microworkcloud.com.br/cloud/',
+      'x-schema': normalizeMicroWorkSchema(ctx.schema),
+    };
+    if (token) headers.Authorization = `Bearer ${token}`;
+    if (ctx.cookie) headers.Cookie = ctx.cookie;
+
+    try {
+      const { resp, bodyText } = await enqueueMicroWorkSessionCall(async () => {
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), 5000);
+        try {
+          const r = await fetch(endpointUrl, {
+            method: 'GET',
+            headers,
+            signal: controller.signal,
+          });
+          captureMicroWorkNewToken(r.headers, ctx.baseToken);
+          const txt = await r.text();
+          return { resp: r, bodyText: txt };
+        } finally {
+          clearTimeout(timer);
+        }
+      });
+
+      if (resp.status === 401 || resp.status === 403) {
+        return {
+          apontamentos: null,
+          authError: true,
+          conflict: false,
+          methodUnavailable: false,
+          transientFailure: true,
+        };
+      }
+
+      if (resp.status === 409) {
+        if (!retried409) {
+          retried409 = true;
+          await new Promise((resolve) => setTimeout(resolve, 350));
+          continue;
+        }
+        return {
+          apontamentos: null,
+          authError: false,
+          conflict: true,
+          methodUnavailable: false,
+          transientFailure: true,
+        };
+      }
+
+      if (resp.status === 405) {
+        return {
+          apontamentos: null,
+          authError: false,
+          conflict: false,
+          methodUnavailable: true,
+          transientFailure: false,
+        };
+      }
+
+      if (resp.status === 404 || !resp.ok || !bodyText.trim()) {
+        return {
+          apontamentos: null,
+          authError: false,
+          conflict: false,
+          methodUnavailable: false,
+          transientFailure: resp.status !== 404,
+        };
+      }
+
+      const parsedPayload = JSON.parse(bodyText) as unknown;
+      const normalized = normalizeOsApontamentosPayload(parsedPayload);
+      return {
+        apontamentos: normalized,
+        authError: false,
+        conflict: false,
+        methodUnavailable: false,
+        transientFailure: false,
+      };
+    } catch {
+      return {
+        apontamentos: null,
+        authError: false,
+        conflict: false,
+        methodUnavailable: false,
+        transientFailure: true,
+      };
+    }
+  }
+}
+
+async function enrichBoxOrdersWithDetails(
+  rawRows: unknown[],
+  ctx: {
+    baseUrl: string;
+    schema: string;
+    dateIso: string;
+    companyIdNum: number;
+    dbSecretValue?: string | null;
+    baseToken: string;
+    cookie: string;
+  }
+): Promise<unknown[]> {
+  if (!Array.isArray(rawRows) || rawRows.length === 0) return rawRows;
+
+  let safeBaseUrl = DEFAULT_MICROWORK_BASE_URL;
+  try {
+    safeBaseUrl = normalizeMicroWorkBaseUrl(ctx.baseUrl);
+  } catch {
+    return rawRows;
+  }
+
+  const patternCacheKey = `${ctx.schema}:${safeBaseUrl}`;
+  const cachedPattern = osDetailEndpointPatternCache.get(patternCacheKey);
+  const now = Date.now();
+  const principalEndpointDisabled =
+    Boolean(cachedPattern && cachedPattern.expiresAt > now && cachedPattern.patternIndex === 'none');
+  const apontEndpointKey = `${ctx.schema}:${safeBaseUrl}:${ctx.companyIdNum}`;
+  let apontEndpointDisabled = (osApontamentosUnavailableCache.get(apontEndpointKey) || 0) > now;
+
+  const overrideTemplate = resolveValidatedOsDetailOverrideUrl();
+  const MAX_ENRICH_ROWS = 100;
+  const BATCH_SIZE = 4;
+  const BATCH_BUDGET_MS = 40_000;
+  const batchStartedAt = Date.now();
+
+  let abortedDueToAuthError = false;
+  let consecutiveConflicts = 0;
+  let workingPatternIndex: number | null =
+    cachedPattern && cachedPattern.expiresAt > now && typeof cachedPattern.patternIndex === 'number'
+      ? cachedPattern.patternIndex
+      : null;
+
+  const enrichedRows: unknown[] = [...rawRows];
+  const pendingItems: Array<{
+    index: number;
+    rowObj: Record<string, unknown>;
+    idOS: string;
+    principalCacheKey: string;
+    apontCacheKey: string;
+    needsPrincipal: boolean;
+    needsApontamentos: boolean;
+  }> = [];
+
+  for (let i = 0; i < enrichedRows.length; i += 1) {
+    const raw = enrichedRows[i];
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) continue;
+    let workingRow = raw as Record<string, unknown>;
+
+    const idOS = readOrderRowId(workingRow);
+    if (!idOS) continue;
+
+    const principalCacheKey = `${ctx.schema}:${ctx.dateIso}:${idOS}`;
+    const apontCacheKey = `${ctx.schema}:${ctx.dateIso}:${ctx.companyIdNum}:${idOS}`;
+
+    let needsPrincipal = !principalEndpointDisabled && !rowAlreadyHasRichDetails(workingRow);
+    if (needsPrincipal) {
+      const cached = osDetailCache.get(principalCacheKey);
+      if (cached && cached.expiresAt > Date.now()) {
+        if (cached.detail) {
+          workingRow = mergeOrderRowWithDetail(workingRow, cached.detail);
+        }
+        needsPrincipal = false;
+      }
+    }
+
+    let needsApontamentos = !apontEndpointDisabled && !rowAlreadyHasApontamentos(workingRow);
+    if (needsApontamentos) {
+      const cachedApont = osApontamentosCache.get(apontCacheKey);
+      if (cachedApont && cachedApont.expiresAt > Date.now()) {
+        if (cachedApont.apontamentos) {
+          workingRow = mergeOrderRowWithDetail(workingRow, {
+            ApontamentosDetalhes: cachedApont.apontamentos,
+          });
+        }
+        needsApontamentos = false;
+      }
+    }
+
+    enrichedRows[i] = workingRow;
+
+    if ((needsPrincipal || needsApontamentos) && pendingItems.length < MAX_ENRICH_ROWS) {
+      pendingItems.push({
+        index: i,
+        rowObj: workingRow,
+        idOS,
+        principalCacheKey,
+        apontCacheKey,
+        needsPrincipal,
+        needsApontamentos,
+      });
+    }
+  }
+
+  const processSingleOrder = async (item: {
+    index: number;
+    rowObj: Record<string, unknown>;
+    idOS: string;
+    principalCacheKey: string;
+    apontCacheKey: string;
+    needsPrincipal: boolean;
+    needsApontamentos: boolean;
+  }) => {
+    if (abortedDueToAuthError || consecutiveConflicts >= 2) return;
+    if (Date.now() - batchStartedAt > BATCH_BUDGET_MS) return;
+
+    let workingRow = item.rowObj;
+
+    if (
+      item.needsPrincipal &&
+      !(
+        workingPatternIndex === null &&
+        osDetailEndpointPatternCache.get(patternCacheKey)?.patternIndex === 'none' &&
+        !overrideTemplate
+      )
+    ) {
+      const specs = buildOsDetailRequestSpecs(
+        safeBaseUrl,
+        item.idOS,
+        ctx.companyIdNum,
+        overrideTemplate
+      );
+      const indicesToTry =
+        workingPatternIndex !== null && specs[workingPatternIndex]
+          ? [workingPatternIndex]
+          : specs.map((_, idx) => idx);
+
+      let resolvedDetail: Record<string, unknown> | null = null;
+      let saw404Or405 = false;
+      let transientFailure = false;
+
+      for (const patternIdx of indicesToTry) {
+        if (abortedDueToAuthError || consecutiveConflicts >= 2) {
+          transientFailure = true;
+          break;
+        }
+
+        const spec = specs[patternIdx];
+        let retried409 = false;
+
+        while (true) {
+          const token = getEffectiveMicroWorkToken(ctx.dbSecretValue);
+          if (!token && !ctx.cookie) {
+            abortedDueToAuthError = true;
+            transientFailure = true;
+            break;
+          }
+
+          const headers: Record<string, string> = {
+            Accept: 'application/json, text/plain, */*',
+            Origin: 'https://microworkcloud.com.br',
+            Referer: 'https://microworkcloud.com.br/cloud/',
+            'x-schema': normalizeMicroWorkSchema(ctx.schema),
+          };
+          if (spec.method === 'POST') {
+            headers['Content-Type'] = 'application/json; charset=UTF-8';
+          }
+          if (token) headers.Authorization = `Bearer ${token}`;
+          if (ctx.cookie) headers.Cookie = ctx.cookie;
+
+          try {
+            const { resp, bodyText } = await enqueueMicroWorkSessionCall(async () => {
+              const controller = new AbortController();
+              const timer = setTimeout(() => controller.abort(), 5000);
+              try {
+                const r = await fetch(spec.url, {
+                  method: spec.method,
+                  headers,
+                  ...(spec.body ? { body: spec.body } : {}),
+                  signal: controller.signal,
+                });
+                captureMicroWorkNewToken(r.headers, ctx.baseToken);
+                const txt = await r.text();
+                return { resp: r, bodyText: txt };
+              } finally {
+                clearTimeout(timer);
+              }
+            });
+
+            if (resp.status === 401 || resp.status === 403) {
+              abortedDueToAuthError = true;
+              transientFailure = true;
+              break;
+            }
+
+            if (resp.status === 409) {
+              transientFailure = true;
+              if (!retried409) {
+                retried409 = true;
+                await new Promise((resolve) => setTimeout(resolve, 350));
+                continue;
+              }
+              consecutiveConflicts += 1;
+              break;
+            }
+
+            consecutiveConflicts = 0;
+
+            if (resp.status === 404 || resp.status === 405) {
+              saw404Or405 = true;
+              break;
+            }
+            if (!resp.ok || !bodyText.trim()) {
+              transientFailure = true;
+              break;
+            }
+
+            const parsedPayload = JSON.parse(bodyText) as unknown;
+            const normalized = normalizeOsDetailPayload(parsedPayload);
+            if (normalized) {
+              resolvedDetail = normalized;
+              workingPatternIndex = patternIdx;
+              osDetailEndpointPatternCache.set(patternCacheKey, {
+                patternIndex: patternIdx,
+                expiresAt: Date.now() + OS_DETAIL_ENDPOINT_NONE_TTL_MS,
+              });
+            }
+            break;
+          } catch {
+            transientFailure = true;
+            break;
+          }
+        }
+
+        if (resolvedDetail || abortedDueToAuthError || consecutiveConflicts >= 2) {
+          break;
+        }
+      }
+
+      if (!abortedDueToAuthError && consecutiveConflicts < 2) {
+        if (!resolvedDetail && workingPatternIndex === null && saw404Or405 && !overrideTemplate) {
+          osDetailEndpointPatternCache.set(patternCacheKey, {
+            patternIndex: 'none',
+            expiresAt: Date.now() + OS_DETAIL_ENDPOINT_NONE_TTL_MS,
+          });
+        } else if (!transientFailure || resolvedDetail) {
+          osDetailCache.set(item.principalCacheKey, {
+            detail: resolvedDetail,
+            expiresAt: Date.now() + (resolvedDetail ? OS_DETAIL_CACHE_TTL_MS : OS_DETAIL_MISS_TTL_MS),
+          });
+        }
+
+        if (resolvedDetail) {
+          workingRow = mergeOrderRowWithDetail(workingRow, resolvedDetail);
+        }
+      }
+    }
+
+    if (
+      item.needsApontamentos &&
+      !apontEndpointDisabled &&
+      !abortedDueToAuthError &&
+      consecutiveConflicts < 2 &&
+      Date.now() - batchStartedAt <= BATCH_BUDGET_MS
+    ) {
+      const apontRes = await fetchSingleOrderApontamentos(item.idOS, safeBaseUrl, ctx);
+      if (apontRes.authError) {
+        abortedDueToAuthError = true;
+      } else if (apontRes.conflict) {
+        consecutiveConflicts += 1;
+      } else if (apontRes.methodUnavailable) {
+        apontEndpointDisabled = true;
+        osApontamentosUnavailableCache.set(
+          apontEndpointKey,
+          Date.now() + OS_APONTAMENTOS_UNAVAILABLE_TTL_MS
+        );
+      } else {
+        consecutiveConflicts = 0;
+        if (!apontRes.transientFailure || apontRes.apontamentos !== null) {
+          osApontamentosCache.set(item.apontCacheKey, {
+            apontamentos: apontRes.apontamentos,
+            expiresAt:
+              Date.now() +
+              (apontRes.apontamentos !== null
+                ? OS_APONTAMENTOS_CACHE_TTL_MS
+                : OS_APONTAMENTOS_MISS_TTL_MS),
+          });
+        }
+        if (apontRes.apontamentos !== null) {
+          workingRow = mergeOrderRowWithDetail(workingRow, {
+            ApontamentosDetalhes: apontRes.apontamentos,
+          });
+        }
+      }
+    }
+
+    enrichedRows[item.index] = workingRow;
+  };
+
+  for (let start = 0; start < pendingItems.length; start += BATCH_SIZE) {
+    if (abortedDueToAuthError || consecutiveConflicts >= 2) break;
+    if (Date.now() - batchStartedAt > BATCH_BUDGET_MS) break;
+
+    const batch = pendingItems.slice(start, start + BATCH_SIZE);
+    await Promise.all(batch.map((item) => processSingleOrder(item)));
+
+    const principalNone =
+      workingPatternIndex === null &&
+      osDetailEndpointPatternCache.get(patternCacheKey)?.patternIndex === 'none' &&
+      !overrideTemplate;
+    if (principalNone && apontEndpointDisabled) {
+      break;
+    }
+  }
+
+  return enrichedRows;
+}
+
+export interface MicroWorkOsDetailResponse {
+  ok: boolean;
+  status: number;
+  skipped?: boolean;
+  ordem?: OrdemServico;
+  errorMessage?: string;
+}
+
+function stripSnapshotPlaceholders(row: Record<string, unknown>): Record<string, unknown> {
+  const cleaned: Record<string, unknown> = { ...row };
+  if (
+    typeof cleaned.situacao_apontamento === 'string' &&
+    normalizeForSearch(cleaned.situacao_apontamento) === 'nao informada'
+  ) {
+    delete cleaned.situacao_apontamento;
+  }
+  if (
+    typeof cleaned.tecnico === 'string' &&
+    (cleaned.tecnico === '—' || normalizeForSearch(cleaned.tecnico) === 'sem tecnico')
+  ) {
+    delete cleaned.tecnico;
+  }
+  if (typeof cleaned.solicitacao_cliente === 'string' && cleaned.solicitacao_cliente === '—') {
+    delete cleaned.solicitacao_cliente;
+  }
+  if (typeof cleaned.tmo_servico === 'string' && cleaned.tmo_servico === '—') {
+    delete cleaned.tmo_servico;
+  }
+  if (typeof cleaned.consultor === 'string' && cleaned.consultor === '—') {
+    delete cleaned.consultor;
+  }
+  return cleaned;
+}
+
+async function findCachedSnapshotRowForOs(
+  cleanId: string,
+  numeroOsHint?: string
+): Promise<Record<string, unknown> | null> {
+  await ensureSnapshotCacheLoaded();
+  const cleanHint = (numeroOsHint || '').trim();
+  const snapshots = Array.from(boxSnapshotCacheByDate.values()).reverse();
+  for (const snap of snapshots) {
+    for (const item of snap.rows) {
+      if (!item || typeof item !== 'object') continue;
+      const rec = item as unknown as Record<string, unknown>;
+      const rawId = typeof rec.raw_id === 'string' ? rec.raw_id.trim() : '';
+      const id = typeof rec.id === 'string' ? rec.id.trim() : '';
+      const numOs = typeof rec.numero_os === 'string' ? rec.numero_os.trim() : '';
+      if (
+        (rawId && rawId === cleanId) ||
+        (id && id === cleanId) ||
+        (numOs && numOs === cleanId) ||
+        (cleanHint && numOs === cleanHint)
+      ) {
+        return rec;
+      }
+    }
+  }
+  return null;
+}
+
+export async function fetchMicroWorkOsDetailById(
+  idOrNumeroOs: string,
+  numeroOsHint?: string
+): Promise<MicroWorkOsDetailResponse> {
+  const cleanId = String(idOrNumeroOs || '').trim();
+  if (!cleanId || !/^[a-zA-Z0-9_-]{1,40}$/.test(cleanId)) {
+    return {
+      ok: false,
+      status: 400,
+      errorMessage: 'Identificador de O.S. inválido.',
+    };
+  }
+
+  try {
+    await ensureDatabaseSeeded();
+    const row = await getIntegrationRow('microwork');
+    const config = safeJsonParse<StoredMicroWorkConfig>(row?.configJson, {
+      endpoint_url: DEFAULT_MICROWORK_BASE_URL,
+      schema: DEFAULT_MICROWORK_SCHEMA,
+      company_id: DEFAULT_MICROWORK_COMPANY_ID,
+    });
+
+    const baseUrl = normalizeMicroWorkBaseUrl(
+      process.env.MICROWORK_BASE_URL?.trim() || config.endpoint_url
+    );
+    const schema = normalizeMicroWorkSchema(process.env.MICROWORK_SCHEMA?.trim() || config.schema);
+    const companyIdStr = normalizeMicroWorkCompanyId(
+      process.env.MICROWORK_COMPANY_ID?.trim() || config.company_id
+    );
+    const companyIdNum = Number.parseInt(companyIdStr, 10) || 3;
+    const baseToken = normalizeBearerToken(process.env.MICROWORK_TOKEN || row?.secretValue || '');
+    const token = getEffectiveMicroWorkToken(row?.secretValue);
+    const cookie = sanitizeMicroWorkCookie(process.env.MICROWORK_COOKIE);
+
+    const snapshotRow = await findCachedSnapshotRowForOs(cleanId, numeroOsHint);
+    const resolvedOsId =
+      (snapshotRow && typeof snapshotRow.raw_id === 'string' && snapshotRow.raw_id.trim()) ||
+      cleanId;
+
+    const mapDetailToOrdem = async (
+      detailObj: Record<string, unknown>
+    ): Promise<OrdemServico | undefined> => {
+      const merged = snapshotRow
+        ? mergeOrderRowWithDetail(stripSnapshotPlaceholders(snapshotRow), detailObj)
+        : detailObj;
+      const effectiveToken = getEffectiveMicroWorkToken(row?.secretValue);
+      const consultoresRes = await fetchMicroWorkConsultores(false);
+      const missingPeopleMap = await resolveMissingMicroWorkPeople([merged], {
+        baseUrl,
+        schema,
+        token: effectiveToken,
+        cookie,
+      });
+      const combinedPeopleMap = buildConsultorPeopleMap(consultoresRes.consultores);
+      for (const [k, v] of missingPeopleMap.entries()) {
+        if (!combinedPeopleMap.has(k)) {
+          combinedPeopleMap.set(k, v);
+        }
+      }
+      const mapped = groupAndMapRows([merged], combinedPeopleMap);
+      return mapped[0];
+    };
+
+    const snapshotDateIso =
+      snapshotRow && typeof snapshotRow.data_referencia === 'string' && snapshotRow.data_referencia.trim()
+        ? snapshotRow.data_referencia.trim()
+        : getTodayBahiaIsoDate();
+    const cacheKey = `${schema}:${snapshotDateIso}:${resolvedOsId}`;
+    const apontCacheKey = `${schema}:${snapshotDateIso}:${companyIdNum}:${resolvedOsId}`;
+    const apontEndpointKey = `${schema}:${baseUrl}:${companyIdNum}`;
+    const cached = osDetailCache.get(cacheKey);
+    const cachedApont = osApontamentosCache.get(apontCacheKey);
+    const now = Date.now();
+
+    const hasFreshDetailCache = Boolean(cached && cached.expiresAt > now);
+    const hasFreshApontCache = Boolean(cachedApont && cachedApont.expiresAt > now);
+
+    if (hasFreshDetailCache && hasFreshApontCache) {
+      const combinedDetail: Record<string, unknown> = {
+        ...(cached?.detail || {}),
+        ...(cachedApont?.apontamentos ? { ApontamentosDetalhes: cachedApont.apontamentos } : {}),
+      };
+      if (Object.keys(combinedDetail).length === 0) {
+        return {
+          ok: false,
+          status: 200,
+          skipped: true,
+          errorMessage: 'Detalhe adicional da O.S. não disponível.',
+        };
+      }
+      const ordem = await mapDetailToOrdem(combinedDetail);
+      return ordem
+        ? { ok: true, status: 200, ordem }
+        : { ok: false, status: 200, skipped: true, errorMessage: 'O.S. sem dados adicionais.' };
+    }
+
+    if (isBoxSyncLocked()) {
+      return {
+        ok: false,
+        status: 200,
+        skipped: true,
+        errorMessage: 'Sincronização do BOX em andamento.',
+      };
+    }
+
+    if (!token && !cookie) {
+      return {
+        ok: false,
+        status: 200,
+        skipped: true,
+        errorMessage: 'Credenciais do MicroWork não configuradas.',
+      };
+    }
+
+    const patternCacheKey = `${schema}:${baseUrl}`;
+    const cachedPattern = osDetailEndpointPatternCache.get(patternCacheKey);
+    const overrideTemplate = resolveValidatedOsDetailOverrideUrl();
+    const principalDisabled = Boolean(
+      cachedPattern &&
+        cachedPattern.expiresAt > now &&
+        cachedPattern.patternIndex === 'none' &&
+        !overrideTemplate
+    );
+    const apontDisabled = (osApontamentosUnavailableCache.get(apontEndpointKey) || 0) > now;
+
+    let resolvedDetail: Record<string, unknown> | null = hasFreshDetailCache ? cached?.detail || null : null;
+    let resolvedApontamentos: unknown[] | null = hasFreshApontCache
+      ? cachedApont?.apontamentos || null
+      : null;
+    let abortedSession = false;
+
+    if (!hasFreshDetailCache && !principalDisabled) {
+      const specs = buildOsDetailRequestSpecs(baseUrl, resolvedOsId, companyIdNum, overrideTemplate);
+      const workingIdx =
+        cachedPattern && cachedPattern.expiresAt > now && typeof cachedPattern.patternIndex === 'number'
+          ? cachedPattern.patternIndex
+          : null;
+      const indicesToTry =
+        workingIdx !== null && specs[workingIdx] ? [workingIdx] : specs.map((_, idx) => idx);
+
+      let saw404Or405 = false;
+
+      for (const patternIdx of indicesToTry) {
+        const spec = specs[patternIdx];
+        const currentToken = getEffectiveMicroWorkToken(row?.secretValue);
+        if (!currentToken && !cookie) {
+          abortedSession = true;
+          break;
+        }
+
+        const headers: Record<string, string> = {
+          Accept: 'application/json, text/plain, */*',
+          Origin: 'https://microworkcloud.com.br',
+          Referer: 'https://microworkcloud.com.br/cloud/',
+          'x-schema': schema,
+        };
+        if (spec.method === 'POST') {
+          headers['Content-Type'] = 'application/json; charset=UTF-8';
+        }
+        if (currentToken) headers.Authorization = `Bearer ${currentToken}`;
+        if (cookie) headers.Cookie = cookie;
+
+        try {
+          const { resp, bodyText } = await enqueueMicroWorkSessionCall(async () => {
+            const controller = new AbortController();
+            const timer = setTimeout(() => controller.abort(), 5000);
+            try {
+              const r = await fetch(spec.url, {
+                method: spec.method,
+                headers,
+                ...(spec.body ? { body: spec.body } : {}),
+                signal: controller.signal,
+              });
+              captureMicroWorkNewToken(r.headers, baseToken);
+              const txt = await r.text();
+              return { resp: r, bodyText: txt };
+            } finally {
+              clearTimeout(timer);
+            }
+          });
+
+          if (resp.status === 401 || resp.status === 403 || resp.status === 409) {
+            abortedSession = true;
+            break;
+          }
+          if (resp.status === 404 || resp.status === 405) {
+            saw404Or405 = true;
+            continue;
+          }
+          if (!resp.ok || !bodyText.trim()) {
+            continue;
+          }
+
+          const parsedPayload = JSON.parse(bodyText) as unknown;
+          const normalized = normalizeOsDetailPayload(parsedPayload);
+          if (normalized) {
+            resolvedDetail = normalized;
+            osDetailEndpointPatternCache.set(patternCacheKey, {
+              patternIndex: patternIdx,
+              expiresAt: Date.now() + OS_DETAIL_ENDPOINT_NONE_TTL_MS,
+            });
+            break;
+          }
+        } catch {
+          // Falha pontual ao consultar detalhe da O.S.
+        }
+      }
+
+      if (!abortedSession) {
+        if (!resolvedDetail && workingIdx === null && saw404Or405 && !overrideTemplate) {
+          osDetailEndpointPatternCache.set(patternCacheKey, {
+            patternIndex: 'none',
+            expiresAt: Date.now() + OS_DETAIL_ENDPOINT_NONE_TTL_MS,
+          });
+        } else {
+          osDetailCache.set(cacheKey, {
+            detail: resolvedDetail,
+            expiresAt: Date.now() + (resolvedDetail ? OS_DETAIL_CACHE_TTL_MS : OS_DETAIL_MISS_TTL_MS),
+          });
+        }
+      }
+    }
+
+    if (!abortedSession && !hasFreshApontCache && !apontDisabled) {
+      const apontRes = await fetchSingleOrderApontamentos(resolvedOsId, baseUrl, {
+        schema,
+        companyIdNum,
+        dbSecretValue: row?.secretValue,
+        baseToken,
+        cookie,
+      });
+      if (apontRes.authError || apontRes.conflict) {
+        abortedSession = true;
+      } else if (apontRes.methodUnavailable) {
+        osApontamentosUnavailableCache.set(
+          apontEndpointKey,
+          Date.now() + OS_APONTAMENTOS_UNAVAILABLE_TTL_MS
+        );
+      } else {
+        if (!apontRes.transientFailure || apontRes.apontamentos !== null) {
+          osApontamentosCache.set(apontCacheKey, {
+            apontamentos: apontRes.apontamentos,
+            expiresAt:
+              Date.now() +
+              (apontRes.apontamentos !== null
+                ? OS_APONTAMENTOS_CACHE_TTL_MS
+                : OS_APONTAMENTOS_MISS_TTL_MS),
+          });
+        }
+        resolvedApontamentos = apontRes.apontamentos;
+      }
+    }
+
+    if (abortedSession && !resolvedDetail && !resolvedApontamentos) {
+      return {
+        ok: false,
+        status: 200,
+        skipped: true,
+        errorMessage: 'Sessão do MicroWork ocupada ou expirada ao buscar detalhe da O.S.',
+      };
+    }
+
+    const combinedDetail: Record<string, unknown> = {
+      ...(resolvedDetail || {}),
+      ...(resolvedApontamentos !== null ? { ApontamentosDetalhes: resolvedApontamentos } : {}),
+    };
+
+    if (Object.keys(combinedDetail).length === 0) {
+      return {
+        ok: false,
+        status: 200,
+        skipped: true,
+        errorMessage: 'Detalhe adicional da O.S. não retornado pelo MicroWork.',
+      };
+    }
+
+    const ordem = await mapDetailToOrdem(combinedDetail);
+    return ordem
+      ? { ok: true, status: 200, ordem }
+      : { ok: false, status: 200, skipped: true, errorMessage: 'Falha ao mapear detalhe da O.S.' };
+  } catch {
+    return {
+      ok: false,
+      status: 200,
+      skipped: true,
+      errorMessage: 'Não foi possível carregar detalhes adicionais da O.S.',
+    };
+  }
 }
 
 interface CachedPersonLookup {
@@ -1509,7 +2930,15 @@ let cachedConsultoresState: {
   expiresAt: number;
   lastSuccessAt: string;
 } | null = null;
-let inFlightConsultoresPromise: Promise<MicroWorkConsultoresResponse> | null = null;
+const cachedConsultoresByFilter = new Map<
+  string,
+  {
+    consultores: ConsultorPublicEntry[];
+    expiresAt: number;
+    lastSuccessAt: string;
+  }
+>();
+const inFlightConsultoresByFilter = new Map<string, Promise<MicroWorkConsultoresResponse>>();
 
 function getStaticFallbackConsultores(): ConsultorPublicEntry[] {
   return CONSULTOR_CATALOG.map((c) => ({
@@ -1518,6 +2947,20 @@ function getStaticFallbackConsultores(): ConsultorPublicEntry[] {
     ...(c.apelido ? { apelido: c.apelido } : {}),
     cpf: c.cpf,
   })).sort((a, b) => a.nome.localeCompare(b.nome, 'pt-BR'));
+}
+
+function filterConsultoresLocally(
+  items: ConsultorPublicEntry[],
+  filtro: string
+): ConsultorPublicEntry[] {
+  const normFiltro = normalizeForSearch(filtro);
+  if (!normFiltro) return items;
+  return items.filter((item) => {
+    const haystack = [item.id, item.nome, item.apelido || '', item.cpf || '']
+      .map((part) => normalizeForSearch(part))
+      .join(' ');
+    return haystack.includes(normFiltro);
+  });
 }
 
 function mergeConsultoresWithFallback(liveItems: ConsultorPublicEntry[]): ConsultorPublicEntry[] {
@@ -1613,36 +3056,59 @@ function parseConsultoresSearchPayload(payload: unknown): ConsultorPublicEntry[]
 }
 
 export async function fetchMicroWorkConsultores(
-  forceRefresh = false
+  forceRefresh = false,
+  filtro = ''
 ): Promise<MicroWorkConsultoresResponse> {
+  const cleanFiltro = String(filtro || '').trim().slice(0, 80);
+  const filterKey = normalizeForSearch(cleanFiltro);
   const now = Date.now();
-  if (!forceRefresh && cachedConsultoresState && cachedConsultoresState.expiresAt > now) {
-    return {
-      ok: true,
-      consultores: cachedConsultoresState.consultores,
-      source: 'cache',
-      lastSuccessAt: cachedConsultoresState.lastSuccessAt,
-    };
+
+  if (!filterKey) {
+    if (!forceRefresh && cachedConsultoresState && cachedConsultoresState.expiresAt > now) {
+      return {
+        ok: true,
+        consultores: cachedConsultoresState.consultores,
+        source: 'cache',
+        lastSuccessAt: cachedConsultoresState.lastSuccessAt,
+      };
+    }
+  } else {
+    const cachedFiltered = cachedConsultoresByFilter.get(filterKey);
+    if (!forceRefresh && cachedFiltered && cachedFiltered.expiresAt > now) {
+      return {
+        ok: true,
+        consultores: cachedFiltered.consultores,
+        source: 'cache',
+        lastSuccessAt: cachedFiltered.lastSuccessAt,
+      };
+    }
   }
 
-  if (inFlightConsultoresPromise) {
-    return inFlightConsultoresPromise;
+  const existingInFlight = inFlightConsultoresByFilter.get(filterKey);
+  if (existingInFlight) {
+    return existingInFlight;
   }
 
   const run = (async (): Promise<MicroWorkConsultoresResponse> => {
     const buildFallbackResult = (warning?: string): MicroWorkConsultoresResponse => {
       if (cachedConsultoresState && cachedConsultoresState.consultores.length > 0) {
+        const list = filterKey
+          ? filterConsultoresLocally(cachedConsultoresState.consultores, cleanFiltro)
+          : cachedConsultoresState.consultores;
         return {
           ok: true,
-          consultores: cachedConsultoresState.consultores,
+          consultores: list,
           source: 'cache',
           lastSuccessAt: cachedConsultoresState.lastSuccessAt,
           ...(warning ? { warning } : {}),
         };
       }
+      const fallbackList = filterKey
+        ? filterConsultoresLocally(getStaticFallbackConsultores(), cleanFiltro)
+        : getStaticFallbackConsultores();
       return {
         ok: true,
-        consultores: getStaticFallbackConsultores(),
+        consultores: fallbackList,
         source: 'fallback',
         lastSuccessAt: new Date().toISOString(),
         ...(warning ? { warning } : {}),
@@ -1689,8 +3155,8 @@ export async function fetchMicroWorkConsultores(
             method: 'POST',
             headers,
             body: JSON.stringify({
-              Limite: 100,
-              Filtro: '',
+              Limite: 50,
+              Filtro: cleanFiltro || '',
               ListaIdPessoaFuncionarioTipoAtuacao: [3],
             }),
             signal: controller.signal,
@@ -1707,41 +3173,63 @@ export async function fetchMicroWorkConsultores(
         return buildFallbackResult(`MicroWork retornou HTTP ${resp.status}; lista preservada.`);
       }
 
-        if (!rawText.trim()) {
-          return buildFallbackResult('Resposta vazia ao consultar consultores no MicroWork.');
-        }
+      if (!rawText.trim()) {
+        return buildFallbackResult('Resposta vazia ao consultar consultores no MicroWork.');
+      }
 
-        const parsed = JSON.parse(rawText) as unknown;
-        const liveConsultores = parseConsultoresSearchPayload(parsed);
-        if (liveConsultores.length === 0) {
-          return buildFallbackResult('Lista dinâmica de consultores vazia; utilizando fallback.');
-        }
+      const parsed = JSON.parse(rawText) as unknown;
+      const liveConsultores = parseConsultoresSearchPayload(parsed);
+      const nowIso = new Date().toISOString();
 
-        const merged = mergeConsultoresWithFallback(liveConsultores);
-        const nowIso = new Date().toISOString();
-        cachedConsultoresState = {
-          consultores: merged,
+      if (filterKey) {
+        const sortedFiltered = [...liveConsultores].sort((a, b) =>
+          a.nome.localeCompare(b.nome, 'pt-BR')
+        );
+        cachedConsultoresByFilter.set(filterKey, {
+          consultores: sortedFiltered,
           expiresAt: Date.now() + CONSULTORES_CACHE_TTL_MS,
           lastSuccessAt: nowIso,
-        };
-
+        });
+        if (cachedConsultoresByFilter.size > 40) {
+          const oldestKey = cachedConsultoresByFilter.keys().next().value;
+          if (oldestKey !== undefined) cachedConsultoresByFilter.delete(oldestKey);
+        }
         return {
           ok: true,
-          consultores: merged,
+          consultores: sortedFiltered,
           source: 'microwork-live',
           lastSuccessAt: nowIso,
         };
+      }
+
+      if (liveConsultores.length === 0) {
+        return buildFallbackResult('Lista dinâmica de consultores vazia; utilizando fallback.');
+      }
+
+      const merged = mergeConsultoresWithFallback(liveConsultores);
+      cachedConsultoresState = {
+        consultores: merged,
+        expiresAt: Date.now() + CONSULTORES_CACHE_TTL_MS,
+        lastSuccessAt: nowIso,
+      };
+
+      return {
+        ok: true,
+        consultores: merged,
+        source: 'microwork-live',
+        lastSuccessAt: nowIso,
+      };
     } catch {
       return buildFallbackResult(
         'Não foi possível consultar consultores ao vivo no MicroWork; lista preservada.'
       );
     }
   })().finally(() => {
-    if (inFlightConsultoresPromise === run) {
-      inFlightConsultoresPromise = null;
+    if (inFlightConsultoresByFilter.get(filterKey) === run) {
+      inFlightConsultoresByFilter.delete(filterKey);
     }
   });
 
-  inFlightConsultoresPromise = run;
+  inFlightConsultoresByFilter.set(filterKey, run);
   return run;
 }
