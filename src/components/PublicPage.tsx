@@ -3650,6 +3650,32 @@ export function PublicPage({
                         onCommit={handleCommitText}
                       />
                     </button>
+                    {isAdminLoggedIn && (
+                      <>
+                        <a
+                          href="/box"
+                          onClick={(e) => {
+                            e.preventDefault();
+                            if (isEditMode) return;
+                            onNavigate('/box');
+                          }}
+                          className="whitespace-nowrap border-b-2 border-transparent py-5 text-sm font-semibold text-ink-muted transition-colors hover:text-ink"
+                        >
+                          BOX
+                        </a>
+                        <a
+                          href="/relatorio"
+                          onClick={(e) => {
+                            e.preventDefault();
+                            if (isEditMode) return;
+                            onNavigate('/relatorio');
+                          }}
+                          className="whitespace-nowrap border-b-2 border-transparent py-5 text-sm font-semibold text-ink-muted transition-colors hover:text-ink"
+                        >
+                          Relatório
+                        </a>
+                      </>
+                    )}
                   </>
                 );
               })()}
@@ -3755,6 +3781,32 @@ export function PublicPage({
               {getLocalizedContent('nav_units').entry?.text ||
                 getLocalizedContent('nav_units').defaultText}
             </button>
+            {isAdminLoggedIn && (
+              <>
+                <a
+                  href="/box"
+                  onClick={(e) => {
+                    e.preventDefault();
+                    if (isEditMode) return;
+                    onNavigate('/box');
+                  }}
+                  className="whitespace-nowrap border-b-2 border-transparent px-1.5 py-2 text-xs font-semibold text-ink-muted transition-colors hover:text-ink"
+                >
+                  BOX
+                </a>
+                <a
+                  href="/relatorio"
+                  onClick={(e) => {
+                    e.preventDefault();
+                    if (isEditMode) return;
+                    onNavigate('/relatorio');
+                  }}
+                  className="whitespace-nowrap border-b-2 border-transparent px-1.5 py-2 text-xs font-semibold text-ink-muted transition-colors hover:text-ink"
+                >
+                  Relatório
+                </a>
+              </>
+            )}
           </nav>
         </header>
 
@@ -3901,6 +3953,26 @@ export function PublicPage({
       {/* Botão flutuante discreto visível EXCLUSIVAMENTE para o administrador autenticado */}
       {isAdminLoggedIn && !isEditMode && !activeHtmlEditMode && (
         <div className="fixed bottom-5 right-5 z-40 flex flex-wrap items-center justify-end gap-2">
+          <a
+            href="/box"
+            onClick={(e) => {
+              e.preventDefault();
+              onNavigate('/box');
+            }}
+            className="rounded-full border border-border bg-card/95 px-3.5 py-2 text-xs font-semibold text-ink shadow-md backdrop-blur transition-colors hover:border-brand hover:bg-brand-soft hover:text-brand-text"
+          >
+            BOX
+          </a>
+          <a
+            href="/relatorio"
+            onClick={(e) => {
+              e.preventDefault();
+              onNavigate('/relatorio');
+            }}
+            className="rounded-full border border-border bg-card/95 px-3.5 py-2 text-xs font-semibold text-ink shadow-md backdrop-blur transition-colors hover:border-brand hover:bg-brand-soft hover:text-brand-text"
+          >
+            Relatório
+          </a>
           <button
             type="button"
             onClick={() => onNavigate('/gestor')}

@@ -819,6 +819,28 @@ export function AdminPanel({
               Editar Site Visualmente
             </button>
 
+            <a
+              href="/box"
+              onClick={(e) => {
+                e.preventDefault();
+                onNavigate('/box');
+              }}
+              className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-full border border-border bg-card px-3.5 py-1.5 text-xs font-semibold text-ink transition-colors hover:border-brand hover:bg-brand-soft hover:text-brand-text"
+            >
+              BOX
+            </a>
+
+            <a
+              href="/relatorio"
+              onClick={(e) => {
+                e.preventDefault();
+                onNavigate('/relatorio');
+              }}
+              className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-full border border-border bg-card px-3.5 py-1.5 text-xs font-semibold text-ink transition-colors hover:border-brand hover:bg-brand-soft hover:text-brand-text"
+            >
+              Relatório
+            </a>
+
             <button
               type="button"
               onClick={() => onNavigate('/')}

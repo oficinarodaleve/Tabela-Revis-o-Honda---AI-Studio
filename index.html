@@ -35,6 +35,8 @@
       if (
         typeof window !== 'undefined' &&
         !window.location.pathname.startsWith('/gestor') &&
+        window.location.pathname.replace(/\/+$/, '') !== '/box' &&
+        window.location.pathname.replace(/\/+$/, '') !== '/relatorio' &&
         !document.getElementById('__RODALEVE_BOOTSTRAP__')
       ) {
         window.__rodaleveBootstrapPromise = fetch('/api/public/bootstrap');

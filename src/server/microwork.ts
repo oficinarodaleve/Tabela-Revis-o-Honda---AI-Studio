@@ -8,11 +8,72 @@ import {
   upsertSettingValue,
 } from '../db/repository.ts';
 import { integrations, partPrices, parts } from '../db/schema.ts';
+import {
+  buildBrazilDayRangeIso,
+  buildConsultorPeopleMap,
+  collectUnresolvedMicroWorkPersonIds,
+  CONSULTOR_CATALOG,
+  type ExtraPersonLookupEntry,
+  extractOrdersArrayFromPayload,
+  isValidIsoDateString,
+  normalizeBoxRowsToCanonical,
+  normalizeForSearch,
+  resolveConsultorInfo,
+} from '../utils/boxNormalize.ts';
 
 export const DEFAULT_MICROWORK_BASE_URL = 'https://microworkcloud.com.br';
 export const DEFAULT_MICROWORK_SCHEMA = 'org000485';
 export const DEFAULT_MICROWORK_COMPANY_ID = '3';
 export const MICROWORK_TEST_PART_CODE = '90401';
+
+let runtimeMicroWorkTokenState: { token: string; sourceBase: string; updatedAt: number } | null = null;
+
+export function captureMicroWorkNewToken(headers: Headers, sourceBase?: string): void {
+  const newToken = headers.get('x-new-token') || headers.get('X-New-Token');
+  const cleaned = normalizeBearerToken(newToken);
+  if (cleaned && cleaned.length > 10) {
+    runtimeMicroWorkTokenState = {
+      token: cleaned,
+      sourceBase: sourceBase ?? runtimeMicroWorkTokenState?.sourceBase ?? '',
+      updatedAt: Date.now(),
+    };
+  }
+}
+
+export function getEffectiveMicroWorkToken(dbToken?: string | null): string {
+  const baseToken = normalizeBearerToken(process.env.MICROWORK_TOKEN || dbToken || '');
+  if (runtimeMicroWorkTokenState?.token) {
+    if (!baseToken || runtimeMicroWorkTokenState.sourceBase === baseToken) {
+      return runtimeMicroWorkTokenState.token;
+    }
+    runtimeMicroWorkTokenState = null;
+  }
+  return baseToken;
+}
+
+// Fila/mutex global de sessão MicroWork para impedir chamadas paralelas no mesmo token/cookie (HTTP 409)
+let microWorkSessionTail: Promise<void> = Promise.resolve();
+let lastMicroWorkCallEndedAt = 0;
+const MICROWORK_MIN_GAP_MS = 120;
+
+export function enqueueMicroWorkSessionCall<T>(task: () => Promise<T>): Promise<T> {
+  const run = microWorkSessionTail.then(async () => {
+    const elapsed = Date.now() - lastMicroWorkCallEndedAt;
+    if (elapsed < MICROWORK_MIN_GAP_MS) {
+      await new Promise((resolve) => setTimeout(resolve, MICROWORK_MIN_GAP_MS - elapsed));
+    }
+    try {
+      return await task();
+    } finally {
+      lastMicroWorkCallEndedAt = Date.now();
+    }
+  });
+  microWorkSessionTail = run.then(
+    () => undefined,
+    () => undefined
+  );
+  return run;
+}
 
 export interface SyncResult {
   success: boolean;
@@ -70,7 +131,7 @@ export function normalizeMicroWorkCompanyId(raw?: string | number | null): strin
   return cleaned || DEFAULT_MICROWORK_COMPANY_ID;
 }
 
-function isBlockedMicroWorkHost(hostname: string): boolean {
+export function isBlockedMicroWorkHost(hostname: string): boolean {
   const lower = hostname.trim().toLowerCase().replace(/^\[|\]$/g, '');
   if (!lower) return true;
   if (
@@ -229,6 +290,7 @@ async function fetchMicroWorkJson(
       headers,
       signal: controller.signal,
     });
+    captureMicroWorkNewToken(resp.headers);
     const rawText = await resp.text();
     let parsed: unknown = undefined;
     let jsonValid = false;
@@ -956,4 +1018,730 @@ export function startWeeklySyncScheduler() {
   setInterval(() => {
     void checkAndRun();
   }, SIX_HOURS_MS);
+}
+
+export interface MicroWorkBoxGridResponse {
+  ok: boolean;
+  status: number;
+  code?:
+    | 'MICROWORK_TOKEN_MISSING'
+    | 'MICROWORK_AUTH_ERROR'
+    | 'MICROWORK_FORBIDDEN'
+    | 'MICROWORK_CONFLICT'
+    | 'MICROWORK_NETWORK_ERROR'
+    | 'MICROWORK_ERROR';
+  data?: unknown;
+  errorMessage?: string;
+}
+
+function parseOptionalIsoDate(value: unknown): string | null {
+  if (typeof value !== 'string') return null;
+  const trimmed = value.trim();
+  if (!trimmed) return null;
+  const ms = Date.parse(trimmed);
+  if (Number.isNaN(ms)) return null;
+  return new Date(ms).toISOString();
+}
+
+function resolveBoxGridTargetUrl(baseUrl: string): string {
+  const override =
+    process.env.MICROWORK_API_URL?.trim() || process.env.MICROWORK_BOX_GRID_URL?.trim();
+  if (!override) {
+    return `${baseUrl}/api/servico/os/grid/obtergrid`;
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(override);
+  } catch {
+    throw new Error('URL configurada para o BOX MicroWork inválida.');
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    throw new Error('A URL do BOX MicroWork deve usar protocolo http ou https.');
+  }
+  if (isBlockedMicroWorkHost(parsed.hostname)) {
+    throw new Error('Host configurado para o BOX MicroWork não permitido.');
+  }
+  return parsed.toString();
+}
+
+function sanitizeMicroWorkCookie(raw?: string | null): string {
+  return String(raw || '')
+    .replace(/[\r\n]/g, '')
+    .trim();
+}
+
+let inFlightBoxGridPromise: Promise<MicroWorkBoxGridResponse> | null = null;
+
+export async function fetchMicroWorkBoxOsGrid(params?: {
+  date?: unknown;
+  periodoInicial?: unknown;
+  periodoFinal?: unknown;
+  skip?: unknown;
+  take?: unknown;
+}): Promise<MicroWorkBoxGridResponse> {
+  if (inFlightBoxGridPromise) {
+    return inFlightBoxGridPromise;
+  }
+
+  const run = (async (): Promise<MicroWorkBoxGridResponse> => {
+    const rawDate =
+      params?.date !== undefined && params?.date !== null ? String(params.date).trim() : '';
+    if (rawDate && !isValidIsoDateString(rawDate)) {
+      return {
+        ok: false,
+        status: 400,
+        code: 'MICROWORK_ERROR',
+        errorMessage: 'Data inválida para consulta do BOX. Utilize o formato AAAA-MM-DD.',
+      };
+    }
+
+    await ensureDatabaseSeeded();
+
+    const row = await getIntegrationRow('microwork');
+    const config = safeJsonParse<StoredMicroWorkConfig>(row?.configJson, {
+      endpoint_url: DEFAULT_MICROWORK_BASE_URL,
+      schema: DEFAULT_MICROWORK_SCHEMA,
+      company_id: DEFAULT_MICROWORK_COMPANY_ID,
+    });
+
+    const baseUrl = normalizeMicroWorkBaseUrl(
+      process.env.MICROWORK_BASE_URL?.trim() || config.endpoint_url
+    );
+    const targetUrl = resolveBoxGridTargetUrl(baseUrl);
+    const schema = normalizeMicroWorkSchema(process.env.MICROWORK_SCHEMA?.trim() || config.schema);
+    const companyIdStr = normalizeMicroWorkCompanyId(
+      process.env.MICROWORK_COMPANY_ID?.trim() || config.company_id
+    );
+    const companyIdNum = Number.parseInt(companyIdStr, 10) || 3;
+    const baseToken = normalizeBearerToken(process.env.MICROWORK_TOKEN || row?.secretValue || '');
+    const token = getEffectiveMicroWorkToken(row?.secretValue);
+    const cookie = sanitizeMicroWorkCookie(process.env.MICROWORK_COOKIE);
+
+    if (!token && !cookie) {
+      return {
+        ok: false,
+        status: 503,
+        code: 'MICROWORK_TOKEN_MISSING',
+        errorMessage:
+          'Credenciais do MicroWork não configuradas no servidor (MICROWORK_TOKEN / MICROWORK_COOKIE ou Gestor → Integrações → MicroWork).',
+      };
+    }
+
+    const dayRange = buildBrazilDayRangeIso(rawDate || null);
+    const periodoInicial = rawDate
+      ? dayRange.periodoInicial
+      : parseOptionalIsoDate(params?.periodoInicial) || dayRange.periodoInicial;
+    const periodoFinal = rawDate
+      ? dayRange.periodoFinal
+      : parseOptionalIsoDate(params?.periodoFinal) || dayRange.periodoFinal;
+
+    const rawSkip = Number(params?.skip);
+    const skip = Number.isFinite(rawSkip) && rawSkip >= 0 ? Math.min(Math.floor(rawSkip), 10000) : 0;
+
+    const rawTake = Number(params?.take);
+    const take =
+      Number.isFinite(rawTake) && rawTake > 0 ? Math.min(Math.floor(rawTake), 200) : 100;
+
+    const headers: Record<string, string> = {
+      Accept: 'application/json, text/plain, */*',
+      'Content-Type': 'application/json; charset=UTF-8',
+      Origin: 'https://microworkcloud.com.br',
+      Referer: 'https://microworkcloud.com.br/cloud/',
+      'x-schema': schema,
+    };
+    if (token) {
+      headers.Authorization = `Bearer ${token}`;
+    }
+    if (cookie) {
+      headers.Cookie = cookie;
+    }
+
+    const requestBody = {
+      Params: {},
+      NumeroFrota: null,
+      Prisma: null,
+      Fabricante: null,
+      Seguradora: null,
+      Skip: skip,
+      Take: take,
+      Sort: [],
+      Group: [],
+      IdOS: null,
+      IdEmpresa: companyIdNum,
+      NumeroOS: '',
+      Placa: '',
+      Chassi: null,
+      MercadoriaAEntregar: false,
+      Pessoa: null,
+      IdOSSituacoes: [],
+      IdConsultores: [],
+      IdPeriodoSelecionado: 1,
+      PeriodoInicial: periodoInicial,
+      PeriodoFinal: periodoFinal,
+      IdsOSTipoBase: [],
+      IdOSRecepcaoTipo: null,
+      NumeroColeta: null,
+    };
+
+    try {
+      const { resp, rawText } = await enqueueMicroWorkSessionCall(async () => {
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), 15000);
+        try {
+          const r = await fetch(targetUrl, {
+            method: 'POST',
+            headers,
+            body: JSON.stringify(requestBody),
+            signal: controller.signal,
+          });
+          captureMicroWorkNewToken(r.headers, baseToken);
+          const bodyText = await r.text();
+          return { resp: r, rawText: bodyText };
+        } finally {
+          clearTimeout(timer);
+        }
+      });
+
+      let parsed: unknown = undefined;
+      let jsonValid = false;
+
+      if (rawText.trim().length > 0) {
+        try {
+          parsed = JSON.parse(rawText);
+          jsonValid = true;
+        } catch {
+          jsonValid = false;
+        }
+      } else if (resp.ok) {
+        parsed = [];
+        jsonValid = true;
+      }
+
+      if (!resp.ok) {
+        const detail = extractErrorDetail(parsed, rawText);
+        const authHint =
+          resp.status === 401
+            ? 'sessão/token do MicroWork expirado ou inválido'
+            : resp.status === 403
+              ? 'acesso restrito pelo MicroWork para este schema/empresa ou origem'
+              : '';
+        const statusLabel = `HTTP ${resp.status}${
+          authHint ? ` (${authHint})` : resp.statusText ? ` (${resp.statusText})` : ''
+        }`;
+        const code: MicroWorkBoxGridResponse['code'] =
+          resp.status === 401
+            ? 'MICROWORK_AUTH_ERROR'
+            : resp.status === 403
+              ? 'MICROWORK_FORBIDDEN'
+              : resp.status === 409
+                ? 'MICROWORK_CONFLICT'
+                : 'MICROWORK_ERROR';
+
+        return {
+          ok: false,
+          status: resp.status,
+          code,
+          errorMessage: detail ? `${statusLabel}: ${detail}` : statusLabel,
+        };
+      }
+
+      if (!jsonValid) {
+        const looksHtml = /<!doctype|<html/i.test(rawText);
+        return {
+          ok: false,
+          status: 502,
+          code: 'MICROWORK_ERROR',
+          errorMessage: looksHtml
+            ? 'A resposta do MicroWork veio em HTML em vez de JSON. Verifique o token/sessão e a URL configurada no backend.'
+            : 'A resposta do MicroWork não retornou um JSON válido.',
+        };
+      }
+
+      const rawRows = extractOrdersArrayFromPayload(parsed) || [];
+      const effectiveTokenAfterGrid = getEffectiveMicroWorkToken(row?.secretValue);
+      const consultoresRes = await fetchMicroWorkConsultores(false);
+      const missingPeopleMap = await resolveMissingMicroWorkPeople(rawRows, {
+        baseUrl,
+        schema,
+        token: effectiveTokenAfterGrid,
+        cookie,
+      });
+      const combinedPeopleMap = buildConsultorPeopleMap(consultoresRes.consultores);
+      for (const [k, v] of missingPeopleMap.entries()) {
+        if (!combinedPeopleMap.has(k)) {
+          combinedPeopleMap.set(k, v);
+        }
+      }
+      const canonicalRows = normalizeBoxRowsToCanonical(rawRows, combinedPeopleMap);
+
+      return {
+        ok: true,
+        status: resp.status,
+        data: {
+          rows: canonicalRows,
+          totalCount: canonicalRows.length,
+          referenceDate: dayRange.dateIso,
+          referenceDay: dayRange.referenceDay,
+          lastSuccessAt: new Date().toISOString(),
+        },
+      };
+    } catch (err) {
+      const isTimeout = err instanceof Error && err.name === 'AbortError';
+      return {
+        ok: false,
+        status: isTimeout ? 504 : 502,
+        code: 'MICROWORK_NETWORK_ERROR',
+        errorMessage: isTimeout
+          ? 'Tempo limite excedido ao consultar a grade de O.S. no MicroWork.'
+          : err instanceof Error
+            ? err.message
+            : 'Erro de rede ao conectar com o MicroWork.',
+      };
+    }
+  })().finally(() => {
+    if (inFlightBoxGridPromise === run) {
+      inFlightBoxGridPromise = null;
+    }
+  });
+
+  inFlightBoxGridPromise = run;
+  return run;
+}
+
+interface CachedPersonLookup {
+  entry: ExtraPersonLookupEntry | null;
+  expiresAt: number;
+}
+
+const PERSON_CACHE_TTL_MS = 30 * 60 * 1000;
+const PERSON_MISS_TTL_MS = 5 * 60 * 1000;
+const microWorkPeopleCache = new Map<string, CachedPersonLookup>();
+
+function extractPersonFromSearchPayload(
+  payload: unknown,
+  targetId: string
+): ExtraPersonLookupEntry | null {
+  const candidates = unwrapArray(payload);
+  if (candidates.length === 0) return null;
+
+  const readPersonId = (rec: Record<string, unknown>): string => {
+    const { value } = getPropertyCaseInsensitive(rec, [
+      'IdPessoa',
+      'idPessoa',
+      'Id',
+      'id',
+      'Codigo',
+      'codigo',
+      'IdConsultor',
+      'IdTecnico',
+    ]);
+    return value !== undefined && value !== null ? String(value).trim() : '';
+  };
+
+  const matched =
+    candidates.find((rec) => readPersonId(rec) === targetId) ||
+    (candidates.length === 1 ? candidates[0] : undefined);
+
+  if (!matched) return null;
+
+  const nameProp = getPropertyCaseInsensitive(matched, [
+    'Nome',
+    'NomePessoa',
+    'NomeRazaoSocial',
+    'RazaoSocial',
+    'NomeFantasia',
+    'Descricao',
+  ]);
+  const rawName = nameProp.value !== undefined && nameProp.value !== null ? String(nameProp.value).trim() : '';
+  if (!rawName) return null;
+
+  const cpfProp = getPropertyCaseInsensitive(matched, ['Cpf', 'CPF', 'CpfCnpj', 'CPFCNPJ', 'Documento']);
+  const rawCpf = cpfProp.value !== undefined && cpfProp.value !== null ? String(cpfProp.value).trim() : '';
+
+  return {
+    name: rawName,
+    ...(rawCpf ? { cpf: rawCpf } : {}),
+  };
+}
+
+export async function resolveMissingMicroWorkPeople(
+  rawRows: unknown[],
+  ctx: {
+    baseUrl: string;
+    schema: string;
+    token: string;
+    cookie: string;
+  }
+): Promise<Map<string, ExtraPersonLookupEntry>> {
+  const resultMap = new Map<string, ExtraPersonLookupEntry>();
+  const unresolvedIds = collectUnresolvedMicroWorkPersonIds(rawRows);
+  if (unresolvedIds.length === 0 || (!ctx.token && !ctx.cookie)) {
+    return resultMap;
+  }
+
+  const now = Date.now();
+  const idsToFetch: string[] = [];
+
+  for (const id of unresolvedIds) {
+    const cacheKey = `${ctx.schema}:${id}`;
+    const cached = microWorkPeopleCache.get(cacheKey);
+    if (cached && cached.expiresAt > now) {
+      if (cached.entry) resultMap.set(id, cached.entry);
+    } else {
+      idsToFetch.push(id);
+    }
+  }
+
+  if (idsToFetch.length === 0) {
+    return resultMap;
+  }
+
+  let safeBaseUrl = DEFAULT_MICROWORK_BASE_URL;
+  try {
+    safeBaseUrl = normalizeMicroWorkBaseUrl(ctx.baseUrl);
+  } catch {
+    return resultMap;
+  }
+
+  const headers: Record<string, string> = {
+    Accept: 'application/json, text/plain, */*',
+    'Content-Type': 'application/json; charset=UTF-8',
+    Origin: 'https://microworkcloud.com.br',
+    Referer: 'https://microworkcloud.com.br/cloud/',
+    'x-schema': normalizeMicroWorkSchema(ctx.schema),
+  };
+  if (ctx.token) headers.Authorization = `Bearer ${ctx.token}`;
+  if (ctx.cookie) headers.Cookie = ctx.cookie;
+
+  const cappedIds = idsToFetch.slice(0, 10);
+  let cursor = 0;
+
+  const worker = async () => {
+    while (true) {
+      const idx = cursor;
+      cursor += 1;
+      if (idx >= cappedIds.length) return;
+      const personId = cappedIds[idx];
+      const cacheKey = `${ctx.schema}:${personId}`;
+      const endpoint = `${safeBaseUrl}/api/utilitario/pessoa/pesquisarpessoas`;
+
+      try {
+        const { resp, text } = await enqueueMicroWorkSessionCall(async () => {
+          const innerController = new AbortController();
+          const innerTimer = setTimeout(() => innerController.abort(), 3000);
+          try {
+            const r = await fetch(endpoint, {
+              method: 'POST',
+              headers,
+              body: JSON.stringify({
+                Texto: personId,
+                IdPessoa: Number(personId),
+                Skip: 0,
+                Take: 10,
+              }),
+              signal: innerController.signal,
+            });
+            captureMicroWorkNewToken(r.headers);
+            const bodyText = await r.text();
+            return { resp: r, text: bodyText };
+          } finally {
+            clearTimeout(innerTimer);
+          }
+        });
+
+        if (!resp.ok) {
+          microWorkPeopleCache.set(cacheKey, {
+            entry: null,
+            expiresAt: Date.now() + PERSON_MISS_TTL_MS,
+          });
+          continue;
+        }
+
+        if (!text.trim()) {
+          microWorkPeopleCache.set(cacheKey, {
+            entry: null,
+            expiresAt: Date.now() + PERSON_MISS_TTL_MS,
+          });
+          continue;
+        }
+
+        const parsed = JSON.parse(text) as unknown;
+        const entry = extractPersonFromSearchPayload(parsed, personId);
+        microWorkPeopleCache.set(cacheKey, {
+          entry,
+          expiresAt: Date.now() + (entry ? PERSON_CACHE_TTL_MS : PERSON_MISS_TTL_MS),
+        });
+        if (entry) {
+          resultMap.set(personId, entry);
+        }
+      } catch {
+        microWorkPeopleCache.set(cacheKey, {
+          entry: null,
+          expiresAt: Date.now() + PERSON_MISS_TTL_MS,
+        });
+      }
+    }
+  };
+
+  await worker();
+
+  return resultMap;
+}
+
+export interface ConsultorPublicEntry {
+  id: string;
+  nome: string;
+  apelido?: string;
+  cpf?: string;
+}
+
+export interface MicroWorkConsultoresResponse {
+  ok: boolean;
+  consultores: ConsultorPublicEntry[];
+  source: 'microwork-live' | 'cache' | 'fallback';
+  lastSuccessAt: string;
+  warning?: string;
+}
+
+const CONSULTORES_CACHE_TTL_MS = 5 * 60 * 1000;
+let cachedConsultoresState: {
+  consultores: ConsultorPublicEntry[];
+  expiresAt: number;
+  lastSuccessAt: string;
+} | null = null;
+let inFlightConsultoresPromise: Promise<MicroWorkConsultoresResponse> | null = null;
+
+function getStaticFallbackConsultores(): ConsultorPublicEntry[] {
+  return CONSULTOR_CATALOG.map((c) => ({
+    id: c.id,
+    nome: c.nome,
+    ...(c.apelido ? { apelido: c.apelido } : {}),
+    cpf: c.cpf,
+  })).sort((a, b) => a.nome.localeCompare(b.nome, 'pt-BR'));
+}
+
+function mergeConsultoresWithFallback(liveItems: ConsultorPublicEntry[]): ConsultorPublicEntry[] {
+  const byId = new Map<string, ConsultorPublicEntry>();
+  const byNormName = new Map<string, ConsultorPublicEntry>();
+
+  const register = (item: ConsultorPublicEntry) => {
+    const cleanNome = String(item.nome || '').trim();
+    if (!cleanNome || cleanNome === '—') return;
+    const cleanId = String(item.id || '').trim();
+    const norm = normalizeForSearch(cleanNome);
+    const existing = (cleanId && byId.get(cleanId)) || byNormName.get(norm);
+    const merged: ConsultorPublicEntry = {
+      id: cleanId || existing?.id || '',
+      nome: cleanNome,
+      ...(item.apelido || existing?.apelido ? { apelido: item.apelido || existing?.apelido } : {}),
+      ...(item.cpf || existing?.cpf ? { cpf: item.cpf || existing?.cpf } : {}),
+    };
+    if (merged.id) byId.set(merged.id, merged);
+    byNormName.set(norm, merged);
+  };
+
+  for (const fallback of CONSULTOR_CATALOG) {
+    register({
+      id: fallback.id,
+      nome: fallback.nome,
+      ...(fallback.apelido ? { apelido: fallback.apelido } : {}),
+      cpf: fallback.cpf,
+    });
+  }
+  for (const live of liveItems) {
+    register(live);
+  }
+
+  return Array.from(new Set(byNormName.values())).sort((a, b) =>
+    a.nome.localeCompare(b.nome, 'pt-BR')
+  );
+}
+
+function parseConsultoresSearchPayload(payload: unknown): ConsultorPublicEntry[] {
+  const rows = unwrapArray(payload);
+  const parsed: ConsultorPublicEntry[] = [];
+
+  for (const rec of rows) {
+    const idProp = getPropertyCaseInsensitive(rec, [
+      'IdPessoa',
+      'Id',
+      'Codigo',
+      'IdConsultor',
+      'IdFuncionario',
+    ]);
+    const rawId =
+      idProp.value !== undefined && idProp.value !== null ? String(idProp.value).trim() : '';
+
+    const nameProp = getPropertyCaseInsensitive(rec, [
+      'Nome',
+      'NomePessoa',
+      'NomeRazaoSocial',
+      'RazaoSocial',
+      'NomeFantasia',
+      'Texto',
+      'Label',
+      'Descricao',
+    ]);
+    const rawName =
+      nameProp.value !== undefined && nameProp.value !== null ? String(nameProp.value).trim() : '';
+
+    const apelidoProp = getPropertyCaseInsensitive(rec, ['Apelido', 'NomeGuerra', 'Fantasia']);
+    const rawApelido =
+      apelidoProp.value !== undefined && apelidoProp.value !== null
+        ? String(apelidoProp.value).trim()
+        : '';
+
+    const cpfProp = getPropertyCaseInsensitive(rec, ['Cpf', 'CPF', 'CpfCnpj', 'CPFCNPJ', 'Documento']);
+    const rawCpf =
+      cpfProp.value !== undefined && cpfProp.value !== null ? String(cpfProp.value).trim() : '';
+
+    if (!rawName && !rawId) continue;
+
+    const resolved = resolveConsultorInfo(rawName || rawId);
+    const finalName = resolved.name !== '—' ? resolved.name : rawName;
+    if (!finalName || finalName === '—') continue;
+
+    parsed.push({
+      id: rawId || resolved.id || '',
+      nome: finalName,
+      ...(rawApelido || resolved.apelido ? { apelido: rawApelido || resolved.apelido } : {}),
+      ...(rawCpf || resolved.cpf ? { cpf: rawCpf || resolved.cpf } : {}),
+    });
+  }
+
+  return parsed;
+}
+
+export async function fetchMicroWorkConsultores(
+  forceRefresh = false
+): Promise<MicroWorkConsultoresResponse> {
+  const now = Date.now();
+  if (!forceRefresh && cachedConsultoresState && cachedConsultoresState.expiresAt > now) {
+    return {
+      ok: true,
+      consultores: cachedConsultoresState.consultores,
+      source: 'cache',
+      lastSuccessAt: cachedConsultoresState.lastSuccessAt,
+    };
+  }
+
+  if (inFlightConsultoresPromise) {
+    return inFlightConsultoresPromise;
+  }
+
+  const run = (async (): Promise<MicroWorkConsultoresResponse> => {
+    const buildFallbackResult = (warning?: string): MicroWorkConsultoresResponse => {
+      if (cachedConsultoresState && cachedConsultoresState.consultores.length > 0) {
+        return {
+          ok: true,
+          consultores: cachedConsultoresState.consultores,
+          source: 'cache',
+          lastSuccessAt: cachedConsultoresState.lastSuccessAt,
+          ...(warning ? { warning } : {}),
+        };
+      }
+      return {
+        ok: true,
+        consultores: getStaticFallbackConsultores(),
+        source: 'fallback',
+        lastSuccessAt: new Date().toISOString(),
+        ...(warning ? { warning } : {}),
+      };
+    };
+
+    try {
+      await ensureDatabaseSeeded();
+      const row = await getIntegrationRow('microwork');
+      const config = safeJsonParse<StoredMicroWorkConfig>(row?.configJson, {
+        endpoint_url: DEFAULT_MICROWORK_BASE_URL,
+        schema: DEFAULT_MICROWORK_SCHEMA,
+      });
+
+      const baseUrl = normalizeMicroWorkBaseUrl(
+        process.env.MICROWORK_BASE_URL?.trim() || config.endpoint_url
+      );
+      const schema = normalizeMicroWorkSchema(process.env.MICROWORK_SCHEMA?.trim() || config.schema);
+      const baseToken = normalizeBearerToken(process.env.MICROWORK_TOKEN || row?.secretValue || '');
+      const token = getEffectiveMicroWorkToken(row?.secretValue);
+      const cookie = sanitizeMicroWorkCookie(process.env.MICROWORK_COOKIE);
+
+      if (!token && !cookie) {
+        return buildFallbackResult(
+          'Credenciais do MicroWork não configuradas; exibindo lista padrão de consultores.'
+        );
+      }
+
+      const headers: Record<string, string> = {
+        Accept: 'application/json, text/plain, */*',
+        'Content-Type': 'application/json; charset=UTF-8',
+        Origin: 'https://microworkcloud.com.br',
+        Referer: 'https://microworkcloud.com.br/cloud/',
+        'x-schema': schema,
+      };
+      if (token) headers.Authorization = `Bearer ${token}`;
+      if (cookie) headers.Cookie = cookie;
+
+      const { resp, rawText } = await enqueueMicroWorkSessionCall(async () => {
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), 10000);
+        try {
+          const r = await fetch(`${baseUrl}/api/utilitario/pessoa/pesquisarpessoas`, {
+            method: 'POST',
+            headers,
+            body: JSON.stringify({
+              Limite: 100,
+              Filtro: '',
+              ListaIdPessoaFuncionarioTipoAtuacao: [3],
+            }),
+            signal: controller.signal,
+          });
+          captureMicroWorkNewToken(r.headers, baseToken);
+          const bodyText = await r.text();
+          return { resp: r, rawText: bodyText };
+        } finally {
+          clearTimeout(timer);
+        }
+      });
+
+      if (!resp.ok) {
+        return buildFallbackResult(`MicroWork retornou HTTP ${resp.status}; lista preservada.`);
+      }
+
+        if (!rawText.trim()) {
+          return buildFallbackResult('Resposta vazia ao consultar consultores no MicroWork.');
+        }
+
+        const parsed = JSON.parse(rawText) as unknown;
+        const liveConsultores = parseConsultoresSearchPayload(parsed);
+        if (liveConsultores.length === 0) {
+          return buildFallbackResult('Lista dinâmica de consultores vazia; utilizando fallback.');
+        }
+
+        const merged = mergeConsultoresWithFallback(liveConsultores);
+        const nowIso = new Date().toISOString();
+        cachedConsultoresState = {
+          consultores: merged,
+          expiresAt: Date.now() + CONSULTORES_CACHE_TTL_MS,
+          lastSuccessAt: nowIso,
+        };
+
+        return {
+          ok: true,
+          consultores: merged,
+          source: 'microwork-live',
+          lastSuccessAt: nowIso,
+        };
+    } catch {
+      return buildFallbackResult(
+        'Não foi possível consultar consultores ao vivo no MicroWork; lista preservada.'
+      );
+    }
+  })().finally(() => {
+    if (inFlightConsultoresPromise === run) {
+      inFlightConsultoresPromise = null;
+    }
+  });
+
+  inFlightConsultoresPromise = run;
+  return run;
 }

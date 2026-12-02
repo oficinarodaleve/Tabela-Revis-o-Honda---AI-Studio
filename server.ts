@@ -47,6 +47,8 @@ import {
   DEFAULT_MICROWORK_BASE_URL,
   DEFAULT_MICROWORK_COMPANY_ID,
   DEFAULT_MICROWORK_SCHEMA,
+  fetchMicroWorkBoxOsGrid,
+  fetchMicroWorkConsultores,
   normalizeBearerToken,
   normalizeMicroWorkBaseUrl,
   normalizeMicroWorkCompanyId,
@@ -55,6 +57,19 @@ import {
   syncMicroWorkPrices,
   testMicroWorkConnection,
 } from './src/server/microwork.ts';
+import { fetchMicroWorkRelatorio } from './src/server/relatorio.ts';
+import {
+  claimInitialPanelPassword,
+  clearFailedAttempts,
+  extractBearerFromRequest,
+  isPanelPasswordConfigured,
+  isRateLimited,
+  issuePanelToken,
+  recordFailedAttempt,
+  requirePanelAuth,
+  verifyPanelPassword,
+  verifyPanelToken,
+} from './src/server/panelAuth.ts';
 import { INITIAL_SEO_SETTINGS } from './src/server/seedData.ts';
 
 startWeeklySyncScheduler();
@@ -464,6 +479,244 @@ app.get('/api/public/bootstrap', async (_req, res) => {
   } catch (err) {
     console.error('Error in /api/public/bootstrap:', err);
     res.status(500).json({ error: 'Falha ao carregar os dados públicos da tabela.' });
+  }
+});
+
+// Autenticação por senha dos painéis (/box e /relatorio)
+app.get('/api/panel/status', async (req, res) => {
+  try {
+    const configured = await isPanelPasswordConfigured();
+    const token = extractBearerFromRequest(req);
+    const unlocked = configured && verifyPanelToken(token);
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({ configured, unlocked });
+  } catch (err) {
+    console.error('Error in GET /api/panel/status:', err);
+    res.status(500).json({ error: 'Falha ao verificar estado de acesso do painel.' });
+  }
+});
+
+app.post('/api/panel/claim', async (req, res) => {
+  try {
+    const password = typeof req.body?.password === 'string' ? req.body.password : '';
+    const result = await claimInitialPanelPassword(password);
+    res.setHeader('Cache-Control', 'no-store');
+    if (!result.ok) {
+      res.status(result.status || 400).json({ error: result.error });
+      return;
+    }
+    const token = issuePanelToken();
+    res.json({ ok: true, token });
+  } catch (err) {
+    console.error('Error in POST /api/panel/claim:', err);
+    res.status(500).json({ error: 'Falha ao registrar a senha inicial do painel.' });
+  }
+});
+
+app.post('/api/panel/unlock', async (req, res) => {
+  const clientIp = req.ip || req.socket.remoteAddress || 'unknown';
+  if (isRateLimited(clientIp)) {
+    res.status(429).json({
+      error: 'Muitas tentativas incorretas. Aguarde alguns minutos antes de tentar novamente.',
+    });
+    return;
+  }
+
+  try {
+    const configured = await isPanelPasswordConfigured();
+    if (!configured) {
+      res.status(409).json({
+        code: 'PANEL_PASSWORD_UNSET',
+        error: 'Senha inicial ainda não definida no servidor.',
+      });
+      return;
+    }
+
+    const password = typeof req.body?.password === 'string' ? req.body.password : '';
+    if (!password) {
+      res.status(400).json({ error: 'Digite sua senha de acesso.' });
+      return;
+    }
+
+    const valid = await verifyPanelPassword(password);
+    res.setHeader('Cache-Control', 'no-store');
+    if (!valid) {
+      recordFailedAttempt(clientIp);
+      res.status(401).json({ error: 'Senha incorreta. Verifique e tente novamente.' });
+      return;
+    }
+
+    clearFailedAttempts(clientIp);
+    const token = issuePanelToken();
+    res.json({ ok: true, token });
+  } catch (err) {
+    console.error('Error in POST /api/panel/unlock:', err);
+    res.status(500).json({ error: 'Falha ao validar a senha de acesso.' });
+  }
+});
+
+// Proxy backend seguro para consultar diretamente a grade de O.S. do MicroWork CLOUD DMS (/api/servico/os/grid/obtergrid)
+app.post('/api/box/sync', requirePanelAuth, async (req, res) => {
+  try {
+    const result = await fetchMicroWorkBoxOsGrid({
+      date: req.body?.date ?? req.body?.data,
+      periodoInicial: req.body?.PeriodoInicial,
+      periodoFinal: req.body?.PeriodoFinal,
+      skip: req.body?.Skip,
+      take: req.body?.Take ?? 100,
+    });
+
+    res.setHeader('Cache-Control', 'no-store');
+    if (!result.ok) {
+      res.status(result.status || 502).json({
+        code: result.code || 'MICROWORK_ERROR',
+        error: result.errorMessage || 'Falha ao consultar a grade de O.S. do MicroWork.',
+      });
+      return;
+    }
+
+    res.status(200).json(result.data ?? []);
+  } catch (err) {
+    console.error('Error in POST /api/box/sync:', err instanceof Error ? err.message : 'Unknown error');
+    res.status(500).json({
+      code: 'MICROWORK_ERROR',
+      error: err instanceof Error ? err.message : 'Falha ao consultar o MicroWork.',
+    });
+  }
+});
+
+// Lista dinâmica de consultores via MicroWork (/api/utilitario/pessoa/pesquisarpessoas) com cache e fallback seguro
+app.get('/api/box/consultores', requirePanelAuth, async (req, res) => {
+  try {
+    const forceRefresh = req.query.refresh === '1' || req.query.refresh === 'true';
+    const result = await fetchMicroWorkConsultores(forceRefresh);
+    res.setHeader('Cache-Control', 'no-store');
+    res.status(200).json({
+      ok: result.ok,
+      consultores: result.consultores,
+      source: result.source,
+      lastSuccessAt: result.lastSuccessAt,
+      ...(result.warning ? { warning: result.warning } : {}),
+    });
+  } catch (err) {
+    console.error(
+      'Error in GET /api/box/consultores:',
+      err instanceof Error ? err.message : 'Unknown error'
+    );
+    res.status(500).json({
+      code: 'MICROWORK_ERROR',
+      error: 'Falha ao carregar consultores.',
+    });
+  }
+});
+
+// Proxy backend seguro para consultar indicadores e faturamento da oficina (/relatorio) no MicroWork CLOUD DMS
+app.post('/api/relatorio/sync', requirePanelAuth, async (req, res) => {
+  try {
+    const result = await fetchMicroWorkRelatorio({
+      mes: req.body?.mes,
+      dataInicial: req.body?.dataInicial,
+      dataFinal: req.body?.dataFinal,
+      consultor: req.body?.consultor,
+      tecnico: req.body?.tecnico,
+      tipoOs: req.body?.tipoOs,
+    });
+
+    res.setHeader('Cache-Control', 'no-store');
+    if (!result.ok) {
+      res.status(result.status || 502).json({
+        code: result.code || 'MICROWORK_ERROR',
+        error: result.errorMessage || 'Falha ao consultar o relatório da oficina no MicroWork.',
+      });
+      return;
+    }
+
+    res.status(200).json(result.data);
+  } catch (err) {
+    console.error(
+      'Error in POST /api/relatorio/sync:',
+      err instanceof Error ? err.message : 'Unknown error'
+    );
+    res.status(500).json({
+      code: 'MICROWORK_ERROR',
+      error: err instanceof Error ? err.message : 'Falha ao consultar o relatório da oficina.',
+    });
+  }
+});
+
+// Fallback CORS seguro no backend para a Edge Function sync-box
+let cachedBoxFallbackConfig: { syncUrl: string; anonKey: string } | null = null;
+function getBoxFallbackConfig(): { syncUrl: string; anonKey: string } {
+  if (cachedBoxFallbackConfig) return cachedBoxFallbackConfig;
+  const configPath = path.join(process.cwd(), 'box-sync-config.json');
+  let fileSyncUrl = '';
+  let fileAnonKey = '';
+  if (fs.existsSync(configPath)) {
+    try {
+      const parsed = JSON.parse(fs.readFileSync(configPath, 'utf-8')) as {
+        syncUrl?: unknown;
+        anonKey?: unknown;
+      };
+      if (typeof parsed.syncUrl === 'string') fileSyncUrl = parsed.syncUrl.trim();
+      if (typeof parsed.anonKey === 'string') fileAnonKey = parsed.anonKey.trim();
+    } catch {
+      // Fallback para variáveis de ambiente
+    }
+  }
+  const syncUrl = process.env.BOX_SYNC_URL?.trim() || fileSyncUrl;
+  const anonKey = process.env.BOX_SYNC_ANON_KEY?.trim() || fileAnonKey;
+  if (!syncUrl || !anonKey) {
+    throw new Error('Configuração de fallback sync-box ausente no servidor.');
+  }
+  const parsedUrl = new URL(syncUrl);
+  if (parsedUrl.protocol !== 'https:' || !parsedUrl.hostname.endsWith('.supabase.co')) {
+    throw new Error('URL de fallback sync-box inválida.');
+  }
+  cachedBoxFallbackConfig = { syncUrl: parsedUrl.toString(), anonKey };
+  return cachedBoxFallbackConfig;
+}
+
+app.post('/api/box/sync-fallback', requirePanelAuth, async (req, res) => {
+  try {
+    const triggerType = req.body?.trigger_type === 'manual' ? 'manual' : 'automatic';
+    const { syncUrl, anonKey } = getBoxFallbackConfig();
+
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), 15000);
+    let upstreamRes: globalThis.Response;
+    try {
+      upstreamRes = await fetch(syncUrl, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          apikey: anonKey,
+          Authorization: `Bearer ${anonKey}`,
+        },
+        body: JSON.stringify({
+          action: 'sync',
+          trigger_type: triggerType,
+        }),
+        signal: controller.signal,
+      });
+    } finally {
+      clearTimeout(timeoutId);
+    }
+
+    const rawText = await upstreamRes.text();
+    const contentType = upstreamRes.headers.get('content-type') || 'application/json; charset=utf-8';
+    res.setHeader('Cache-Control', 'no-store');
+    res.status(upstreamRes.status).type(contentType).send(rawText);
+  } catch (err) {
+    const isTimeout = err instanceof Error && err.name === 'AbortError';
+    console.error(
+      'Error in POST /api/box/sync-fallback:',
+      err instanceof Error ? err.message : 'Unknown error'
+    );
+    res.status(isTimeout ? 504 : 502).json({
+      error: isTimeout
+        ? 'Tempo limite excedido ao consultar a função de fallback do BOX.'
+        : 'Falha ao conectar com a função de fallback do BOX.',
+    });
   }
 });
 
@@ -2468,7 +2721,17 @@ async function startServer() {
       const indexPath = path.join(distDir, 'index.html');
       try {
         let html = fs.readFileSync(indexPath, 'utf8');
-        if (!req.path.startsWith('/gestor')) {
+        const isBoxRoute = req.path.replace(/\/+$/, '') === '/box';
+        if (isBoxRoute) {
+          html = html.replace(/<title>[\s\S]*?<\/title>/i, '<title>BOX | Rodaleve</title>');
+          html = upsertHtmlMeta(
+            html,
+            'name',
+            'description',
+            'BOX — Previsão e acompanhamento da oficina Rodaleve.'
+          );
+          html = upsertHtmlMeta(html, 'name', 'robots', 'noindex, nofollow');
+        } else if (!req.path.startsWith('/gestor')) {
           const payload = await buildPublicBootstrapPayload().catch(() => null);
           const seo = payload?.seo || INITIAL_SEO_SETTINGS;
           const tracking = payload?.tracking_config || null;

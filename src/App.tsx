@@ -13,9 +13,14 @@ import {
   persistLanguage,
 } from './utils/i18n';
 
+import { clearPanelToken, getPanelToken } from './utils/panelAuth';
+
 const AdminPanel = lazy(() =>
   import('./components/admin/AdminPanel').then((m) => ({ default: m.AdminPanel }))
 );
+const BoxPage = lazy(() => import('./components/box/BoxPage'));
+const RelatorioPage = lazy(() => import('./components/relatorio/RelatorioPage'));
+const PanelLockScreen = lazy(() => import('./components/PanelLockScreen'));
 
 const BOOTSTRAP_CACHE_KEY = 'rodaleve_bootstrap_cache_v1';
 const ADMIN_HINT_KEY = 'rodaleve_admin_hint';
@@ -127,6 +132,7 @@ export default function App() {
   });
   const [gmpQuotaExceeded, setGmpQuotaExceeded] = useState(false);
   const [isAdminLoggedIn, setIsAdminLoggedIn] = useState<boolean>(() => Boolean(getAdminToken()));
+  const [panelUnlocked, setPanelUnlocked] = useState<boolean>(() => Boolean(getPanelToken()));
   const [isEditMode, setIsEditMode] = useState<boolean>(() => {
     if (typeof window === 'undefined') return false;
     return window.location.search.includes('visual_editor=1');
@@ -312,7 +318,9 @@ export default function App() {
 
   useEffect(() => {
     const root = document.documentElement;
-    if (darkMode && !route.startsWith('/gestor')) {
+    const normalizedPath = route.replace(/\/+$/, '');
+    const isStandaloneLightRoute = normalizedPath === '/box' || normalizedPath === '/relatorio';
+    if (darkMode && !route.startsWith('/gestor') && !isStandaloneLightRoute) {
       root.classList.add('dark');
     } else {
       root.classList.remove('dark');
@@ -326,8 +334,10 @@ export default function App() {
 
   useEffect(() => {
     const isGestorRoute = route.startsWith('/gestor');
+    const normalizedPath = route.replace(/\/+$/, '');
+    const isStandaloneRoute = normalizedPath === '/box' || normalizedPath === '/relatorio';
     const langMeta = LANGUAGE_META[language] || LANGUAGE_META.pt;
-    document.documentElement.lang = isGestorRoute ? 'pt-BR' : langMeta.htmlLang;
+    document.documentElement.lang = isGestorRoute || isStandaloneRoute ? 'pt-BR' : langMeta.htmlLang;
   }, [language, route]);
 
   const handleChangeLanguage = useCallback((nextLang: SiteLanguage) => {
@@ -401,12 +411,31 @@ export default function App() {
   }, [navigate]);
 
   const isGestor = route.startsWith('/gestor');
+  const normalizedRoute = route.replace(/\/+$/, '');
+  const isBox = normalizedRoute === '/box';
+  const isRelatorio = normalizedRoute === '/relatorio';
+  const panelLogoUrl =
+    publicData?.visual_builder?.imageOverrides?.['site_logo'] ||
+    publicData?.seo?.logo_url ||
+    publicData?.seo?.gestor_logo_url ||
+    '/rodaleve-gestor-logo.svg';
+
+  const handlePanelUnlocked = useCallback(() => {
+    setPanelUnlocked(true);
+  }, []);
+
+  const handlePanelAuthExpired = useCallback(() => {
+    clearPanelToken();
+    setPanelUnlocked(false);
+  }, []);
 
   return (
     <>
-      <SeoHeadSync seo={publicData?.seo ?? null} faqs={publicData?.faqs ?? []} />
+      {!isBox && !isRelatorio && !isGestor && (
+        <SeoHeadSync seo={publicData?.seo ?? null} faqs={publicData?.faqs ?? []} />
+      )}
 
-      {gmpQuotaExceeded && !isGestor && (
+      {gmpQuotaExceeded && !isGestor && !isBox && !isRelatorio && (
         <div className="sticky top-0 z-50 border-b border-amber-200 bg-amber-50 px-4 py-2.5 text-center text-xs text-amber-900 shadow-sm md:text-sm">
           <span>
             Google Maps Platform quota reached. If you are the app owner, visit{' '}
@@ -423,7 +452,65 @@ export default function App() {
         </div>
       )}
 
-      {isGestor ? (
+      {isRelatorio ? (
+        <ErrorBoundary
+          screenName="Oficina — Relatório | Rodaleve"
+          onReset={() => {
+            setError(null);
+          }}
+        >
+          <Suspense
+            fallback={
+              <div className="flex min-h-screen items-center justify-center bg-[#f3f4f6] text-sm font-medium text-[#64748b]">
+                Carregando Painel de Relatório...
+              </div>
+            }
+          >
+            {panelUnlocked ? (
+              <RelatorioPage
+                logoUrl={panelLogoUrl}
+                isAdminLoggedIn={isAdminLoggedIn}
+                onNavigate={navigate}
+                onPanelAuthExpired={handlePanelAuthExpired}
+              />
+            ) : (
+              <PanelLockScreen
+                title="Painel de Relatório"
+                logoUrl={panelLogoUrl}
+                onUnlocked={handlePanelUnlocked}
+              />
+            )}
+          </Suspense>
+        </ErrorBoundary>
+      ) : isBox ? (
+        <ErrorBoundary
+          screenName="BOX | Rodaleve"
+          onReset={() => {
+            setError(null);
+          }}
+        >
+          <Suspense
+            fallback={
+              <div className="flex min-h-screen items-center justify-center bg-[#f3f4f6] text-sm font-medium text-[#64748b]">
+                Carregando Painel BOX...
+              </div>
+            }
+          >
+            {panelUnlocked ? (
+              <BoxPage
+                logoUrl={panelLogoUrl}
+                onPanelAuthExpired={handlePanelAuthExpired}
+              />
+            ) : (
+              <PanelLockScreen
+                title="Painel BOX"
+                logoUrl={panelLogoUrl}
+                onUnlocked={handlePanelUnlocked}
+              />
+            )}
+          </Suspense>
+        </ErrorBoundary>
+      ) : isGestor ? (
         <ErrorBoundary
           screenName="Gestor Rodaleve"
           onReset={() => {
