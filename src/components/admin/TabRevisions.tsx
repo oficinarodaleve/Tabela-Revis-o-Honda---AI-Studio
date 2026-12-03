@@ -1,6 +1,15 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { ChevronDown, Copy, Plus, Save, Trash2 } from 'lucide-react';
-import { MotoModel, Part, RevisionPart, RevisionTab } from '../../types';
+import {
+  AlertTriangle,
+  ChevronDown,
+  Clock,
+  Copy,
+  Plus,
+  Save,
+  Trash2,
+  X,
+} from 'lucide-react';
+import { MotoModel, Part, RevisionPart, RevisionTab, RevisionTmo } from '../../types';
 import { adminFetch } from '../../utils/adminAuth';
 import {
   calculateOilItemLine,
@@ -8,8 +17,9 @@ import {
   computeModelRevision,
   formatBRL,
   formatLitersPT,
+  formatTmoHours,
+  normalizeTmoHours,
 } from '../../utils/pricing';
-
 import { saveGestorDraftCache } from '../../utils/gestorBackup';
 
 interface TabRevisionsProps {
@@ -17,6 +27,7 @@ interface TabRevisionsProps {
   revisionTabs: RevisionTab[];
   parts: Part[];
   revisionParts: RevisionPart[];
+  revisionTmo?: RevisionTmo[];
   onSaved: () => Promise<void>;
   onToast: (type: 'success' | 'error', msg: string) => void;
   autoSaveEnabled?: boolean;
@@ -26,11 +37,29 @@ interface TabRevisionsProps {
   onAutoSaveError?: (msg?: string) => void;
 }
 
+function formatTmoInput(hours: number | null | undefined): string {
+  const norm = normalizeTmoHours(hours);
+  if (norm === null) return '';
+  return norm.toString().replace('.', ',');
+}
+
+function parseTmoDraft(raw: string): { valid: boolean; value: number | null } {
+  const trimmed = raw.trim();
+  if (!trimmed) return { valid: true, value: null };
+  const cleaned = trimmed.replace(/\s*h$/i, '').replace(',', '.');
+  const num = Number(cleaned);
+  if (!Number.isFinite(num) || num < 0) {
+    return { valid: false, value: null };
+  }
+  return { valid: true, value: Number(Math.min(999, num).toFixed(2)) };
+}
+
 export function TabRevisions({
   models,
   revisionTabs,
   parts,
   revisionParts,
+  revisionTmo = [],
   onSaved,
   onToast,
   autoSaveEnabled = true,
@@ -54,15 +83,34 @@ export function TabRevisions({
   const [draftItemsByModel, setDraftItemsByModel] = useState<
     Record<number, Array<{ part_code: string; quantity: number }>>
   >({});
+  const [draftTmoByModel, setDraftTmoByModel] = useState<Record<number, string>>({});
   const [addPartCodeByModel, setAddPartCodeByModel] = useState<Record<number, string>>({});
   const [modelCloneSourceByModel, setModelCloneSourceByModel] = useState<Record<number, number>>({});
   const [savingModelId, setSavingModelId] = useState<number | null>(null);
+
+  // Confirmação de exclusão de peças (por modelo e em massa por revisão)
+  const [confirmClearModel, setConfirmClearModel] = useState<{
+    id: number;
+    name: string;
+    count: number;
+  } | null>(null);
+  const [clearingSingleModel, setClearingSingleModel] = useState(false);
+  const [confirmClearAllOpen, setConfirmClearAllOpen] = useState(false);
+  const [clearingAllModels, setClearingAllModels] = useState(false);
 
   const partsMap = useMemo(() => {
     const map: Record<string, Part> = {};
     for (const p of parts) map[p.code] = p;
     return map;
   }, [parts]);
+
+  const tmoMap = useMemo(() => {
+    const map: Record<string, number> = {};
+    for (const row of revisionTmo) {
+      map[`${row.model_id}_${row.revision_number}`] = Number(row.tmo_hours);
+    }
+    return map;
+  }, [revisionTmo]);
 
   const sortedParts = useMemo(
     () =>
@@ -88,7 +136,6 @@ export function TabRevisions({
     [revisionTabs, selectedRev]
   );
 
-  // Keep a valid default source revision whenever selectedRev changes
   useEffect(() => {
     if (availableSourceTabs.length === 0) return;
     if (!availableSourceTabs.some((t) => t.revision_number === cloneSourceRev)) {
@@ -100,14 +147,18 @@ export function TabRevisions({
   }, [availableSourceTabs, cloneSourceRev, selectedRev]);
 
   useEffect(() => {
-    const next: Record<number, Array<{ part_code: string; quantity: number }>> = {};
+    const nextItems: Record<number, Array<{ part_code: string; quantity: number }>> = {};
+    const nextTmo: Record<number, string> = {};
     for (const m of models) {
-      next[m.id] = revisionParts
+      nextItems[m.id] = revisionParts
         .filter((rp) => rp.model_id === m.id && rp.revision_number === selectedRev)
         .map((rp) => ({ part_code: rp.part_code, quantity: rp.quantity }));
+      const savedTmo = tmoMap[`${m.id}_${selectedRev}`];
+      nextTmo[m.id] = savedTmo !== undefined ? formatTmoInput(savedTmo) : '';
     }
-    setDraftItemsByModel(next);
-  }, [models, revisionParts, selectedRev]);
+    setDraftItemsByModel(nextItems);
+    setDraftTmoByModel(nextTmo);
+  }, [models, revisionParts, tmoMap, selectedRev]);
 
   const dirtyModelIds = useMemo(() => {
     const dirty: number[] = [];
@@ -117,12 +168,18 @@ export function TabRevisions({
       const savedList = revisionParts
         .filter((rp) => rp.model_id === m.id && rp.revision_number === selectedRev)
         .map((rp) => ({ part_code: rp.part_code, quantity: rp.quantity }));
-      if (JSON.stringify(draftList) !== JSON.stringify(savedList)) {
+      const partsChanged = JSON.stringify(draftList) !== JSON.stringify(savedList);
+
+      const savedTmoVal = normalizeTmoHours(tmoMap[`${m.id}_${selectedRev}`]);
+      const parsedTmo = parseTmoDraft(draftTmoByModel[m.id] ?? '');
+      const tmoChanged = !parsedTmo.valid || parsedTmo.value !== savedTmoVal;
+
+      if (partsChanged || tmoChanged) {
         dirty.push(m.id);
       }
     }
     return dirty;
-  }, [models, draftItemsByModel, revisionParts, selectedRev]);
+  }, [models, draftItemsByModel, draftTmoByModel, revisionParts, tmoMap, selectedRev]);
 
   const isDirty = dirtyModelIds.length > 0;
 
@@ -131,17 +188,38 @@ export function TabRevisions({
   }, [isDirty, onDirtyChange]);
 
   useEffect(() => {
-    if (!autoSaveEnabled || dirtyModelIds.length === 0 || savingModelId !== null) return;
+    if (
+      !autoSaveEnabled ||
+      dirtyModelIds.length === 0 ||
+      savingModelId !== null ||
+      clearingSingleModel ||
+      clearingAllModels
+    ) {
+      return;
+    }
+
+    const validDirty = dirtyModelIds.filter(
+      (id) => parseTmoDraft(draftTmoByModel[id] ?? '').valid
+    );
+    if (validDirty.length === 0) return;
+
     const timer = setTimeout(async () => {
       onAutoSaveStart?.();
-      saveGestorDraftCache(`revisoes_rev_${selectedRev}`, draftItemsByModel);
+      saveGestorDraftCache(`revisoes_rev_${selectedRev}`, {
+        items: draftItemsByModel,
+        tmo: draftTmoByModel,
+      });
       try {
-        for (const modelId of dirtyModelIds) {
+        for (const modelId of validDirty) {
           const items = sortDraftItemsList(draftItemsByModel[modelId] || []);
+          const parsedTmo = parseTmoDraft(draftTmoByModel[modelId] ?? '');
           const res = await adminFetch(`/api/admin/revisions/${modelId}/${selectedRev}`, {
             method: 'PUT',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ items }),
+            body: JSON.stringify({
+              items,
+              tmo_hours: parsedTmo.value,
+            }),
           });
           if (!res.ok) throw new Error('Erro ao salvar revisão.');
         }
@@ -156,13 +234,21 @@ export function TabRevisions({
     autoSaveEnabled,
     dirtyModelIds,
     draftItemsByModel,
+    draftTmoByModel,
     onAutoSaveStart,
     onAutoSaveComplete,
     onAutoSaveError,
     onSaved,
     savingModelId,
+    clearingSingleModel,
+    clearingAllModels,
     selectedRev,
   ]);
+
+  const activeRevPartsCountAllModels = useMemo(
+    () => revisionParts.filter((rp) => rp.revision_number === selectedRev).length,
+    [revisionParts, selectedRev]
+  );
 
   const handleCloneRevisionAll = async () => {
     if (availableSourceTabs.length === 0 || cloneSourceRev === selectedRev) return;
@@ -181,7 +267,7 @@ export function TabRevisions({
       await onSaved();
       onToast(
         'success',
-        `Dados da ${cloneSourceRev}ª revisão clonados para a ${selectedRev}ª revisão (${data.copied_count} itens).`
+        `Dados da ${cloneSourceRev}ª revisão clonados para a ${selectedRev}ª revisão (${data.copied_count} itens e TMOs).`
       );
     } catch (e) {
       onToast('error', e instanceof Error ? e.message : 'Erro ao clonar revisão.');
@@ -200,15 +286,80 @@ export function TabRevisions({
     const sourceItems = revisionParts
       .filter((rp) => rp.model_id === modelId && rp.revision_number === sourceRev)
       .map((rp) => ({ part_code: rp.part_code, quantity: rp.quantity }));
+    const sourceTmo = tmoMap[`${modelId}_${sourceRev}`];
 
     setDraftItemsByModel((prev) => ({
       ...prev,
       [modelId]: sourceItems,
     }));
+    if (sourceTmo !== undefined) {
+      setDraftTmoByModel((prev) => ({
+        ...prev,
+        [modelId]: formatTmoInput(sourceTmo),
+      }));
+    }
     onToast(
       'success',
-      `${sourceItems.length} ${sourceItems.length === 1 ? 'item copiado' : 'itens copiados'} da ${sourceRev}ª revisão para ${modelName}. Clique em Salvar para confirmar.`
+      `${sourceItems.length} ${sourceItems.length === 1 ? 'item copiado' : 'itens copiados'} (e TMO) da ${sourceRev}ª revisão para ${modelName}.`
     );
+  };
+
+  const handleConfirmClearSingleModel = async () => {
+    if (!confirmClearModel) return;
+    setClearingSingleModel(true);
+    try {
+      const res = await adminFetch(
+        `/api/admin/revisions/${confirmClearModel.id}/${selectedRev}/parts`,
+        { method: 'DELETE' }
+      );
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || 'Erro ao excluir peças do modelo.');
+
+      setDraftItemsByModel((prev) => ({
+        ...prev,
+        [confirmClearModel.id]: [],
+      }));
+      await onSaved();
+      onToast(
+        'success',
+        `Todas as peças de ${confirmClearModel.name} na ${selectedRev}ª revisão foram removidas.`
+      );
+      setConfirmClearModel(null);
+    } catch (e) {
+      onToast('error', e instanceof Error ? e.message : 'Erro ao excluir peças.');
+    } finally {
+      setClearingSingleModel(false);
+    }
+  };
+
+  const handleConfirmClearAllModels = async () => {
+    setClearingAllModels(true);
+    try {
+      const res = await adminFetch(
+        `/api/admin/revisions/by-revision/${selectedRev}/parts`,
+        { method: 'DELETE' }
+      );
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(data.error || 'Erro ao excluir peças de todos os modelos.');
+      }
+
+      const clearedDraft: Record<number, Array<{ part_code: string; quantity: number }>> = {};
+      for (const m of models) {
+        clearedDraft[m.id] = [];
+      }
+      setDraftItemsByModel(clearedDraft);
+      await onSaved();
+      onToast(
+        'success',
+        `Peças da ${selectedRev}ª revisão excluídas em todos os modelos (${data.deleted_count ?? 0} vínculos removidos).`
+      );
+      setConfirmClearAllOpen(false);
+    } catch (e) {
+      onToast('error', e instanceof Error ? e.message : 'Erro ao excluir peças em massa.');
+    } finally {
+      setClearingAllModels(false);
+    }
   };
 
   const handleQuantityChange = (modelId: number, idx: number, qty: number) => {
@@ -241,20 +392,26 @@ export function TabRevisions({
   };
 
   const handleSaveModelRevision = async (modelId: number) => {
+    const parsedTmo = parseTmoDraft(draftTmoByModel[modelId] ?? '');
+    if (!parsedTmo.valid) {
+      onToast('error', 'Informe um TMO válido em horas (ex.: 1,5).');
+      return;
+    }
+
     setSavingModelId(modelId);
     try {
       const items = sortDraftItemsList(draftItemsByModel[modelId] || []);
       const res = await adminFetch(`/api/admin/revisions/${modelId}/${selectedRev}`, {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ items }),
+        body: JSON.stringify({ items, tmo_hours: parsedTmo.value }),
       });
       if (!res.ok) {
         const err = await res.json();
         throw new Error(err.error || 'Erro ao salvar revisão');
       }
       await onSaved();
-      onToast('success', 'Peças da revisão salvas e atualizadas no site.');
+      onToast('success', 'Peças e TMO da revisão salvos e atualizados no site.');
     } catch (e) {
       onToast('error', e instanceof Error ? e.message : 'Erro ao salvar.');
     } finally {
@@ -268,10 +425,10 @@ export function TabRevisions({
       <div className="flex flex-col justify-between gap-4 lg:flex-row lg:items-center">
         <div>
           <h1 className="font-display text-2xl font-bold text-ink">
-            Peças de cada modelo por revisão
+            Peças e TMO de cada modelo por revisão
           </h1>
           <p className="mt-1 text-sm text-ink-muted">
-            Escolha a revisão e ajuste as peças e quantidades. Os preços vêm do MicroWork.
+            Escolha a revisão e ajuste peças, quantidades e tempo de mão de obra (TMO em horas).
           </p>
         </div>
 
@@ -298,50 +455,66 @@ export function TabRevisions({
         </div>
       </div>
 
-      {/* Compact Clone Bar: Copiar de... -> Clonar revisão */}
-      {availableSourceTabs.length > 0 && (
-        <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-border bg-card px-4 py-3">
-          <div className="text-xs text-ink-muted">
-            <span className="font-bold text-ink">
-              Clonar para a {selectedRev}ª revisão:
-            </span>{' '}
-            copie rapidamente todas as peças e quantidades de uma revisão existente.
-          </div>
-
-          <div className="flex flex-wrap items-center gap-2">
-            <label className="text-xs font-semibold text-ink-muted">
-              Copiar de:
-            </label>
-            <select
-              value={cloneSourceRev}
-              onChange={(e) => setCloneSourceRev(Number(e.target.value))}
-              className="rounded-xl border border-border bg-card px-3 py-1.5 text-xs font-semibold text-ink focus:border-brand focus:outline-none"
-            >
-              {availableSourceTabs.map((tab) => (
-                <option key={tab.revision_number} value={tab.revision_number}>
-                  {tab.label} ({tab.revision_number}ª)
-                </option>
-              ))}
-            </select>
-
-            <button
-              type="button"
-              disabled={cloningAll}
-              onClick={handleCloneRevisionAll}
-              className="inline-flex items-center gap-1.5 rounded-xl bg-ink px-3.5 py-1.5 text-xs font-bold text-on-ink transition-opacity hover:opacity-90 disabled:opacity-60"
-            >
-              <Copy className="h-3.5 w-3.5" />
-              {cloningAll ? 'Clonando...' : 'Clonar revisão'}
-            </button>
-          </div>
+      {/* Compact Clone & Bulk Delete Bar */}
+      <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-border bg-card px-4 py-3">
+        <div className="text-xs text-ink-muted">
+          <span className="font-bold text-ink">
+            Ações em lote para a {selectedRev}ª revisão:
+          </span>{' '}
+          clone configurações de outra revisão ou limpe as peças desta revisão em todos os modelos.
         </div>
-      )}
+
+        <div className="flex flex-wrap items-center gap-2">
+          {availableSourceTabs.length > 0 && (
+            <>
+              <label className="text-xs font-semibold text-ink-muted">
+                Copiar de:
+              </label>
+              <select
+                value={cloneSourceRev}
+                onChange={(e) => setCloneSourceRev(Number(e.target.value))}
+                className="rounded-xl border border-border bg-card px-3 py-1.5 text-xs font-semibold text-ink focus:border-brand focus:outline-none"
+              >
+                {availableSourceTabs.map((tab) => (
+                  <option key={tab.revision_number} value={tab.revision_number}>
+                    {tab.label} ({tab.revision_number}ª)
+                  </option>
+                ))}
+              </select>
+
+              <button
+                type="button"
+                disabled={cloningAll}
+                onClick={handleCloneRevisionAll}
+                className="inline-flex items-center gap-1.5 rounded-xl bg-ink px-3.5 py-1.5 text-xs font-bold text-on-ink transition-opacity hover:opacity-90 disabled:opacity-60"
+              >
+                <Copy className="h-3.5 w-3.5" />
+                {cloningAll ? 'Clonando...' : 'Clonar revisão'}
+              </button>
+            </>
+          )}
+
+          <button
+            type="button"
+            disabled={clearingAllModels || activeRevPartsCountAllModels === 0}
+            onClick={() => setConfirmClearAllOpen(true)}
+            className="inline-flex items-center gap-1.5 rounded-xl border border-brand/35 bg-brand-soft px-3.5 py-1.5 text-xs font-bold text-brand-text transition-colors hover:bg-brand hover:text-on-brand disabled:opacity-45"
+          >
+            <Trash2 className="h-3.5 w-3.5" />
+            Excluir peças de todos os modelos
+          </button>
+        </div>
+      </div>
 
       {/* Accordion List */}
       <div className="space-y-3">
         {models.map((model) => {
           const isExpanded = expandedModelId === model.id;
           const items = draftItemsByModel[model.id] || [];
+          const tmoDraftStr = draftTmoByModel[model.id] ?? '';
+          const parsedTmo = parseTmoDraft(tmoDraftStr);
+          const savedTmo = normalizeTmoHours(tmoMap[`${model.id}_${selectedRev}`]);
+          const displayTmo = isExpanded ? parsedTmo.value : savedTmo;
 
           let totalWithOptionals = 0;
           let totalWithoutOptionals = 0;
@@ -367,6 +540,7 @@ export function TabRevisions({
             {
               oilLiters: model.oil_liters,
               oilSaleMode: model.oil_sale_mode,
+              tmoHours: savedTmo,
             }
           );
           const displayCount = isExpanded ? items.length : savedSummary.items.length;
@@ -393,8 +567,8 @@ export function TabRevisions({
                   <p className="text-sm font-bold text-ink">{model.name}</p>
                   <p className="mt-0.5 text-xs text-ink-muted tabular-nums">
                     {model.hidden && displayCount === 0
-                      ? '0 peças · R$ 0,00 · oculto no site'
-                      : `${displayCount} ${displayCount === 1 ? 'peça' : 'peças'} · ${formatBRL(displayTotal)}${model.hidden ? ' · oculto no site' : ''}`}
+                      ? `0 peças · R$ 0,00${displayTmo !== null && displayTmo > 0 ? ` · TMO: ${formatTmoHours(displayTmo)}` : ''} · oculto no site`
+                      : `${displayCount} ${displayCount === 1 ? 'peça' : 'peças'} · ${formatBRL(displayTotal)}${displayTmo !== null && displayTmo > 0 ? ` · TMO: ${formatTmoHours(displayTmo)}` : ''}${model.hidden ? ' · oculto no site' : ''}`}
                   </p>
                 </div>
                 <ChevronDown
@@ -406,40 +580,86 @@ export function TabRevisions({
 
               {isExpanded && (
                 <div className="border-t border-border/70 bg-surface/60 px-5 py-4">
-                  {/* Atalho de clonagem rápida deste modelo */}
-                  {availableSourceTabs.length > 0 && (
-                    <div className="mb-3 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-border bg-card px-3 py-2">
-                      <span className="text-[11px] font-semibold text-ink-muted">
-                        Atalho para {model.name} ({selectedRev}ª revisão)
-                      </span>
-                      <div className="flex items-center gap-2">
-                        <select
-                          value={modelSourceRev}
+                  {/* Barra superior do modelo: TMO + atalho de clonagem + Excluir todas as peças */}
+                  <div className="mb-3 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-border bg-card px-3.5 py-2.5">
+                    <div className="flex flex-wrap items-center gap-2.5">
+                      <label className="inline-flex items-center gap-1.5 text-xs font-semibold text-ink">
+                        <Clock className="h-3.5 w-3.5 text-brand-text" />
+                        <span>TMO (horas):</span>
+                        <input
+                          type="text"
+                          inputMode="decimal"
+                          value={tmoDraftStr}
                           onChange={(e) =>
-                            setModelCloneSourceByModel((prev) => ({
+                            setDraftTmoByModel((prev) => ({
                               ...prev,
-                              [model.id]: Number(e.target.value),
+                              [model.id]: e.target.value,
                             }))
                           }
-                          className="rounded-lg border border-border bg-card px-2.5 py-1 text-[11px] font-semibold text-ink focus:border-brand focus:outline-none"
-                        >
-                          {availableSourceTabs.map((tab) => (
-                            <option key={tab.revision_number} value={tab.revision_number}>
-                              Copiar da {tab.revision_number}ª revisão
-                            </option>
-                          ))}
-                        </select>
-                        <button
-                          type="button"
-                          onClick={() => handleCloneSingleModel(model.id, model.name)}
-                          className="inline-flex items-center gap-1 rounded-lg border border-border bg-surface-neutral px-2.5 py-1 text-[11px] font-bold text-ink transition-colors hover:bg-border/60"
-                        >
-                          <Copy className="h-3 w-3 text-brand-text" />
-                          Copiar peças
-                        </button>
-                      </div>
+                          placeholder="Ex: 1,8"
+                          aria-label={`TMO em horas para ${model.name} na ${selectedRev}ª revisão`}
+                          className={`w-20 rounded-lg border px-2.5 py-1 text-right text-xs font-bold text-ink tabular-nums focus:outline-none ${
+                            parsedTmo.valid
+                              ? 'border-border bg-surface focus:border-brand'
+                              : 'border-brand bg-brand-soft'
+                          }`}
+                        />
+                        <span className="text-[11px] font-semibold text-ink-muted">h</span>
+                      </label>
+                      {parsedTmo.valid && parsedTmo.value !== null && (
+                        <span className="rounded-md bg-surface-neutral px-2 py-0.5 text-[11px] font-semibold text-ink-muted tabular-nums">
+                          {formatTmoHours(parsedTmo.value)}
+                        </span>
+                      )}
                     </div>
-                  )}
+
+                    <div className="flex flex-wrap items-center gap-2">
+                      {availableSourceTabs.length > 0 && (
+                        <>
+                          <select
+                            value={modelSourceRev}
+                            onChange={(e) =>
+                              setModelCloneSourceByModel((prev) => ({
+                                ...prev,
+                                [model.id]: Number(e.target.value),
+                              }))
+                            }
+                            className="rounded-lg border border-border bg-card px-2.5 py-1 text-[11px] font-semibold text-ink focus:border-brand focus:outline-none"
+                          >
+                            {availableSourceTabs.map((tab) => (
+                              <option key={tab.revision_number} value={tab.revision_number}>
+                                Copiar da {tab.revision_number}ª revisão
+                              </option>
+                            ))}
+                          </select>
+                          <button
+                            type="button"
+                            onClick={() => handleCloneSingleModel(model.id, model.name)}
+                            className="inline-flex items-center gap-1 rounded-lg border border-border bg-surface-neutral px-2.5 py-1 text-[11px] font-bold text-ink transition-colors hover:bg-border/60"
+                          >
+                            <Copy className="h-3 w-3 text-brand-text" />
+                            Copiar peças
+                          </button>
+                        </>
+                      )}
+
+                      <button
+                        type="button"
+                        disabled={items.length === 0 || clearingSingleModel}
+                        onClick={() =>
+                          setConfirmClearModel({
+                            id: model.id,
+                            name: model.name,
+                            count: items.length,
+                          })
+                        }
+                        className="inline-flex items-center gap-1 rounded-lg border border-brand/35 bg-brand-soft px-2.5 py-1 text-[11px] font-bold text-brand-text transition-colors hover:bg-brand hover:text-on-brand disabled:opacity-45"
+                      >
+                        <Trash2 className="h-3 w-3" />
+                        Excluir todas as peças
+                      </button>
+                    </div>
+                  </div>
 
                   {items.length === 0 ? (
                     <p className="py-3 text-xs text-ink-muted">
@@ -458,74 +678,74 @@ export function TabRevisions({
                             : comparePartNamesPT(a.item.part_code, b.item.part_code);
                         })
                         .map(({ item, origIdx }) => {
-                        const part = partsMap[item.part_code];
-                        const { lineTotal, oilMeta } = part
-                          ? calculateOilItemLine(
-                              part,
-                              item.quantity,
-                              model.oil_liters,
-                              model.oil_sale_mode
-                            )
-                          : { lineTotal: 0, oilMeta: undefined };
+                          const part = partsMap[item.part_code];
+                          const { lineTotal, oilMeta } = part
+                            ? calculateOilItemLine(
+                                part,
+                                item.quantity,
+                                model.oil_liters,
+                                model.oil_sale_mode
+                              )
+                            : { lineTotal: 0, oilMeta: undefined };
 
-                        return (
-                          <div
-                            key={`${item.part_code}-${origIdx}`}
-                            className="flex flex-wrap items-center justify-between gap-3 px-4 py-2.5"
-                          >
-                            <div className="min-w-0 flex-1">
-                              <p className="text-xs font-semibold text-ink">
-                                {part?.description || item.part_code}
-                                {part?.is_optional &&
-                                  !(part.description || '').toLowerCase().includes('[opcional]') && (
-                                  <span className="ml-1.5 text-[11px] font-normal text-ink-muted">
-                                    (opcional)
-                                  </span>
-                                )}
-                              </p>
-                              <p className="font-mono text-[11px] text-ink-muted">
-                                {item.part_code} · Unitário:{' '}
-                                {part ? formatBRL(part.price) : 'R$ 0,00'}
-                                {part?.unit === 'ML' ? ' / 100ml' : ''}
-                                {oilMeta?.isEngineOil &&
-                                  oilMeta.saleMode === 'closed_bottle_1l' &&
-                                  ` · ${oilMeta.bottles} ${oilMeta.bottles === 1 ? 'frasco' : 'frascos'} de 1L (${formatLitersPT(oilMeta.oilLiters)}L no motor${oilMeta.surplusMl > 0 ? ` + ${oilMeta.surplusMl}ml sobra` : ''})`}
-                              </p>
-                            </div>
-
-                            <div className="flex items-center gap-3">
-                              <div className="flex items-center gap-1.5">
-                                <input
-                                  type="number"
-                                  min={1}
-                                  step={part?.unit === 'ML' ? 100 : 1}
-                                  value={item.quantity}
-                                  onChange={(e) =>
-                                    handleQuantityChange(model.id, origIdx, Number(e.target.value))
-                                  }
-                                  className="w-20 rounded-lg border border-border bg-card px-2.5 py-1.5 text-right text-xs font-semibold text-ink tabular-nums focus:border-brand focus:outline-none"
-                                />
-                                <span className="min-w-[28px] text-[11px] font-semibold text-ink-muted">
-                                  {part?.unit || 'UN'}
-                                </span>
+                          return (
+                            <div
+                              key={`${item.part_code}-${origIdx}`}
+                              className="flex flex-wrap items-center justify-between gap-3 px-4 py-2.5"
+                            >
+                              <div className="min-w-0 flex-1">
+                                <p className="text-xs font-semibold text-ink">
+                                  {part?.description || item.part_code}
+                                  {part?.is_optional &&
+                                    !(part.description || '').toLowerCase().includes('[opcional]') && (
+                                      <span className="ml-1.5 text-[11px] font-normal text-ink-muted">
+                                        (opcional)
+                                      </span>
+                                    )}
+                                </p>
+                                <p className="font-mono text-[11px] text-ink-muted">
+                                  {item.part_code} · Unitário:{' '}
+                                  {part ? formatBRL(part.price) : 'R$ 0,00'}
+                                  {part?.unit === 'ML' ? ' / 100ml' : ''}
+                                  {oilMeta?.isEngineOil &&
+                                    oilMeta.saleMode === 'closed_bottle_1l' &&
+                                    ` · ${oilMeta.bottles} ${oilMeta.bottles === 1 ? 'frasco' : 'frascos'} de 1L (${formatLitersPT(oilMeta.oilLiters)}L no motor${oilMeta.surplusMl > 0 ? ` + ${oilMeta.surplusMl}ml sobra` : ''})`}
+                                </p>
                               </div>
 
-                              <span className="w-24 text-right text-xs font-bold text-ink tabular-nums">
-                                {formatBRL(lineTotal)}
-                              </span>
+                              <div className="flex items-center gap-3">
+                                <div className="flex items-center gap-1.5">
+                                  <input
+                                    type="number"
+                                    min={1}
+                                    step={part?.unit === 'ML' ? 100 : 1}
+                                    value={item.quantity}
+                                    onChange={(e) =>
+                                      handleQuantityChange(model.id, origIdx, Number(e.target.value))
+                                    }
+                                    className="w-20 rounded-lg border border-border bg-card px-2.5 py-1.5 text-right text-xs font-semibold text-ink tabular-nums focus:border-brand focus:outline-none"
+                                  />
+                                  <span className="min-w-[28px] text-[11px] font-semibold text-ink-muted">
+                                    {part?.unit || 'UN'}
+                                  </span>
+                                </div>
 
-                              <button
-                                type="button"
-                                onClick={() => handleRemoveItem(model.id, origIdx)}
-                                aria-label="Remover peça"
-                                className="rounded-lg p-1.5 text-ink-muted transition-colors hover:bg-brand-soft hover:text-brand-text"
-                              >
-                                <Trash2 className="h-4 w-4" />
-                              </button>
+                                <span className="w-24 text-right text-xs font-bold text-ink tabular-nums">
+                                  {formatBRL(lineTotal)}
+                                </span>
+
+                                <button
+                                  type="button"
+                                  onClick={() => handleRemoveItem(model.id, origIdx)}
+                                  aria-label="Remover peça"
+                                  className="rounded-lg p-1.5 text-ink-muted transition-colors hover:bg-brand-soft hover:text-brand-text"
+                                >
+                                  <Trash2 className="h-4 w-4" />
+                                </button>
+                              </div>
                             </div>
-                          </div>
-                        );
-                      })}
+                          );
+                        })}
                     </div>
                   )}
 
@@ -572,7 +792,7 @@ export function TabRevisions({
 
                       <button
                         type="button"
-                        disabled={savingModelId === model.id}
+                        disabled={savingModelId === model.id || !parsedTmo.valid}
                         onClick={() => handleSaveModelRevision(model.id)}
                         className={`inline-flex shrink-0 items-center gap-1.5 rounded-xl bg-brand px-4 py-2 text-xs font-bold text-on-brand transition-colors hover:bg-brand-hover disabled:opacity-60 ${
                           !autoSaveEnabled && dirtyModelIds.includes(model.id)
@@ -591,6 +811,118 @@ export function TabRevisions({
           );
         })}
       </div>
+
+      {/* Modal de confirmação: Excluir todas as peças de UM modelo nesta revisão */}
+      {confirmClearModel && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-ink/55 p-4 backdrop-blur-xs"
+          onClick={() => !clearingSingleModel && setConfirmClearModel(null)}
+        >
+          <div
+            className="w-full max-w-md rounded-2xl border border-border bg-card p-6 shadow-2xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-start justify-between gap-3">
+              <div className="flex items-center gap-2.5 text-brand-text">
+                <AlertTriangle className="h-5 w-5 shrink-0" />
+                <h3 className="font-display text-base font-bold text-ink">
+                  Excluir todas as peças do modelo?
+                </h3>
+              </div>
+              <button
+                type="button"
+                disabled={clearingSingleModel}
+                onClick={() => setConfirmClearModel(null)}
+                className="rounded-lg p-1 text-ink-muted hover:bg-surface-neutral"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+            <p className="mt-3 text-xs leading-relaxed text-ink-muted">
+              Esta ação removerá todas as{' '}
+              <strong className="text-ink">{confirmClearModel.count} peças</strong> de{' '}
+              <strong className="text-ink">{confirmClearModel.name}</strong> apenas na{' '}
+              <strong className="text-ink">{selectedRev}ª revisão</strong>. O TMO e as demais revisões permanecerão intactos.
+            </p>
+            <div className="mt-5 flex justify-end gap-2">
+              <button
+                type="button"
+                disabled={clearingSingleModel}
+                onClick={() => setConfirmClearModel(null)}
+                className="rounded-xl border border-border px-4 py-2 text-xs font-semibold text-ink hover:bg-surface-neutral"
+              >
+                Cancelar
+              </button>
+              <button
+                type="button"
+                disabled={clearingSingleModel}
+                onClick={() => void handleConfirmClearSingleModel()}
+                className="inline-flex items-center gap-1.5 rounded-xl bg-brand px-4 py-2 text-xs font-bold text-on-brand hover:bg-brand-hover disabled:opacity-60"
+              >
+                <Trash2 className="h-3.5 w-3.5" />
+                {clearingSingleModel ? 'Excluindo...' : 'Confirmar exclusão'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Modal de confirmação: Excluir peças de TODOS os modelos na revisão atual */}
+      {confirmClearAllOpen && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-ink/55 p-4 backdrop-blur-xs"
+          onClick={() => !clearingAllModels && setConfirmClearAllOpen(false)}
+        >
+          <div
+            className="w-full max-w-md rounded-2xl border border-border bg-card p-6 shadow-2xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-start justify-between gap-3">
+              <div className="flex items-center gap-2.5 text-brand-text">
+                <AlertTriangle className="h-5 w-5 shrink-0" />
+                <h3 className="font-display text-base font-bold text-ink">
+                  Excluir peças de todos os modelos?
+                </h3>
+              </div>
+              <button
+                type="button"
+                disabled={clearingAllModels}
+                onClick={() => setConfirmClearAllOpen(false)}
+                className="rounded-lg p-1 text-ink-muted hover:bg-surface-neutral"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+            <p className="mt-3 text-xs leading-relaxed text-ink-muted">
+              Você está prestes a apagar todos os{' '}
+              <strong className="text-ink">
+                {activeRevPartsCountAllModels} vínculos de peças
+              </strong>{' '}
+              de todos os modelos apenas na{' '}
+              <strong className="text-ink">{selectedRev}ª revisão</strong>. O cadastro base de peças, as demais revisões (1ª a 7ª) e os valores de TMO não serão apagados.
+            </p>
+            <div className="mt-5 flex justify-end gap-2">
+              <button
+                type="button"
+                disabled={clearingAllModels}
+                onClick={() => setConfirmClearAllOpen(false)}
+                className="rounded-xl border border-border px-4 py-2 text-xs font-semibold text-ink hover:bg-surface-neutral"
+              >
+                Cancelar
+              </button>
+              <button
+                type="button"
+                disabled={clearingAllModels}
+                onClick={() => void handleConfirmClearAllModels()}
+                className="inline-flex items-center gap-1.5 rounded-xl bg-brand px-4 py-2 text-xs font-bold text-on-brand hover:bg-brand-hover disabled:opacity-60"
+              >
+                <Trash2 className="h-3.5 w-3.5" />
+                {clearingAllModels ? 'Excluindo...' : `Limpar ${selectedRev}ª revisão`}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

@@ -10,6 +10,9 @@ import {
   INITIAL_SEGMENTS,
   INITIAL_SEO_SETTINGS,
   buildRevisionPartsForProfile,
+  getDefaultTmoByModelName,
+  getOfficialRevisionPartsByModelName,
+  normalizeCanonicalPartCode,
 } from '../server/seedData.ts';
 import { normalizeCalculatorSettings } from '../utils/revisionCalculator.ts';
 import { db } from './index.ts';
@@ -22,6 +25,7 @@ import {
   parts,
   revisionParts,
   revisionTabs,
+  revisionTmo,
   segments,
   siteSettings,
   users,
@@ -59,10 +63,192 @@ function chunkArray<T>(items: T[], size = 400): T[][] {
 let seedPromise: Promise<void> | null = null;
 let seededDone = false;
 
+async function runCatalogAndTmoBackfillIfNeeded(): Promise<void> {
+  const settingsRows = await db.select().from(siteSettings);
+  const settingsMap = new Map(settingsRows.map((row) => [row.key, row.value]));
+  const needsCatalog = settingsMap.get('catalog_honda_2026_04_seeded') !== '1';
+  const needsTmo = settingsMap.get('tmo_honda_2026_04_seeded') !== '1';
+  if (!needsCatalog && !needsTmo) return;
+
+  const nowIso = new Date().toISOString();
+  const allModels = await db.select().from(models).orderBy(asc(models.id));
+
+  if (needsCatalog) {
+    // 1. Inserir novas peças e kits oficiais sem sobrescrever nada já salvo
+    for (const batch of chunkArray(INITIAL_PARTS, 200)) {
+      await db
+        .insert(parts)
+        .values(
+          batch.map((p) => ({
+            code: p.code,
+            description: p.description,
+            unit: p.unit,
+            defaultQty: p.default_qty,
+            price: p.price,
+            mode: p.mode,
+            isOptional: p.is_optional,
+            microworkPrice: p.microwork_price,
+            manualFallbackPrice: p.price > 0 ? p.price : null,
+            manualFallbackUpdatedAt: p.price > 0 ? nowIso : null,
+            syncStatus: p.sync_status,
+            updatedAt: nowIso,
+          }))
+        )
+        .onConflictDoNothing();
+    }
+
+    const allParts = await db.select({ code: parts.code }).from(parts);
+    const canonicalToActualCode = new Map<string, string>();
+    for (const row of allParts) {
+      const canonical = normalizeCanonicalPartCode(row.code);
+      if (canonical && !canonicalToActualCode.has(canonical)) {
+        canonicalToActualCode.set(canonical, row.code);
+      }
+    }
+
+    const existingRevParts = await db
+      .select({
+        modelId: revisionParts.modelId,
+        revisionNumber: revisionParts.revisionNumber,
+        partCode: revisionParts.partCode,
+      })
+      .from(revisionParts);
+
+    const existingByModelRev = new Map<string, Set<string>>();
+    for (const row of existingRevParts) {
+      const mapKey = `${row.modelId}:${row.revisionNumber}`;
+      let set = existingByModelRev.get(mapKey);
+      if (!set) {
+        set = new Set<string>();
+        existingByModelRev.set(mapKey, set);
+      }
+      set.add(normalizeCanonicalPartCode(row.partCode));
+    }
+
+    const revRowsToInsert: Array<{
+      modelId: number;
+      revisionNumber: number;
+      partCode: string;
+      quantity: number;
+    }> = [];
+
+    for (const model of allModels) {
+      for (let rev = 1; rev <= 7; rev++) {
+        const officialItems = getOfficialRevisionPartsByModelName(model.name, rev);
+        if (officialItems.length === 0) continue;
+
+        const mapKey = `${model.id}:${rev}`;
+        let existingSet = existingByModelRev.get(mapKey);
+        if (!existingSet) {
+          existingSet = new Set<string>();
+          existingByModelRev.set(mapKey, existingSet);
+        }
+
+        for (const item of officialItems) {
+          const canonical = normalizeCanonicalPartCode(item.part_code);
+          if (!canonical || existingSet.has(canonical)) continue;
+          // Evita duplicar arruela de dreno em PCX/ADV caso já exista 90401KRMR20
+          if (canonical === '90401KWPF00' && existingSet.has('90401KRMR20')) continue;
+          const actualCode = canonicalToActualCode.get(canonical);
+          if (!actualCode) continue;
+
+          revRowsToInsert.push({
+            modelId: model.id,
+            revisionNumber: rev,
+            partCode: actualCode,
+            quantity: item.quantity,
+          });
+          existingSet.add(canonical);
+        }
+      }
+    }
+
+    for (const batch of chunkArray(revRowsToInsert, 400)) {
+      await db.insert(revisionParts).values(batch);
+    }
+
+    await db
+      .insert(siteSettings)
+      .values({ key: 'catalog_honda_2026_04_seeded', value: '1' })
+      .onConflictDoUpdate({
+        target: siteSettings.key,
+        set: { value: '1' },
+      });
+  }
+
+  if (needsTmo) {
+    const existingTmoRows = await db
+      .select({
+        modelId: revisionTmo.modelId,
+        revisionNumber: revisionTmo.revisionNumber,
+      })
+      .from(revisionTmo);
+    const existingTmoKeys = new Set(
+      existingTmoRows.map((row) => `${row.modelId}:${row.revisionNumber}`)
+    );
+
+    const tmoRowsToInsert: Array<{
+      modelId: number;
+      revisionNumber: number;
+      tmoHours: number;
+    }> = [];
+
+    for (const model of allModels) {
+      const defaults = getDefaultTmoByModelName(model.name);
+      if (!defaults || defaults.length === 0) continue;
+      for (let rev = 1; rev <= 7; rev++) {
+        const hours = defaults[rev - 1];
+        if (hours == null || !Number.isFinite(hours)) continue;
+        if (existingTmoKeys.has(`${model.id}:${rev}`)) continue;
+        tmoRowsToInsert.push({
+          modelId: model.id,
+          revisionNumber: rev,
+          tmoHours: hours,
+        });
+      }
+    }
+
+    for (const batch of chunkArray(tmoRowsToInsert, 400)) {
+      await db.insert(revisionTmo).values(batch).onConflictDoNothing();
+    }
+
+    await db
+      .insert(siteSettings)
+      .values({ key: 'tmo_honda_2026_04_seeded', value: '1' })
+      .onConflictDoUpdate({
+        target: siteSettings.key,
+        set: { value: '1' },
+      });
+  }
+}
+
+async function backfillPartsContingencyFallbackIfNeeded(): Promise<void> {
+  const settingsRows = await db
+    .select()
+    .from(siteSettings)
+    .where(eq(siteSettings.key, 'parts_contingency_backfilled_v1'));
+  if (settingsRows[0]?.value === '1') return;
+
+  const nowIso = new Date().toISOString();
+  // Garante compatibilidade imediata em bancos existentes populando o preço de contingência com o último preço salvo válido
+  await db.execute(
+    sql`UPDATE parts SET manual_fallback_price = price, manual_fallback_updated_at = COALESCE(NULLIF(updated_at, ''), ${nowIso}) WHERE manual_fallback_price IS NULL AND price > 0`
+  );
+  await db
+    .insert(siteSettings)
+    .values({ key: 'parts_contingency_backfilled_v1', value: '1' })
+    .onConflictDoUpdate({
+      target: siteSettings.key,
+      set: { value: '1' },
+    });
+}
+
 async function runInitialSeedIfEmpty(): Promise<void> {
   const [{ total: segTotal }] = await db.select({ total: count() }).from(segments);
   const [{ total: adminTotal }] = await db.select({ total: count() }).from(admins);
   if (Number(segTotal) > 0 && Number(adminTotal) > 0) {
+    await runCatalogAndTmoBackfillIfNeeded();
+    await backfillPartsContingencyFallbackIfNeeded();
     seededDone = true;
     return;
   }
@@ -283,6 +469,8 @@ async function runInitialSeedIfEmpty(): Promise<void> {
             mode: p.mode,
             isOptional: p.is_optional,
             microworkPrice: p.microwork_price,
+            manualFallbackPrice: p.price > 0 ? p.price : null,
+            manualFallbackUpdatedAt: p.price > 0 ? nowIso : null,
             syncStatus: p.sync_status,
             updatedAt: nowIso,
           }))
@@ -423,6 +611,8 @@ async function runInitialSeedIfEmpty(): Promise<void> {
     }
   });
 
+  await runCatalogAndTmoBackfillIfNeeded();
+  await backfillPartsContingencyFallbackIfNeeded();
   seededDone = true;
 }
 
@@ -797,6 +987,19 @@ export async function listRevisionPartsOrdered() {
   } catch (error) {
     console.error('Database query failed in listRevisionPartsOrdered:', error);
     throw new Error('Falha ao consultar itens de revisão.', { cause: error });
+  }
+}
+
+export async function listRevisionTmoOrdered() {
+  try {
+    await ensureDatabaseSeeded();
+    return await db
+      .select()
+      .from(revisionTmo)
+      .orderBy(asc(revisionTmo.modelId), asc(revisionTmo.revisionNumber));
+  } catch (error) {
+    console.error('Database query failed in listRevisionTmoOrdered:', error);
+    throw new Error('Falha ao consultar TMO das revisões.', { cause: error });
   }
 }
 

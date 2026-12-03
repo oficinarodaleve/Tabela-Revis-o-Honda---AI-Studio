@@ -7,6 +7,7 @@ import {
   PublicBootstrapData,
   RevisionPart,
   RevisionTab,
+  RevisionTmo,
   Segment,
   SeoSettings,
   TrackingPixelsAdminConfig,
@@ -224,6 +225,16 @@ export function normalizePublicBootstrapData(raw: unknown): PublicBootstrapData 
         Number.isFinite(Number(p.microwork_price))
           ? Number(p.microwork_price)
           : null,
+      manual_fallback_price:
+        p.manual_fallback_price !== null &&
+        p.manual_fallback_price !== undefined &&
+        Number.isFinite(Number(p.manual_fallback_price))
+          ? Number(p.manual_fallback_price)
+          : null,
+      manual_fallback_updated_at:
+        typeof p.manual_fallback_updated_at === 'string' && p.manual_fallback_updated_at.trim()
+          ? p.manual_fallback_updated_at
+          : null,
       sync_status: String(p.sync_status || ''),
       updated_at: String(p.updated_at || ''),
     })),
@@ -234,6 +245,20 @@ export function normalizePublicBootstrapData(raw: unknown): PublicBootstrapData 
       part_code: String(rp.part_code || ''),
       quantity: Number.isFinite(Number(rp.quantity)) ? Number(rp.quantity) : 1,
     })),
+    revision_tmo: asArray<Partial<RevisionTmo>>(r.revision_tmo)
+      .filter((rt) => Number(rt.model_id) > 0 && Number(rt.revision_number) >= 1)
+      .map((rt) => ({
+        id: Number(rt.id) || 0,
+        model_id: Number(rt.model_id) || 0,
+        revision_number: Number(rt.revision_number) || 1,
+        tmo_hours:
+          rt.tmo_hours !== null &&
+          rt.tmo_hours !== undefined &&
+          Number.isFinite(Number(rt.tmo_hours)) &&
+          Number(rt.tmo_hours) >= 0
+            ? Number(Number(rt.tmo_hours).toFixed(2))
+            : 0,
+      })),
     faqs: asArray<Partial<FaqItem>>(r.faqs).map((f) => ({
       id: Number(f.id) || 0,
       question: String(f.question || ''),

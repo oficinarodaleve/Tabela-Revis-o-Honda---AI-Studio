@@ -20,11 +20,14 @@ import {
   type ExtraPersonLookupEntry,
   formatIsoDateToBR,
   formatPrevisaoDrawerDateTime,
+  getBoxTipoFilterOptions,
   getConsultorSearchTokens,
   getTecnicoSearchTokens,
+  isGarantiaOrder,
   isValidIsoDateString,
   matchesConsultorFilter,
   matchesTecnicoFilter,
+  matchesTipoFilter,
   parsePrevisaoSortMinutes,
   parseTmoToMinutes,
   splitUniqueTecnicoNames,
@@ -34,7 +37,9 @@ export type { OrdemServico, StatusOS };
 
 export interface BoxPageProps {
   logoUrl?: string;
+  onNavigate?: (path: string) => void;
   onPanelAuthExpired?: () => void;
+  onLogoutPanel?: () => void;
 }
 
 export type TableColumnKey =
@@ -433,7 +438,7 @@ function getColumnSearchText(
   }
 }
 
-export function BoxPage({ logoUrl, onPanelAuthExpired }: BoxPageProps) {
+export function BoxPage({ logoUrl, onNavigate, onLogoutPanel }: BoxPageProps) {
   const [ordens, setOrdens] = useState<OrdemServico[]>([]);
   const [consultoresCatalog, setConsultoresCatalog] = useState<BoxConsultorItem[]>(() =>
     getFallbackConsultoresList()
@@ -442,6 +447,7 @@ export function BoxPage({ logoUrl, onPanelAuthExpired }: BoxPageProps) {
   const [filtroColuna, setFiltroColuna] = useState<FilterColumnKey>("ALL");
   const [busca, setBusca] = useState("");
   const [filtroStatus, setFiltroStatus] = useState<string>("TODOS");
+  const [filtroTipo, setFiltroTipo] = useState<string>("TODOS");
   const [filtroConsultores, setFiltroConsultores] = useState<string[]>([]);
   const [consultorMenuOpen, setConsultorMenuOpen] = useState(false);
   const [consultorMenuBusca, setConsultorMenuBusca] = useState("");
@@ -551,21 +557,16 @@ export function BoxPage({ logoUrl, onPanelAuthExpired }: BoxPageProps) {
     };
   }, [filterPopover]);
 
-  const loadDynamicConsultores = useCallback(
-    async (forceRefresh = false) => {
-      try {
-        const lista = await fetchBoxConsultores(forceRefresh);
-        if (mountedRef.current && lista.length > 0) {
-          setConsultoresCatalog(lista);
-        }
-      } catch (err) {
-        if (err instanceof BoxSyncError && err.isPanelAuthRequired) {
-          onPanelAuthExpired?.();
-        }
+  const loadDynamicConsultores = useCallback(async (forceRefresh = false) => {
+    try {
+      const lista = await fetchBoxConsultores(forceRefresh);
+      if (mountedRef.current && lista.length > 0) {
+        setConsultoresCatalog(lista);
       }
-    },
-    [onPanelAuthExpired]
-  );
+    } catch {
+      // Falha em chamada auxiliar nunca encerra sessão nem limpa a tela
+    }
+  }, []);
 
   const clearScheduledAutoSync = useCallback(() => {
     if (autoSyncTimerRef.current !== null) {
@@ -666,7 +667,12 @@ export function BoxPage({ logoUrl, onPanelAuthExpired }: BoxPageProps) {
             if (!mountedRef.current) return;
 
             if (err instanceof BoxSyncError && err.isPanelAuthRequired) {
-              onPanelAuthExpired?.();
+              setSyncNotice({
+                kind: "warning",
+                title: "Sessão do painel expirada: ",
+                message:
+                  "Os dados exibidos na tela foram mantidos. Recarregue a página ou clique em Sair para renovar a senha do painel.",
+              });
               return;
             }
 
@@ -765,7 +771,6 @@ export function BoxPage({ logoUrl, onPanelAuthExpired }: BoxPageProps) {
       cancelRetrySleep,
       clearScheduledAutoSync,
       loadDynamicConsultores,
-      onPanelAuthExpired,
       scheduleNextAutoSync,
       waitRetrySeconds,
     ]
@@ -819,10 +824,8 @@ export function BoxPage({ logoUrl, onPanelAuthExpired }: BoxPageProps) {
           setSnapshotDate((prev) => prev || cached.referenceDay!);
         }
       })
-      .catch((err) => {
-        if (err instanceof BoxSyncError && err.isPanelAuthRequired) {
-          onPanelAuthExpired?.();
-        }
+      .catch(() => {
+        // Mantém estado atual caso o snapshot inicial falhe
       });
 
     void executarSincronizacao("automatic", selectedDateRef.current);
@@ -833,7 +836,7 @@ export function BoxPage({ logoUrl, onPanelAuthExpired }: BoxPageProps) {
       clearScheduledAutoSync();
       cancelRetrySleep();
     };
-  }, [cancelRetrySleep, clearScheduledAutoSync, executarSincronizacao, onPanelAuthExpired]);
+  }, [cancelRetrySleep, clearScheduledAutoSync, executarSincronizacao]);
 
   const ordensComStatusDinamico = useMemo(() => {
     const refNowMs = dynamicClockBucket * 30_000 + 15_000;
@@ -900,6 +903,16 @@ export function BoxPage({ logoUrl, onPanelAuthExpired }: BoxPageProps) {
     return consultoresComContagem.filter((c) => normalizeForSearch(c.nome).includes(q));
   }, [consultoresComContagem, consultorMenuBusca]);
 
+  const tipoOptions = useMemo(
+    () => getBoxTipoFilterOptions(ordensComStatusDinamico),
+    [ordensComStatusDinamico]
+  );
+
+  const garantiaCount = useMemo(
+    () => tipoOptions.find((opt) => opt.value === "GARANTIA")?.count || 0,
+    [tipoOptions]
+  );
+
   const ordensFiltradas = useMemo(() => {
     const termoNormalizado = normalizeForSearch(busca);
     const hasConsultorSelectFilter = filtroConsultores.length > 0;
@@ -912,6 +925,7 @@ export function BoxPage({ logoUrl, onPanelAuthExpired }: BoxPageProps) {
 
     const filtered = ordensComStatusDinamico.filter((item) => {
       if (filtroStatus !== "TODOS" && item.status !== filtroStatus) return false;
+      if (filtroTipo !== "TODOS" && !matchesTipoFilter(item, filtroTipo)) return false;
       if (
         hasConsultorSelectFilter &&
         !filtroConsultores.some((selectedConsultor) =>
@@ -962,6 +976,7 @@ export function BoxPage({ logoUrl, onPanelAuthExpired }: BoxPageProps) {
     busca,
     filtroColuna,
     filtroStatus,
+    filtroTipo,
     filtroConsultores,
     filtroTecnico,
     columnFilters,
@@ -1027,16 +1042,14 @@ export function BoxPage({ logoUrl, onPanelAuthExpired }: BoxPageProps) {
           )
         );
       })
-      .catch((err) => {
-        if (err instanceof BoxSyncError && err.isPanelAuthRequired) {
-          onPanelAuthExpired?.();
-        }
+      .catch(() => {
+        // Ignora erro na hidratação sob demanda sem afetar a sessão atual
       });
 
     return () => {
       cancelled = true;
     };
-  }, [onPanelAuthExpired, selectedOrder]);
+  }, [selectedOrder]);
 
   const hasActiveColumnFilters = useMemo(
     () =>
@@ -1050,6 +1063,7 @@ export function BoxPage({ logoUrl, onPanelAuthExpired }: BoxPageProps) {
     busca.trim().length > 0 ||
     filtroColuna !== "ALL" ||
     filtroStatus !== "TODOS" ||
+    filtroTipo !== "TODOS" ||
     filtroConsultores.length > 0 ||
     filtroTecnico !== "TODOS" ||
     hasActiveColumnFilters;
@@ -1112,6 +1126,7 @@ export function BoxPage({ logoUrl, onPanelAuthExpired }: BoxPageProps) {
     setBusca("");
     setFiltroColuna("ALL");
     setFiltroStatus("TODOS");
+    setFiltroTipo("TODOS");
     setFiltroConsultores([]);
     setConsultorMenuOpen(false);
     setConsultorMenuBusca("");
@@ -1286,7 +1301,15 @@ export function BoxPage({ logoUrl, onPanelAuthExpired }: BoxPageProps) {
       {/* Cabeçalho Superior */}
       <header className="bg-white border-b border-slate-200 w-full px-4 sm:px-6 py-3.5 flex flex-wrap items-center justify-between gap-4">
         <div className="flex items-center gap-4 min-w-0">
-          <div className="flex items-center shrink-0">
+          <a
+            href="/"
+            onClick={(e) => {
+              if (!onNavigate) return;
+              e.preventDefault();
+              onNavigate("/");
+            }}
+            className="flex items-center shrink-0"
+          >
             {resolvedLogoSrc && !logoImgFailed ? (
               <img
                 src={resolvedLogoSrc}
@@ -1297,13 +1320,60 @@ export function BoxPage({ logoUrl, onPanelAuthExpired }: BoxPageProps) {
             ) : (
               <RodaleveLogoFallback />
             )}
-          </div>
+          </a>
           <div className="h-8 w-px bg-slate-200 shrink-0" />
           <div className="min-w-0">
             <h1 className="text-lg font-bold tracking-tight text-slate-900 leading-tight">BOX</h1>
             <p className="text-xs text-slate-500">Previsão e acompanhamento da oficina</p>
           </div>
         </div>
+
+        <nav className="flex items-center gap-5 text-sm font-medium text-slate-600 overflow-x-auto no-scrollbar">
+          <a
+            href="/"
+            onClick={(e) => {
+              if (!onNavigate) return;
+              e.preventDefault();
+              onNavigate("/");
+            }}
+            className="hover:text-slate-900 transition-colors whitespace-nowrap shrink-0 py-1 border-b-2 border-transparent"
+          >
+            Voltar para o Site (Tabela de Revisões)
+          </a>
+          <a
+            href="/box"
+            onClick={(e) => {
+              if (!onNavigate) return;
+              e.preventDefault();
+              onNavigate("/box");
+            }}
+            className="text-slate-900 font-semibold whitespace-nowrap shrink-0 py-1 border-b-2 border-[#C8102E]"
+          >
+            BOX
+          </a>
+          <a
+            href="/relatorio"
+            onClick={(e) => {
+              if (!onNavigate) return;
+              e.preventDefault();
+              onNavigate("/relatorio");
+            }}
+            className="hover:text-slate-900 transition-colors whitespace-nowrap shrink-0 py-1 border-b-2 border-transparent"
+          >
+            Relatório
+          </a>
+          <a
+            href="/gestor"
+            onClick={(e) => {
+              if (!onNavigate) return;
+              e.preventDefault();
+              onNavigate("/gestor");
+            }}
+            className="hover:text-slate-900 transition-colors whitespace-nowrap shrink-0 py-1 border-b-2 border-transparent"
+          >
+            Ir para o Gestor
+          </a>
+        </nav>
 
         <div className="flex items-center gap-5 shrink-0">
           <div className="text-right leading-tight">
@@ -1326,6 +1396,16 @@ export function BoxPage({ logoUrl, onPanelAuthExpired }: BoxPageProps) {
           >
             ⤢
           </button>
+          {onLogoutPanel && (
+            <button
+              type="button"
+              onClick={onLogoutPanel}
+              title="Encerrar sessão do painel BOX"
+              className="h-8 px-3 rounded-md border border-slate-200 bg-white hover:bg-slate-50 text-slate-600 hover:text-slate-900 text-xs font-semibold cursor-pointer transition"
+            >
+              Sair
+            </button>
+          )}
         </div>
       </header>
 
@@ -1431,7 +1511,7 @@ export function BoxPage({ logoUrl, onPanelAuthExpired }: BoxPageProps) {
             </div>
           </div>
 
-          {/* Filtros rápidos de Status, Consultor e Técnico */}
+          {/* Filtros rápidos de Status, Tipo, Consultor e Técnico */}
           <select
             aria-label="Filtrar por status"
             value={filtroStatus}
@@ -1444,6 +1524,24 @@ export function BoxPage({ logoUrl, onPanelAuthExpired }: BoxPageProps) {
             <option value="EM ANDAMENTO">Em andamento</option>
             <option value="PROGRAMADO">Programado</option>
             <option value="PRONTA">Pronta</option>
+          </select>
+
+          <select
+            aria-label="Filtrar por tipo de atendimento"
+            value={filtroTipo}
+            onChange={(e) => setFiltroTipo(e.target.value)}
+            className={`h-9 rounded-md border px-3 text-xs font-medium focus:outline-none max-w-[200px] ${
+              filtroTipo === "GARANTIA"
+                ? "border-violet-300 bg-violet-50 text-violet-800"
+                : "border-slate-200 bg-white text-slate-700 focus:border-slate-400"
+            }`}
+          >
+            <option value="TODOS">Tipo: Todos</option>
+            {tipoOptions.map((opt) => (
+              <option key={opt.value} value={opt.value}>
+                {opt.label} ({opt.count})
+              </option>
+            ))}
           </select>
 
           <div ref={consultorDropdownRef} className="relative">
@@ -1668,11 +1766,22 @@ export function BoxPage({ logoUrl, onPanelAuthExpired }: BoxPageProps) {
         {/* Tabela de Ordens de Serviço */}
         <section className="space-y-2">
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <div className="flex items-center gap-2.5">
+            <div className="flex flex-wrap items-center gap-2.5">
               <h2 className="text-sm font-bold text-slate-900">Ordens de serviço</h2>
               <span className="text-[11px] font-medium text-slate-500 bg-slate-100 border border-slate-200 rounded px-2 py-0.5 tabular-nums">
                 {formatIsoDateToBR(selectedDate)}
               </span>
+              <button
+                type="button"
+                onClick={() => setFiltroTipo((prev) => (prev === "GARANTIA" ? "TODOS" : "GARANTIA"))}
+                className={`text-[11px] font-semibold border rounded px-2 py-0.5 tabular-nums cursor-pointer transition ${
+                  filtroTipo === "GARANTIA"
+                    ? "border-violet-400 bg-violet-100 text-violet-900"
+                    : "border-violet-200 bg-violet-50 text-violet-700 hover:bg-violet-100"
+                }`}
+              >
+                Garantia ({String(garantiaCount).padStart(2, "0")})
+              </button>
             </div>
             <span className="text-xs text-slate-400 tabular-nums">
               {ordensFiltradas.length} de {ordensComStatusDinamico.length} O.S.
@@ -1761,7 +1870,20 @@ export function BoxPage({ logoUrl, onPanelAuthExpired }: BoxPageProps) {
                         )}
                       </td>
                       <td className="py-3.5 px-3 align-top font-medium text-slate-700 max-w-[160px] break-words">
-                        {item.tipo || "—"}
+                        {isGarantiaOrder(item) ? (
+                          <div className="space-y-1">
+                            <span className="inline-flex items-center rounded border border-violet-200 bg-violet-50 px-1.5 py-0.5 text-[11px] font-semibold text-violet-800 whitespace-nowrap">
+                              Garantia
+                            </span>
+                            {item.tipo &&
+                              item.tipo !== "—" &&
+                              normalizeForSearch(item.tipo) !== "garantia" && (
+                                <div className="text-[11px] text-slate-600">{item.tipo}</div>
+                              )}
+                          </div>
+                        ) : (
+                          item.tipo || "—"
+                        )}
                       </td>
                       <td className="py-3.5 px-3 align-top font-medium text-slate-800 max-w-[180px] break-words">
                         {item.cliente || "—"}
@@ -1969,8 +2091,18 @@ export function BoxPage({ logoUrl, onPanelAuthExpired }: BoxPageProps) {
                   <div className="text-[10px] font-bold uppercase tracking-wider text-slate-400">
                     Tipo O.S.
                   </div>
-                  <div className="text-xs font-semibold text-slate-800 mt-1 break-words">
-                    {selectedOrder.tipo || "—"}
+                  <div className="text-xs font-semibold text-slate-800 mt-1 break-words flex flex-wrap items-center gap-1.5">
+                    {isGarantiaOrder(selectedOrder) && (
+                      <span className="inline-flex items-center rounded border border-violet-200 bg-violet-50 px-1.5 py-0.5 text-[11px] font-semibold text-violet-800">
+                        Garantia
+                      </span>
+                    )}
+                    {(!isGarantiaOrder(selectedOrder) ||
+                      (selectedOrder.tipo &&
+                        selectedOrder.tipo !== "—" &&
+                        normalizeForSearch(selectedOrder.tipo) !== "garantia")) && (
+                      <span>{selectedOrder.tipo || "—"}</span>
+                    )}
                   </div>
                 </div>
 

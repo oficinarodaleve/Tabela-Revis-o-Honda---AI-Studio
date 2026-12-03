@@ -22,6 +22,7 @@ import {
   Part,
   RevisionPart,
   RevisionTab,
+  RevisionTmo,
   Segment,
   UnitLocation,
   WarrantyStatusState,
@@ -33,6 +34,7 @@ import {
   comparePartNamesPT,
   computeModelRevision,
   formatBRL,
+  formatTmoHours,
   isFreeLaborRevision,
 } from '../utils/pricing';
 import {
@@ -61,6 +63,7 @@ interface RevisionCalculatorSectionProps {
   revisionTabs: RevisionTab[];
   partsMap: Record<string, Part>;
   revisionParts: RevisionPart[];
+  revisionTmo?: RevisionTmo[];
   units: UnitLocation[];
   language: SiteLanguage;
   calculatorSettings?: CalculatorSettings | null;
@@ -82,6 +85,7 @@ const EMPTY_COMPUTED_SUMMARY: ComputedRevisionSummary = {
   partsTotalWithoutOptionals: 0,
   laborCost: 0,
   hasDefinedLabor: false,
+  tmoHours: null,
   totalWithOptionals: 0,
   totalWithoutOptionals: 0,
   oilSurplusNotice: null,
@@ -297,6 +301,7 @@ export function RevisionCalculatorSection({
   revisionTabs,
   partsMap,
   revisionParts,
+  revisionTmo = [],
   language,
   calculatorSettings,
   logoUrl,
@@ -445,6 +450,14 @@ export function RevisionCalculatorSection({
     return revisionTabs.find((tab) => tab.revision_number === targetRevisionNumber) || null;
   }, [revisionTabs, targetRevisionNumber]);
 
+  const tmoMap = useMemo(() => {
+    const map: Record<string, number> = {};
+    for (const row of revisionTmo || []) {
+      map[`${row.model_id}_${row.revision_number}`] = row.tmo_hours;
+    }
+    return map;
+  }, [revisionTmo]);
+
   const buildEstimateForRevision = (revNum: number): ComputedRevisionSummary | null => {
     if (!selectedModel) return null;
     const hasTab = revisionTabs.some((tab) => tab.revision_number === revNum);
@@ -457,6 +470,7 @@ export function RevisionCalculatorSection({
       {
         oilLiters: selectedModel.oil_liters,
         oilSaleMode: selectedModel.oil_sale_mode,
+        tmoHours: tmoMap[`${selectedModel.id}_${revNum}`] ?? null,
       }
     );
     const hasLinkedData = summary.items.length > 0 || summary.laborCost > 0;
@@ -474,11 +488,12 @@ export function RevisionCalculatorSection({
       {
         oilLiters: selectedModel.oil_liters,
         oilSaleMode: selectedModel.oil_sale_mode,
+        tmoHours: tmoMap[`${selectedModel.id}_${targetRevisionNumber}`] ?? null,
       }
     );
     const hasLinkedParts = summary.items.length > 0 || summary.laborCost > 0;
     return hasLinkedParts && matchedTab ? summary : null;
-  }, [selectedModel, targetRevisionNumber, revisionParts, partsMap, matchedTab]);
+  }, [selectedModel, targetRevisionNumber, revisionParts, partsMap, matchedTab, tmoMap]);
 
   const sortedPreviewItems = useMemo(() => {
     if (!modelEstimate) return [];
@@ -1344,6 +1359,9 @@ export function RevisionCalculatorSection({
                           {isFreeLaborRevision(targetRevisionNumber)
                             ? laborTexts.freeBadge
                             : `${laborTexts.laborItemLabel}: ${formatBRL(modelEstimate.laborCost)}`}
+                          {modelEstimate.tmoHours !== null && modelEstimate.tmoHours > 0
+                            ? ` · TMO: ${formatTmoHours(modelEstimate.tmoHours)}`
+                            : ''}
                           )
                         </span>
                       </div>

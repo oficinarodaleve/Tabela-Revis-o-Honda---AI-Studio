@@ -68,8 +68,8 @@ export class BoxSyncError extends Error {
     this.status = options?.status;
     this.code = options?.code;
     this.isTokenLocked = Boolean(options?.isTokenLocked);
-    this.isForbidden = Boolean(options?.isForbidden || options?.status === 403);
-    this.isAuthError = Boolean(options?.isAuthError || options?.status === 401);
+    this.isForbidden = Boolean(options?.isForbidden);
+    this.isAuthError = Boolean(options?.isAuthError);
     this.isCorsOrNetwork = Boolean(options?.isCorsOrNetwork);
     this.isPanelAuthRequired = Boolean(options?.isPanelAuthRequired);
     this.startedAt = options?.startedAt;
@@ -289,13 +289,16 @@ async function parseSyncResponse(
     const msg = extractErrorMessage(parsed, rawText, res.status);
     const code = extractErrorCode(parsed);
     const lockMeta = extractLockRetryMetadata(parsed);
+    const isPanelRequired = res.status === 401 && code === 'PANEL_AUTH_REQUIRED';
     throw new BoxSyncError(msg, {
       status: res.status,
       code,
       isTokenLocked: isTokenLockConflict(res.status, msg),
-      isForbidden: res.status === 403 || code === 'MICROWORK_FORBIDDEN',
-      isAuthError: res.status === 401 || code === 'MICROWORK_AUTH_ERROR',
-      isPanelAuthRequired: code === 'PANEL_AUTH_REQUIRED',
+      isForbidden:
+        code === 'MICROWORK_FORBIDDEN' || (res.status === 403 && code !== 'CSRF_CHECK_FAILED'),
+      isAuthError:
+        code === 'MICROWORK_AUTH_ERROR' || (res.status === 401 && !isPanelRequired),
+      isPanelAuthRequired: isPanelRequired,
       ...lockMeta,
     });
   }
@@ -306,12 +309,16 @@ async function parseSyncResponse(
       const msg = extractErrorMessage(obj, rawText, res.status);
       const code = extractErrorCode(obj);
       const lockMeta = extractLockRetryMetadata(obj);
+      const isPanelRequired = res.status === 401 && code === 'PANEL_AUTH_REQUIRED';
       throw new BoxSyncError(msg, {
         status: res.status,
         code,
         isTokenLocked: isTokenLockConflict(res.status, msg),
-        isForbidden: res.status === 403 || code === 'MICROWORK_FORBIDDEN',
-        isAuthError: res.status === 401 || code === 'MICROWORK_AUTH_ERROR',
+        isForbidden:
+          code === 'MICROWORK_FORBIDDEN' || (res.status === 403 && code !== 'CSRF_CHECK_FAILED'),
+        isAuthError:
+          code === 'MICROWORK_AUTH_ERROR' || (res.status === 401 && !isPanelRequired),
+        isPanelAuthRequired: isPanelRequired,
         ...lockMeta,
       });
     }
@@ -362,18 +369,23 @@ async function callPrimaryMicroWorkRoute(
   });
 
   const endpoint = resolveConfiguredPrimarySyncUrl();
+  const isLocalBackend = endpoint.startsWith('/');
   const panelToken = getPanelToken();
   const headers: Record<string, string> = {
     'Content-Type': 'application/json; charset=UTF-8',
     Accept: 'application/json, text/plain, */*',
   };
-  if (panelToken && endpoint.startsWith('/')) {
-    headers.Authorization = `Bearer ${panelToken}`;
+  if (isLocalBackend) {
+    headers['X-Requested-With'] = 'XMLHttpRequest';
+    if (panelToken) {
+      headers.Authorization = `Bearer ${panelToken}`;
+    }
   }
   try {
     const res = await fetch(endpoint, {
       method: 'POST',
       headers,
+      ...(isLocalBackend ? { credentials: 'include' as RequestCredentials } : {}),
       body,
     });
     return await parseSyncResponse(res, 'microwork-proxy', selectedDateIso);
@@ -417,6 +429,7 @@ async function callEdgeFallbackSync(
     // Fallback via backend local caso o navegador bloqueie CORS na Edge Function
     const fallbackHeaders: Record<string, string> = {
       'Content-Type': 'application/json',
+      'X-Requested-With': 'XMLHttpRequest',
     };
     const panelToken = getPanelToken();
     if (panelToken) {
@@ -425,6 +438,7 @@ async function callEdgeFallbackSync(
     const proxyRes = await fetch('/api/box/sync-fallback', {
       method: 'POST',
       headers: fallbackHeaders,
+      credentials: 'include',
       body,
     });
     return await parseSyncResponse(proxyRes, 'edge-fallback', selectedDateIso);
@@ -486,6 +500,7 @@ export async function fetchCachedBoxSnapshot(selectedDate?: string): Promise<Box
   const panelToken = getPanelToken();
   const headers: Record<string, string> = {
     Accept: 'application/json',
+    'X-Requested-With': 'XMLHttpRequest',
   };
   if (panelToken) {
     headers.Authorization = `Bearer ${panelToken}`;
@@ -495,6 +510,7 @@ export async function fetchCachedBoxSnapshot(selectedDate?: string): Promise<Box
     const res = await fetch(`/api/box/snapshot?date=${encodeURIComponent(targetDate)}`, {
       method: 'GET',
       headers,
+      credentials: 'include',
     });
     if (res.status === 401) {
       const errBody = (await res.json().catch(() => null)) as { code?: string } | null;
@@ -532,6 +548,7 @@ export async function fetchBoxConsultores(forceRefresh = false): Promise<BoxCons
   const panelToken = getPanelToken();
   const headers: Record<string, string> = {
     Accept: 'application/json',
+    'X-Requested-With': 'XMLHttpRequest',
   };
   if (panelToken) {
     headers.Authorization = `Bearer ${panelToken}`;
@@ -542,6 +559,7 @@ export async function fetchBoxConsultores(forceRefresh = false): Promise<BoxCons
     const res = await fetch(`/api/box/consultores${query}`, {
       method: 'GET',
       headers,
+      credentials: 'include',
     });
 
     if (res.status === 401) {
@@ -600,6 +618,7 @@ export async function fetchBoxOrderDetail(
   const panelToken = getPanelToken();
   const headers: Record<string, string> = {
     Accept: 'application/json',
+    'X-Requested-With': 'XMLHttpRequest',
   };
   if (panelToken) {
     headers.Authorization = `Bearer ${panelToken}`;
@@ -612,6 +631,7 @@ export async function fetchBoxOrderDetail(
     const res = await fetch(`/api/box/os/${encodeURIComponent(cleanId)}${query}`, {
       method: 'GET',
       headers,
+      credentials: 'include',
     });
 
     if (res.status === 401) {

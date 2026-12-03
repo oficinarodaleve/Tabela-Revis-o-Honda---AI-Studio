@@ -1,6 +1,6 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { RefreshCw, Search, Trash2 } from 'lucide-react';
-import { Part, PriceMode, STANDARD_PART_UNITS } from '../../types';
+import { AlertTriangle, CheckCircle2, ChevronDown, ChevronUp, RefreshCw, Search, Trash2 } from 'lucide-react';
+import { Part, PriceMode, PriceSyncLogResult, STANDARD_PART_UNITS } from '../../types';
 import { adminFetch } from '../../utils/adminAuth';
 import { formatBRL, formatDateTimeBR } from '../../utils/pricing';
 
@@ -9,6 +9,7 @@ import { saveGestorDraftCache } from '../../utils/gestorBackup';
 interface TabPricesPartsProps {
   parts: Part[];
   lastSync: string;
+  lastSyncLog?: PriceSyncLogResult | null;
   onSaved: () => Promise<void>;
   onToast: (type: 'success' | 'error', msg: string) => void;
   autoSaveEnabled?: boolean;
@@ -31,6 +32,7 @@ function isStandardUnit(unit: string): boolean {
 export function TabPricesParts({
   parts,
   lastSync,
+  lastSyncLog = null,
   onSaved,
   onToast,
   autoSaveEnabled = true,
@@ -43,6 +45,8 @@ export function TabPricesParts({
   const [customModeByRow, setCustomModeByRow] = useState<Record<string, boolean>>({});
   const [search, setSearch] = useState('');
   const [syncing, setSyncing] = useState(false);
+  const [syncLog, setSyncLog] = useState<PriceSyncLogResult | null>(lastSyncLog);
+  const [logExpanded, setLogExpanded] = useState(true);
   const [savingBatch, setSavingBatch] = useState(false);
   const [adding, setAdding] = useState(false);
 
@@ -67,16 +71,37 @@ export function TabPricesParts({
     setCustomModeByRow(nextCustomMode);
   }, [parts]);
 
+  useEffect(() => {
+    if (lastSyncLog) {
+      setSyncLog((prev) => {
+        if (!prev) return lastSyncLog;
+        if (lastSyncLog.timestamp && lastSyncLog.timestamp >= prev.timestamp) {
+          return lastSyncLog;
+        }
+        return prev;
+      });
+    }
+  }, [lastSyncLog]);
+
   const isDirty = useMemo(() => {
     if (rows.length !== parts.length) return true;
     return rows.some((r, idx) => {
       const orig = parts[idx];
       if (!orig) return true;
+      const rFallback =
+        r.manual_fallback_price !== null && r.manual_fallback_price !== undefined
+          ? Number(r.manual_fallback_price)
+          : null;
+      const oFallback =
+        orig.manual_fallback_price !== null && orig.manual_fallback_price !== undefined
+          ? Number(orig.manual_fallback_price)
+          : null;
       return (
         r.code !== orig.code ||
         r.description !== orig.description ||
         r.unit !== orig.unit ||
         Number(r.price) !== Number(orig.price) ||
+        rFallback !== oFallback ||
         r.mode !== orig.mode ||
         Boolean(r.is_optional) !== Boolean(orig.is_optional)
       );
@@ -106,6 +131,12 @@ export function TabPricesParts({
               description: r.description,
               unit: r.unit.trim().toUpperCase(),
               price: Number(r.price),
+              manual_fallback_price:
+                r.manual_fallback_price !== null &&
+                r.manual_fallback_price !== undefined &&
+                Number(r.manual_fallback_price) > 0
+                  ? Number(r.manual_fallback_price)
+                  : null,
               mode: r.mode,
               is_optional: r.is_optional,
             })),
@@ -151,7 +182,14 @@ export function TabPricesParts({
     setSyncing(true);
     try {
       const res = await adminFetch('/api/admin/prices/sync', { method: 'POST' });
-      const data = await res.json().catch(() => ({}));
+      const data = (await res.json().catch(() => ({}))) as {
+        error?: string;
+        result?: PriceSyncLogResult;
+      };
+      if (data.result) {
+        setSyncLog(data.result);
+        setLogExpanded(true);
+      }
       await onSaved();
       if (!res.ok || data.result?.success === false) {
         onToast(
@@ -187,6 +225,7 @@ export function TabPricesParts({
 
     setAdding(true);
     try {
+      const initialPrice = Number(String(newPrice).replace(',', '.')) || 0;
       const res = await adminFetch('/api/admin/parts', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -195,7 +234,8 @@ export function TabPricesParts({
           description: newDesc.trim(),
           unit: effectiveUnit,
           default_qty: Number(newQty) || 1,
-          price: Number(String(newPrice).replace(',', '.')) || 0,
+          price: initialPrice,
+          manual_fallback_price: initialPrice > 0 ? initialPrice : null,
           mode: newMode,
           is_optional: newOptional,
         }),
@@ -241,6 +281,12 @@ export function TabPricesParts({
             description: r.description,
             unit: r.unit.trim().toUpperCase(),
             price: Number(r.price),
+            manual_fallback_price:
+              r.manual_fallback_price !== null &&
+              r.manual_fallback_price !== undefined &&
+              Number(r.manual_fallback_price) > 0
+                ? Number(r.manual_fallback_price)
+                : null,
             mode: r.mode,
             is_optional: r.is_optional,
           })),
@@ -251,6 +297,47 @@ export function TabPricesParts({
       onToast('success', 'Preços e peças atualizados com sucesso.');
     } catch (err) {
       onToast('error', err instanceof Error ? err.message : 'Erro ao salvar.');
+    } finally {
+      setSavingBatch(false);
+    }
+  };
+
+  const handleApplyContingencyRow = async (targetRow: EditablePart) => {
+    const fallbackVal = Number(targetRow.manual_fallback_price || 0);
+    if (!Number.isFinite(fallbackVal) || fallbackVal <= 0) {
+      onToast('error', 'Informe um preço de contingência válido antes de aplicar.');
+      return;
+    }
+
+    setSavingBatch(true);
+    try {
+      const res = await adminFetch('/api/admin/parts/batch', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          changes: [
+            {
+              original_code: targetRow.original_code,
+              code: targetRow.code,
+              description: targetRow.description,
+              unit: targetRow.unit.trim().toUpperCase() || 'UN',
+              price: fallbackVal,
+              manual_fallback_price: fallbackVal,
+              apply_contingency: true,
+              mode: targetRow.mode,
+              is_optional: targetRow.is_optional,
+            },
+          ],
+        }),
+      });
+      if (!res.ok) throw new Error('Erro ao aplicar preço de contingência.');
+      await onSaved();
+      onToast(
+        'success',
+        `Preço de contingência (${formatBRL(fallbackVal)}) aplicado em ${targetRow.code}.`
+      );
+    } catch (err) {
+      onToast('error', err instanceof Error ? err.message : 'Erro ao aplicar contingência.');
     } finally {
       setSavingBatch(false);
     }
@@ -292,6 +379,138 @@ export function TabPricesParts({
           {syncing ? 'Atualizando...' : 'Atualizar agora'}
         </button>
       </div>
+
+      {/* Log detalhado da sincronização MicroWork */}
+      {syncLog && (
+        <div
+          className={`rounded-2xl border p-4 text-xs ${
+            syncLog.success
+              ? 'border-emerald-200 bg-emerald-50/70 text-emerald-950 dark:border-emerald-900/50 dark:bg-emerald-950/30 dark:text-emerald-100'
+              : 'border-amber-200 bg-amber-50/80 text-amber-950 dark:border-amber-900/50 dark:bg-amber-950/30 dark:text-amber-100'
+          }`}
+        >
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="flex items-center gap-2">
+              {syncLog.success ? (
+                <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-600 dark:text-emerald-400" />
+              ) : (
+                <AlertTriangle className="h-4 w-4 shrink-0 text-amber-600 dark:text-amber-400" />
+              )}
+              <span className="font-bold">
+                Relatório da última sincronização ({formatDateTimeBR(syncLog.timestamp)})
+              </span>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-3">
+              <span className="font-semibold tabular-nums">
+                Atualizadas: {syncLog.updatedCount}
+              </span>
+              <span className="text-ink-muted tabular-nums">
+                Preservadas: {syncLog.preservedCount}
+              </span>
+              {typeof syncLog.manualCount === 'number' && syncLog.manualCount > 0 && (
+                <span className="text-ink-muted tabular-nums">
+                  Manuais: {syncLog.manualCount}
+                </span>
+              )}
+              {typeof syncLog.contingencyCount === 'number' && syncLog.contingencyCount > 0 && (
+                <span className="font-semibold text-amber-700 dark:text-amber-300 tabular-nums">
+                  Em contingência: {syncLog.contingencyCount}
+                </span>
+              )}
+              <button
+                type="button"
+                onClick={() => setLogExpanded((v) => !v)}
+                className="inline-flex items-center gap-1 font-semibold hover:underline"
+              >
+                {logExpanded ? 'Ocultar detalhes' : 'Ver detalhes'}
+                {logExpanded ? (
+                  <ChevronUp className="h-3.5 w-3.5" />
+                ) : (
+                  <ChevronDown className="h-3.5 w-3.5" />
+                )}
+              </button>
+            </div>
+          </div>
+
+          <p className="mt-1.5 leading-relaxed">{syncLog.message}</p>
+
+          {logExpanded && (
+            <div className="mt-3 space-y-2.5 border-t border-black/10 pt-3 dark:border-white/10">
+              {syncLog.contingencyCodes && syncLog.contingencyCodes.length > 0 && (
+                <div>
+                  <p className="font-semibold text-amber-800 dark:text-amber-200">
+                    Peças operando em modo contingência ({syncLog.contingencyCodes.length}):
+                  </p>
+                  <p className="mt-0.5 font-mono text-[11px] break-words">
+                    {syncLog.contingencyCodes.join(', ')}
+                  </p>
+                </div>
+              )}
+
+              {syncLog.notFoundCodes && syncLog.notFoundCodes.length > 0 && (
+                <div>
+                  <p className="font-semibold">
+                    Não encontradas no ERP MicroWork ({syncLog.notFoundCodes.length}):
+                  </p>
+                  <p className="mt-0.5 font-mono text-[11px] break-words">
+                    {syncLog.notFoundCodes.join(', ')}
+                  </p>
+                </div>
+              )}
+
+              {syncLog.companyNotFoundCodes && syncLog.companyNotFoundCodes.length > 0 && (
+                <div>
+                  <p className="font-semibold">
+                    Sem registro para a empresa configurada ({syncLog.companyNotFoundCodes.length}):
+                  </p>
+                  <p className="mt-0.5 font-mono text-[11px] break-words">
+                    {syncLog.companyNotFoundCodes.join(', ')}
+                  </p>
+                </div>
+              )}
+
+              {syncLog.zeroOrNullCodes && syncLog.zeroOrNullCodes.length > 0 && (
+                <div>
+                  <p className="font-semibold">
+                    Com ValorBaseVenda zerado ou nulo no ERP ({syncLog.zeroOrNullCodes.length}):
+                  </p>
+                  <p className="mt-0.5 font-mono text-[11px] break-words">
+                    {syncLog.zeroOrNullCodes.join(', ')}
+                  </p>
+                </div>
+              )}
+
+              {syncLog.errorDetails && syncLog.errorDetails.length > 0 && (
+                <div>
+                  <p className="font-semibold">
+                    Erros na consulta ({syncLog.errorDetails.length}):
+                  </p>
+                  <ul className="mt-1 list-disc space-y-0.5 pl-4 text-[11px]">
+                    {syncLog.errorDetails.map((errItem, idx) => (
+                      <li key={`${errItem.code}-${idx}`}>
+                        <span className="font-mono font-semibold">{errItem.code}</span>:{' '}
+                        {errItem.detail}
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              )}
+
+              {syncLog.updatedCodes && syncLog.updatedCodes.length > 0 && (
+                <div>
+                  <p className="font-semibold">
+                    Códigos atualizados ({syncLog.updatedCodes.length}):
+                  </p>
+                  <p className="mt-0.5 font-mono text-[11px] break-words">
+                    {syncLog.updatedCodes.join(', ')}
+                  </p>
+                </div>
+              )}
+            </div>
+          )}
+        </div>
+      )}
 
       {/* Card Nova peça / insumo */}
       <form
@@ -369,7 +588,7 @@ export function TabPricesParts({
 
           <div>
             <label className="block text-[11px] font-semibold text-ink-muted">
-              Valor (R$)
+              Valor inicial / Contingência (R$)
             </label>
             <input
               type="number"
@@ -461,9 +680,10 @@ export function TabPricesParts({
                 <th className="px-4 py-3">CÓDIGO</th>
                 <th className="px-4 py-3">DESCRIÇÃO</th>
                 <th className="px-3 py-3">UN.</th>
-                <th className="px-4 py-3 text-right">VALOR (R$)</th>
+                <th className="px-4 py-3 text-right">VALOR ATIVO (R$)</th>
                 <th className="px-3 py-3">MODO</th>
-                <th className="px-3 py-3 text-right">MICROWORK</th>
+                <th className="px-3 py-3 text-right">AUTO (ERP)</th>
+                <th className="px-3 py-3 text-right">CONTINGÊNCIA (R$)</th>
                 <th className="px-3 py-3">SITUAÇÃO</th>
                 <th className="px-3 py-3 text-center"></th>
               </tr>
@@ -473,9 +693,21 @@ export function TabPricesParts({
                 const isCustom =
                   Boolean(customModeByRow[row.original_code]) || !isStandardUnit(row.unit);
                 const selectVal = isCustom ? CUSTOM_UNIT_VALUE : row.unit;
+                const isContingencyActive = /conting[êe]ncia/i.test(row.sync_status || '');
+                const hasValidFallback =
+                  row.manual_fallback_price !== null &&
+                  row.manual_fallback_price !== undefined &&
+                  Number(row.manual_fallback_price) > 0;
 
                 return (
-                  <tr key={row.original_code} className="hover:bg-surface/60">
+                  <tr
+                    key={row.original_code}
+                    className={
+                      isContingencyActive
+                        ? 'bg-amber-50/35 hover:bg-amber-50/55 dark:bg-amber-950/15 dark:hover:bg-amber-950/25'
+                        : 'hover:bg-surface/60'
+                    }
+                  >
                     <td className="px-4 py-2.5 align-top">
                       <input
                         type="text"
@@ -583,11 +815,70 @@ export function TabPricesParts({
                         <option value="manual">Manual</option>
                       </select>
                     </td>
-                    <td className="px-3 py-3 align-top text-right font-mono text-xs text-ink-muted tabular-nums">
+                    <td className="px-3 py-3 align-top text-right font-mono text-xs text-ink-muted tabular-nums whitespace-nowrap">
                       {row.microwork_price !== null ? formatBRL(row.microwork_price) : '–'}
                     </td>
-                    <td className="px-3 py-3 align-top text-xs text-ink-muted">
-                      {row.sync_status || '—'}
+                    <td className="px-3 py-2.5 align-top text-right">
+                      <div className="inline-flex flex-col items-end gap-1">
+                        <div className="inline-flex items-center gap-1">
+                          <div className="inline-flex items-center rounded-lg border border-border bg-card px-2 py-1.5">
+                            <span className="mr-1 text-[11px] font-semibold text-ink-muted">
+                              R$
+                            </span>
+                            <input
+                              type="number"
+                              step="0.01"
+                              min={0}
+                              placeholder="0,00"
+                              aria-label={`Preço manual de contingência para ${row.code}`}
+                              value={
+                                row.manual_fallback_price !== null &&
+                                row.manual_fallback_price !== undefined
+                                  ? row.manual_fallback_price
+                                  : ''
+                              }
+                              onChange={(e) => {
+                                const raw = e.target.value;
+                                updateRow(row.original_code, {
+                                  manual_fallback_price: raw === '' ? null : Number(raw),
+                                });
+                              }}
+                              className="w-20 bg-transparent text-right font-mono text-xs font-medium text-ink tabular-nums focus:outline-none"
+                            />
+                          </div>
+                          {hasValidFallback && (
+                            <button
+                              type="button"
+                              disabled={savingBatch}
+                              onClick={() => void handleApplyContingencyRow(row)}
+                              title="Aplicar preço manual de contingência como valor ativo sem sair do modo Automático"
+                              className="rounded-lg border border-border bg-surface px-2 py-1.5 text-[11px] font-semibold text-ink transition-colors hover:border-amber-400 hover:bg-amber-50 hover:text-amber-900 disabled:opacity-50 dark:hover:bg-amber-950/40 dark:hover:text-amber-200 whitespace-nowrap cursor-pointer"
+                            >
+                              Usar
+                            </button>
+                          )}
+                        </div>
+                        <span className="text-[10px] text-ink-muted tabular-nums whitespace-nowrap">
+                          {row.manual_fallback_updated_at
+                            ? `Salvo: ${formatDateTimeBR(row.manual_fallback_updated_at)}`
+                            : 'Sem fallback'}
+                        </span>
+                      </div>
+                    </td>
+                    <td className="px-3 py-2.5 align-top text-xs text-ink-muted min-w-[165px]">
+                      {isContingencyActive ? (
+                        <div className="space-y-1">
+                          <span className="inline-flex items-center gap-1 rounded border border-amber-300 bg-amber-100/80 px-1.5 py-0.5 text-[10px] font-bold text-amber-900 dark:border-amber-800 dark:bg-amber-950/60 dark:text-amber-200 whitespace-nowrap">
+                            <AlertTriangle className="h-3 w-3 shrink-0" />
+                            Contingência
+                          </span>
+                          <div className="text-[11px] leading-snug text-amber-900/90 dark:text-amber-200/90">
+                            {row.sync_status}
+                          </div>
+                        </div>
+                      ) : (
+                        <span>{row.sync_status || '—'}</span>
+                      )}
                     </td>
                     <td className="px-3 py-2.5 align-top text-center">
                       <button
@@ -607,7 +898,7 @@ export function TabPricesParts({
         </div>
 
         <div className="border-t border-border/70 bg-surface px-4 py-3 text-xs text-ink-muted">
-          Peças em modo manual mantêm o preço salvo e não são sobrescritas pela atualização do MicroWork.
+          Preços válidos do MicroWork (ValorBaseVenda) são espelhados automaticamente na coluna de Contingência. Em caso de falha na API, o último preço salvo entra em operação sem zerar o catálogo. Peças em modo Manual nunca são sobrescritas.
         </div>
       </div>
     </div>

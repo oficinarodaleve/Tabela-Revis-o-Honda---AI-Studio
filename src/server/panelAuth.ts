@@ -6,7 +6,8 @@ import { ensureDatabaseSeeded, getSettingValue, hashPassword } from '../db/repos
 import { siteSettings } from '../db/schema.ts';
 
 const PANEL_HASH_SETTING_KEY = 'panel_access_password_hash';
-const PANEL_TOKEN_TTL_MS = 12 * 60 * 60 * 1000;
+const PANEL_TOKEN_TTL_MS = 30 * 24 * 60 * 60 * 1000;
+export const PANEL_SESSION_COOKIE_NAME = 'rodaleve_panel_session';
 
 // Chave de assinatura HMAC mantida exclusivamente em memória (ou PANEL_SESSION_SECRET do ambiente)
 const EPHEMERAL_SIGNING_SECRET = crypto.randomBytes(32).toString('hex');
@@ -189,21 +190,107 @@ export function verifyPanelToken(rawToken?: string | null): boolean {
   }
 }
 
+export function parseCookieHeader(cookieHeader?: string): Record<string, string> {
+  const result: Record<string, string> = {};
+  if (!cookieHeader || typeof cookieHeader !== 'string') return result;
+  for (const part of cookieHeader.split(';')) {
+    const eqIdx = part.indexOf('=');
+    if (eqIdx <= 0) continue;
+    const key = part.slice(0, eqIdx).trim();
+    const val = part.slice(eqIdx + 1).trim();
+    if (!key) continue;
+    try {
+      result[key] = decodeURIComponent(val);
+    } catch {
+      result[key] = val;
+    }
+  }
+  return result;
+}
+
 export function extractBearerFromRequest(req: Request): string {
   const authHeader = req.headers.authorization;
   if (!authHeader || !authHeader.startsWith('Bearer ')) return '';
   return authHeader.slice('Bearer '.length).trim();
 }
 
+export function extractPanelCookieFromRequest(req: Request): string {
+  const cookies = parseCookieHeader(req.headers.cookie);
+  return (cookies[PANEL_SESSION_COOKIE_NAME] || '').trim();
+}
+
+export function extractPanelTokenFromRequest(req: Request): string {
+  return extractBearerFromRequest(req) || extractPanelCookieFromRequest(req);
+}
+
+export function setPanelSessionCookie(res: Response, token: string): void {
+  const maxAgeSec = Math.floor(PANEL_TOKEN_TTL_MS / 1000);
+  res.setHeader(
+    'Set-Cookie',
+    `${PANEL_SESSION_COOKIE_NAME}=${encodeURIComponent(
+      token
+    )}; Path=/; Max-Age=${maxAgeSec}; HttpOnly; Secure; SameSite=None; Partitioned`
+  );
+}
+
+export function clearPanelSessionCookie(res: Response): void {
+  res.setHeader(
+    'Set-Cookie',
+    `${PANEL_SESSION_COOKIE_NAME}=; Path=/; Max-Age=0; HttpOnly; Secure; SameSite=None; Partitioned`
+  );
+}
+
+export function isSameOriginOrCustomHeader(req: Request): boolean {
+  const requestedWith = req.headers['x-requested-with'];
+  if (typeof requestedWith === 'string' && requestedWith.trim().toLowerCase() === 'xmlhttprequest') {
+    return true;
+  }
+  const forwardedHost =
+    typeof req.headers['x-forwarded-host'] === 'string'
+      ? req.headers['x-forwarded-host'].split(',')[0].trim()
+      : '';
+  const expectedHost = forwardedHost || (typeof req.headers.host === 'string' ? req.headers.host.trim() : '');
+  if (!expectedHost) return false;
+
+  const originOrReferer =
+    (typeof req.headers.origin === 'string' && req.headers.origin.trim()) ||
+    (typeof req.headers.referer === 'string' && req.headers.referer.trim()) ||
+    '';
+  if (!originOrReferer) return false;
+
+  try {
+    const parsed = new URL(originOrReferer);
+    return parsed.host.toLowerCase() === expectedHost.toLowerCase();
+  } catch {
+    return false;
+  }
+}
+
 export function requirePanelAuth(req: Request, res: Response, next: NextFunction): void {
-  const token = extractBearerFromRequest(req);
-  if (!verifyPanelToken(token)) {
-    res.setHeader('Cache-Control', 'no-store');
-    res.status(401).json({
-      code: 'PANEL_AUTH_REQUIRED',
-      error: 'Acesso bloqueado. Digite a senha do painel para continuar.',
-    });
+  const bearerToken = extractBearerFromRequest(req);
+  if (bearerToken && verifyPanelToken(bearerToken)) {
+    next();
     return;
   }
-  next();
+
+  const cookieToken = extractPanelCookieFromRequest(req);
+  if (cookieToken && verifyPanelToken(cookieToken)) {
+    const method = req.method.toUpperCase();
+    if (['POST', 'PUT', 'PATCH', 'DELETE'].includes(method) && !isSameOriginOrCustomHeader(req)) {
+      res.setHeader('Cache-Control', 'no-store');
+      res.status(403).json({
+        code: 'CSRF_CHECK_FAILED',
+        error: 'Origem da requisição não autorizada.',
+      });
+      return;
+    }
+    next();
+    return;
+  }
+
+  res.setHeader('Cache-Control', 'no-store');
+  res.status(401).json({
+    code: 'PANEL_AUTH_REQUIRED',
+    error: 'Acesso bloqueado. Digite a senha do painel para continuar.',
+  });
 }

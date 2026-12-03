@@ -39,8 +39,31 @@ export interface Part {
   mode: PriceMode;
   is_optional: boolean;
   microwork_price: number | null;
+  manual_fallback_price?: number | null;
+  manual_fallback_updated_at?: string | null;
   sync_status: string;
   updated_at: string;
+}
+
+export interface PriceSyncErrorDetail {
+  code: string;
+  detail: string;
+}
+
+export interface PriceSyncLogResult {
+  success: boolean;
+  timestamp: string;
+  updatedCount: number;
+  preservedCount: number;
+  manualCount?: number;
+  contingencyCount?: number;
+  contingencyCodes?: string[];
+  updatedCodes?: string[];
+  notFoundCodes?: string[];
+  companyNotFoundCodes?: string[];
+  zeroOrNullCodes?: string[];
+  errorDetails?: PriceSyncErrorDetail[];
+  message: string;
 }
 
 export interface RevisionPart {
@@ -49,6 +72,24 @@ export interface RevisionPart {
   revision_number: number;
   part_code: string;
   quantity: number;
+}
+
+export interface RevisionTmo {
+  id: number;
+  model_id: number;
+  revision_number: number;
+  tmo_hours: number;
+}
+
+export interface UpcomingModelTemplate {
+  key: string;
+  name: string;
+  segment_slug: string;
+  image_url: string;
+  oil_liters: number;
+  oil_sale_mode: 'FRACIONADO' | 'LITRO';
+  tmo_by_revision: number[];
+  notes: string;
 }
 
 export type OilSaleMode = 'exact' | 'closed_bottle_1l';
@@ -297,6 +338,12 @@ export interface PageSectionBlock {
   customData?: CustomBlockContent;
 }
 
+export interface HeroImagePosition {
+  x: number;
+  y: number;
+  zoom?: number;
+}
+
 export interface VisualBuilderConfig {
   sectionsVersion?: number;
   sections: PageSectionBlock[];
@@ -305,6 +352,7 @@ export interface VisualBuilderConfig {
   hiddenModelIds: number[];
   imageOverrides: Record<string, string>;
   htmlOverrides?: Record<string, string>;
+  heroImagePosition?: HeroImagePosition;
 }
 
 export type WarrantyStatusState = 'on_track' | 'warning' | 'overdue';
@@ -348,6 +396,7 @@ export interface PublicBootstrapData {
   revision_tabs: RevisionTab[];
   parts: Part[];
   revision_parts: RevisionPart[];
+  revision_tmo?: RevisionTmo[];
   faqs: FaqItem[];
   seo: SeoSettings;
   last_price_sync: string;

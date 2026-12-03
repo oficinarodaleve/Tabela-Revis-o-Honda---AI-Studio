@@ -14,9 +14,10 @@ import { getTodayBahiaIsoDate, isAllowedTecnico, isValidIsoDateString } from "..
 
 export interface RelatorioPageProps {
   logoUrl?: string;
-  isAdminLoggedIn: boolean;
+  isAdminLoggedIn?: boolean;
   onNavigate: (path: string) => void;
   onPanelAuthExpired?: () => void;
+  onLogoutPanel?: () => void;
 }
 
 const DEFAULT_RODALEVE_LOGO_SRC = "/rodaleve-gestor-logo.svg";
@@ -223,11 +224,11 @@ function DailyBarChart({ title, subtitle, data, mode, accentColor }: DailyBarCha
 
 export function RelatorioPage({
   logoUrl,
-  isAdminLoggedIn,
   onNavigate,
-  onPanelAuthExpired,
+  onLogoutPanel,
 }: RelatorioPageProps) {
   const [filters, setFilters] = useState<RelatorioFilters>(() => createDefaultRelatorioFilters());
+  const [draftFilters, setDraftFilters] = useState<RelatorioFilters>(() => createDefaultRelatorioFilters());
   const [reportData, setReportData] = useState<RelatorioPayload>(() =>
     createEmptyRelatorioPayload(createDefaultRelatorioFilters())
   );
@@ -244,6 +245,8 @@ export function RelatorioPage({
   const pendingFiltersRef = useRef<RelatorioFilters | null>(null);
   const filtersRef = useRef<RelatorioFilters>(filters);
   filtersRef.current = filters;
+  const draftFiltersRef = useRef<RelatorioFilters>(draftFilters);
+  draftFiltersRef.current = draftFilters;
 
   const monthOptions = useMemo(() => buildMonthOptions(), []);
   const resolvedLogoSrc = useMemo(() => resolveSafeLogoSrc(logoUrl), [logoUrl]);
@@ -272,7 +275,12 @@ export function RelatorioPage({
       if (!mountedRef.current) return;
 
       if (err instanceof RelatorioSyncError && err.isPanelAuthRequired) {
-        onPanelAuthExpired?.();
+        setSyncNotice({
+          kind: "warning",
+          title: "Sessão do painel expirada: ",
+          message:
+            "Os indicadores exibidos foram mantidos. Recarregue a página ou clique em Sair para autenticar novamente.",
+        });
         return;
       }
 
@@ -348,7 +356,7 @@ export function RelatorioPage({
         }
       }
     }
-  }, [onPanelAuthExpired]);
+  }, []);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -374,47 +382,52 @@ export function RelatorioPage({
 
   const applyFiltersAndSync = (nextFilters: RelatorioFilters) => {
     setFilters(nextFilters);
+    setDraftFilters(nextFilters);
     filtersRef.current = nextFilters;
+    draftFiltersRef.current = nextFilters;
     void executarSync(nextFilters);
   };
 
   const handleMonthChange = (nextMes: string) => {
     if (nextMes === "ALL") {
-      applyFiltersAndSync({
-        ...filters,
+      setDraftFilters((prev) => ({
+        ...prev,
         mes: "ALL",
-      });
+      }));
       return;
     }
     const { dataInicial, dataFinal } = getMonthRangeBahia(nextMes);
-    applyFiltersAndSync({
-      ...filters,
+    setDraftFilters((prev) => ({
+      ...prev,
       mes: nextMes,
       dataInicial,
       dataFinal,
-    });
+    }));
   };
 
   const handleDataInicialChange = (nextStart: string) => {
     if (!isValidIsoDateString(nextStart)) return;
-    const nextEnd = nextStart > filters.dataFinal ? nextStart : filters.dataFinal;
-    applyFiltersAndSync({
-      ...filters,
+    setDraftFilters((prev) => ({
+      ...prev,
       mes: "ALL",
       dataInicial: nextStart,
-      dataFinal: nextEnd,
-    });
+      dataFinal: nextStart > prev.dataFinal ? nextStart : prev.dataFinal,
+    }));
   };
 
   const handleDataFinalChange = (nextEnd: string) => {
     if (!isValidIsoDateString(nextEnd)) return;
-    const nextStart = nextEnd < filters.dataInicial ? nextEnd : filters.dataInicial;
-    applyFiltersAndSync({
-      ...filters,
+    setDraftFilters((prev) => ({
+      ...prev,
       mes: "ALL",
-      dataInicial: nextStart,
+      dataInicial: nextEnd < prev.dataInicial ? nextEnd : prev.dataInicial,
       dataFinal: nextEnd,
-    });
+    }));
+  };
+
+  const handleApplyFiltersSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    applyFiltersAndSync(draftFiltersRef.current);
   };
 
   const handleResetFilters = () => {
@@ -424,16 +437,24 @@ export function RelatorioPage({
 
   const defaultFilters = useMemo(() => createDefaultRelatorioFilters(), []);
   const hasCustomFilters =
-    filters.mes !== defaultFilters.mes ||
-    filters.dataInicial !== defaultFilters.dataInicial ||
-    filters.dataFinal !== defaultFilters.dataFinal ||
-    filters.consultor !== "TODOS" ||
-    filters.tecnico !== "TODOS" ||
-    filters.tipoOs !== "TODOS";
+    draftFilters.mes !== defaultFilters.mes ||
+    draftFilters.dataInicial !== defaultFilters.dataInicial ||
+    draftFilters.dataFinal !== defaultFilters.dataFinal ||
+    draftFilters.consultor !== "TODOS" ||
+    draftFilters.tecnico !== "TODOS" ||
+    draftFilters.tipoOs !== "TODOS";
+
+  const hasPendingFilterChanges =
+    draftFilters.mes !== filters.mes ||
+    draftFilters.dataInicial !== filters.dataInicial ||
+    draftFilters.dataFinal !== filters.dataFinal ||
+    draftFilters.consultor !== filters.consultor ||
+    draftFilters.tecnico !== filters.tecnico ||
+    draftFilters.tipoOs !== filters.tipoOs;
 
   const handleAtualizarDados = () => {
     if (syncInFlightRef.current || isSyncing) return;
-    void executarSync(filtersRef.current);
+    applyFiltersAndSync(draftFiltersRef.current);
   };
 
   const { summary, mixMercadorias, serieDiaria, performanceConsultor, performanceTecnico, topProdutos, rentabilidadePecas, filterOptions } =
@@ -478,7 +499,7 @@ export function RelatorioPage({
           </div>
 
           {/* Zona 2: Navegação limpa */}
-          <nav className="flex items-center gap-6 text-sm font-medium text-slate-600">
+          <nav className="flex items-center gap-5 text-sm font-medium text-slate-600 overflow-x-auto no-scrollbar">
             <a
               href="/"
               onClick={(e) => {
@@ -487,20 +508,18 @@ export function RelatorioPage({
               }}
               className="hover:text-slate-900 transition-colors whitespace-nowrap shrink-0 py-1 border-b-2 border-transparent"
             >
-              Tabela de Revisões
+              Voltar para o Site (Tabela de Revisões)
             </a>
-            {isAdminLoggedIn && (
-              <a
-                href="/box"
-                onClick={(e) => {
-                  e.preventDefault();
-                  onNavigate("/box");
-                }}
-                className="hover:text-slate-900 transition-colors whitespace-nowrap shrink-0 py-1 border-b-2 border-transparent"
-              >
-                BOX
-              </a>
-            )}
+            <a
+              href="/box"
+              onClick={(e) => {
+                e.preventDefault();
+                onNavigate("/box");
+              }}
+              className="hover:text-slate-900 transition-colors whitespace-nowrap shrink-0 py-1 border-b-2 border-transparent"
+            >
+              BOX
+            </a>
             <a
               href="/relatorio"
               onClick={(e) => {
@@ -511,18 +530,16 @@ export function RelatorioPage({
             >
               Relatório
             </a>
-            {isAdminLoggedIn && (
-              <a
-                href="/gestor"
-                onClick={(e) => {
-                  e.preventDefault();
-                  onNavigate("/gestor");
-                }}
-                className="hover:text-slate-900 transition-colors whitespace-nowrap shrink-0 py-1 border-b-2 border-transparent"
-              >
-                Gestor
-              </a>
-            )}
+            <a
+              href="/gestor"
+              onClick={(e) => {
+                e.preventDefault();
+                onNavigate("/gestor");
+              }}
+              className="hover:text-slate-900 transition-colors whitespace-nowrap shrink-0 py-1 border-b-2 border-transparent"
+            >
+              Ir para o Gestor
+            </a>
           </nav>
 
           {/* Zona 3: Última atualização + Botão Atualizar Dados */}
@@ -544,6 +561,16 @@ export function RelatorioPage({
               <RefreshCw className={`h-3.5 w-3.5 ${isSyncing ? "animate-spin" : ""}`} />
               {isSyncing ? "Atualizando..." : "Atualizar Dados"}
             </button>
+            {onLogoutPanel && (
+              <button
+                type="button"
+                onClick={onLogoutPanel}
+                title="Encerrar sessão do painel Relatório"
+                className="h-9 px-3 rounded-md border border-slate-200 bg-white hover:bg-slate-50 text-slate-600 hover:text-slate-900 text-xs font-semibold whitespace-nowrap shrink-0 cursor-pointer transition-colors"
+              >
+                Sair
+              </button>
+            )}
           </div>
         </div>
       </header>
@@ -552,127 +579,143 @@ export function RelatorioPage({
       <main className="flex-1 max-w-[1440px] w-full mx-auto px-6 py-6 space-y-6">
         {/* Barra de Filtros */}
         <section className="bg-white border border-slate-200 rounded-lg p-4">
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-6 gap-3 items-end">
-            <div className="flex flex-col gap-1">
-              <label htmlFor="relatorio-mes" className="text-[11px] font-semibold text-slate-500">
-                MÊS
-              </label>
-              <select
-                id="relatorio-mes"
-                value={filters.mes}
-                onChange={(e) => handleMonthChange(e.target.value)}
-                className="h-9 rounded-md border border-slate-200 bg-white px-2.5 text-xs font-medium text-slate-700 focus:outline-none focus:border-slate-400"
-              >
-                {monthOptions.map((opt) => (
-                  <option key={opt.value} value={opt.value}>
-                    {opt.label}
-                  </option>
-                ))}
-              </select>
-            </div>
-
-            <div className="flex flex-col gap-1">
-              <label htmlFor="relatorio-inicio" className="text-[11px] font-semibold text-slate-500">
-                DATA INICIAL
-              </label>
-              <input
-                id="relatorio-inicio"
-                type="date"
-                value={filters.dataInicial}
-                onChange={(e) => handleDataInicialChange(e.target.value)}
-                className="h-9 rounded-md border border-slate-200 bg-white px-2.5 text-xs font-medium text-slate-700 tabular-nums focus:outline-none focus:border-slate-400"
-              />
-            </div>
-
-            <div className="flex flex-col gap-1">
-              <label htmlFor="relatorio-fim" className="text-[11px] font-semibold text-slate-500">
-                DATA FINAL
-              </label>
-              <input
-                id="relatorio-fim"
-                type="date"
-                value={filters.dataFinal}
-                onChange={(e) => handleDataFinalChange(e.target.value)}
-                className="h-9 rounded-md border border-slate-200 bg-white px-2.5 text-xs font-medium text-slate-700 tabular-nums focus:outline-none focus:border-slate-400"
-              />
-            </div>
-
-            <div className="flex flex-col gap-1">
-              <label htmlFor="relatorio-consultor" className="text-[11px] font-semibold text-slate-500">
-                CONSULTOR
-              </label>
-              <select
-                id="relatorio-consultor"
-                value={filters.consultor}
-                onChange={(e) =>
-                  applyFiltersAndSync({ ...filters, consultor: e.target.value })
-                }
-                className="h-9 rounded-md border border-slate-200 bg-white px-2.5 text-xs font-medium text-slate-700 focus:outline-none focus:border-slate-400"
-              >
-                <option value="TODOS">Todos</option>
-                {filterOptions.consultores.map((c) => (
-                  <option key={c} value={c}>
-                    {c}
-                  </option>
-                ))}
-              </select>
-            </div>
-
-            <div className="flex flex-col gap-1">
-              <label htmlFor="relatorio-tecnico" className="text-[11px] font-semibold text-slate-500">
-                TÉCNICO
-              </label>
-              <select
-                id="relatorio-tecnico"
-                value={filters.tecnico}
-                onChange={(e) =>
-                  applyFiltersAndSync({ ...filters, tecnico: e.target.value })
-                }
-                className="h-9 rounded-md border border-slate-200 bg-white px-2.5 text-xs font-medium text-slate-700 focus:outline-none focus:border-slate-400"
-              >
-                <option value="TODOS">Todos</option>
-                {filterOptions.tecnicos
-                  .filter((t) => isAllowedTecnico(t))
-                  .map((t) => (
-                    <option key={t} value={t}>
-                      {t}
+          <form onSubmit={handleApplyFiltersSubmit} className="space-y-3">
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-7 gap-3 items-end">
+              <div className="flex flex-col gap-1">
+                <label htmlFor="relatorio-mes" className="text-[11px] font-semibold text-slate-500">
+                  MÊS
+                </label>
+                <select
+                  id="relatorio-mes"
+                  value={draftFilters.mes}
+                  onChange={(e) => handleMonthChange(e.target.value)}
+                  className="h-9 rounded-md border border-slate-200 bg-white px-2.5 text-xs font-medium text-slate-700 focus:outline-none focus:border-slate-400"
+                >
+                  {monthOptions.map((opt) => (
+                    <option key={opt.value} value={opt.value}>
+                      {opt.label}
                     </option>
                   ))}
-              </select>
-            </div>
-
-            <div className="flex flex-col gap-1">
-              <div className="flex items-center justify-between">
-                <label htmlFor="relatorio-tipo-os" className="text-[11px] font-semibold text-slate-500">
-                  TIPO DE O.S.
-                </label>
-                {hasCustomFilters && (
-                  <button
-                    type="button"
-                    onClick={handleResetFilters}
-                    className="text-[11px] font-medium text-[#C8102E] hover:underline cursor-pointer"
-                  >
-                    Restaurar
-                  </button>
-                )}
+                </select>
               </div>
-              <select
-                id="relatorio-tipo-os"
-                value={filters.tipoOs}
-                onChange={(e) =>
-                  applyFiltersAndSync({ ...filters, tipoOs: e.target.value })
-                }
-                className="h-9 rounded-md border border-slate-200 bg-white px-2.5 text-xs font-medium text-slate-700 focus:outline-none focus:border-slate-400"
-              >
-                <option value="TODOS">Todos</option>
-                {filterOptions.tiposOs.map((tp) => (
-                  <option key={tp} value={tp}>
-                    {tp}
-                  </option>
-                ))}
-              </select>
+
+              <div className="flex flex-col gap-1">
+                <label htmlFor="relatorio-inicio" className="text-[11px] font-semibold text-slate-500">
+                  DATA INICIAL
+                </label>
+                <input
+                  id="relatorio-inicio"
+                  type="date"
+                  value={draftFilters.dataInicial}
+                  onChange={(e) => handleDataInicialChange(e.target.value)}
+                  className="h-9 rounded-md border border-slate-200 bg-white px-2.5 text-xs font-medium text-slate-700 tabular-nums focus:outline-none focus:border-slate-400"
+                />
+              </div>
+
+              <div className="flex flex-col gap-1">
+                <label htmlFor="relatorio-fim" className="text-[11px] font-semibold text-slate-500">
+                  DATA FINAL
+                </label>
+                <input
+                  id="relatorio-fim"
+                  type="date"
+                  value={draftFilters.dataFinal}
+                  onChange={(e) => handleDataFinalChange(e.target.value)}
+                  className="h-9 rounded-md border border-slate-200 bg-white px-2.5 text-xs font-medium text-slate-700 tabular-nums focus:outline-none focus:border-slate-400"
+                />
+              </div>
+
+              <div className="flex flex-col gap-1">
+                <label htmlFor="relatorio-consultor" className="text-[11px] font-semibold text-slate-500">
+                  CONSULTOR
+                </label>
+                <select
+                  id="relatorio-consultor"
+                  value={draftFilters.consultor}
+                  onChange={(e) =>
+                    setDraftFilters((prev) => ({ ...prev, consultor: e.target.value }))
+                  }
+                  className="h-9 rounded-md border border-slate-200 bg-white px-2.5 text-xs font-medium text-slate-700 focus:outline-none focus:border-slate-400"
+                >
+                  <option value="TODOS">Todos</option>
+                  {filterOptions.consultores.map((c) => (
+                    <option key={c} value={c}>
+                      {c}
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              <div className="flex flex-col gap-1">
+                <label htmlFor="relatorio-tecnico" className="text-[11px] font-semibold text-slate-500">
+                  TÉCNICO
+                </label>
+                <select
+                  id="relatorio-tecnico"
+                  value={draftFilters.tecnico}
+                  onChange={(e) =>
+                    setDraftFilters((prev) => ({ ...prev, tecnico: e.target.value }))
+                  }
+                  className="h-9 rounded-md border border-slate-200 bg-white px-2.5 text-xs font-medium text-slate-700 focus:outline-none focus:border-slate-400"
+                >
+                  <option value="TODOS">Todos</option>
+                  {filterOptions.tecnicos
+                    .filter((t) => isAllowedTecnico(t))
+                    .map((t) => (
+                      <option key={t} value={t}>
+                        {t}
+                      </option>
+                    ))}
+                </select>
+              </div>
+
+              <div className="flex flex-col gap-1">
+                <div className="flex items-center justify-between">
+                  <label htmlFor="relatorio-tipo-os" className="text-[11px] font-semibold text-slate-500">
+                    TIPO DE O.S.
+                  </label>
+                  {hasCustomFilters && (
+                    <button
+                      type="button"
+                      onClick={handleResetFilters}
+                      className="text-[11px] font-medium text-[#C8102E] hover:underline cursor-pointer"
+                    >
+                      Restaurar
+                    </button>
+                  )}
+                </div>
+                <select
+                  id="relatorio-tipo-os"
+                  value={draftFilters.tipoOs}
+                  onChange={(e) =>
+                    setDraftFilters((prev) => ({ ...prev, tipoOs: e.target.value }))
+                  }
+                  className="h-9 rounded-md border border-slate-200 bg-white px-2.5 text-xs font-medium text-slate-700 focus:outline-none focus:border-slate-400"
+                >
+                  <option value="TODOS">Todos</option>
+                  {filterOptions.tiposOs.map((tp) => (
+                    <option key={tp} value={tp}>
+                      {tp}
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              <div className="flex items-center gap-2">
+                <button
+                  type="submit"
+                  disabled={isSyncing}
+                  className={`h-9 w-full rounded-md px-3 text-xs font-semibold transition-colors cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed ${
+                    hasPendingFilterChanges
+                      ? "bg-[#C8102E] hover:bg-[#A50D25] text-white"
+                      : "bg-slate-900 hover:bg-slate-800 text-white"
+                  }`}
+                >
+                  {isSyncing ? "Consultando..." : "Aplicar filtros"}
+                </button>
+              </div>
             </div>
-          </div>
+          </form>
         </section>
 
         {syncNotice && (

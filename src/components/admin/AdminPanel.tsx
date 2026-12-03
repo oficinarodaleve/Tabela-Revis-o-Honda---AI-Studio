@@ -21,10 +21,13 @@ import {
   IntegrationsData,
   MotoModel,
   Part,
+  PriceSyncLogResult,
   RevisionPart,
   RevisionTab,
+  RevisionTmo,
   Segment,
   SeoSettings,
+  UpcomingModelTemplate,
   VisualBuilderConfig,
 } from '../../types';
 import { signOut } from 'firebase/auth';
@@ -81,9 +84,12 @@ interface AdminBootstrap {
   revision_tabs: RevisionTab[];
   parts: Part[];
   revision_parts: RevisionPart[];
+  revision_tmo: RevisionTmo[];
+  model_templates: UpcomingModelTemplate[];
   faqs: FaqItem[];
   seo: SeoSettings;
   last_price_sync: string;
+  last_price_sync_log?: PriceSyncLogResult | null;
   integrations: IntegrationsData;
   calculator_settings: CalculatorSettings;
 }
@@ -268,8 +274,13 @@ export function AdminPanel({
     setBootstrapError(null);
     try {
       const res = await fetchWithRetry(() => adminFetch('/api/admin/bootstrap'), 2, 400);
-      if (res.status === 401) {
+      if (res.status === 401 || res.status === 403) {
         clearAdminToken();
+        try {
+          window.localStorage?.removeItem('rodaleve_admin_hint');
+        } catch {
+          // Ignore storage errors
+        }
         setUser(null);
         onAuthChange?.(false);
         return;
@@ -288,9 +299,15 @@ export function AdminPanel({
         revision_tabs: Array.isArray(raw?.revision_tabs) ? raw.revision_tabs : [],
         parts: Array.isArray(raw?.parts) ? raw.parts : [],
         revision_parts: Array.isArray(raw?.revision_parts) ? raw.revision_parts : [],
+        revision_tmo: Array.isArray(raw?.revision_tmo) ? raw.revision_tmo : [],
+        model_templates: Array.isArray(raw?.model_templates) ? raw.model_templates : [],
         faqs: Array.isArray(raw?.faqs) ? raw.faqs : [],
         seo: normalizeSeoSettings(raw?.seo),
         last_price_sync: String(raw?.last_price_sync || ''),
+        last_price_sync_log:
+          raw?.last_price_sync_log && typeof raw.last_price_sync_log === 'object'
+            ? raw.last_price_sync_log
+            : null,
         integrations: normalizeIntegrationsData(raw?.integrations),
         calculator_settings: normalizeCalculatorSettings(raw?.calculator_settings),
       };
@@ -302,9 +319,37 @@ export function AdminPanel({
   }, [onAuthChange]);
 
   useEffect(() => {
+    let active = true;
+    let unsubscribeIdToken: (() => void) | undefined;
+
     (async () => {
       try {
+        const { onIdTokenChanged } = await import('firebase/auth');
+        const { setAdminToken } = await import('../../utils/adminAuth');
         await auth.authStateReady();
+        if (!active) return;
+
+        unsubscribeIdToken = onIdTokenChanged(auth, async (fbUser) => {
+          if (!active) return;
+          if (!fbUser) {
+            clearAdminToken();
+            try {
+              window.localStorage?.removeItem('rodaleve_admin_hint');
+            } catch {
+              // Ignore storage errors
+            }
+            setUser(null);
+            onAuthChange?.(false);
+            return;
+          }
+          try {
+            const freshToken = await fbUser.getIdToken();
+            if (active) setAdminToken(freshToken);
+          } catch {
+            // Mantém sessão em falhas transitórias de renovação
+          }
+        });
+
         if (!auth.currentUser) {
           clearAdminToken();
           try {
@@ -316,6 +361,7 @@ export function AdminPanel({
           return;
         }
         const res = await adminFetch('/api/auth/me');
+        if (!active) return;
         if (res.ok) {
           const json = await res.json();
           try {
@@ -326,7 +372,7 @@ export function AdminPanel({
           setUser(json.user);
           onAuthChange?.(true);
           await loadAdminBootstrap();
-        } else {
+        } else if (res.status === 401 || res.status === 403) {
           clearAdminToken();
           try {
             window.localStorage?.removeItem('rodaleve_admin_hint');
@@ -334,19 +380,27 @@ export function AdminPanel({
             // Ignore storage errors
           }
           onAuthChange?.(false);
+        } else {
+          setBootstrapError(
+            `Não foi possível validar sua sessão (HTTP ${res.status}). Tente recarregar sem sair.`
+          );
         }
       } catch {
-        clearAdminToken();
-        try {
-          window.localStorage?.removeItem('rodaleve_admin_hint');
-        } catch {
-          // Ignore storage errors
+        if (active && auth.currentUser) {
+          setBootstrapError('Falha temporária de conexão ao validar sessão. Tente novamente.');
+        } else if (active) {
+          clearAdminToken();
+          onAuthChange?.(false);
         }
-        onAuthChange?.(false);
       } finally {
-        setCheckingAuth(false);
+        if (active) setCheckingAuth(false);
       }
     })();
+
+    return () => {
+      active = false;
+      unsubscribeIdToken?.();
+    };
   }, [loadAdminBootstrap, onAuthChange]);
 
   // Sync branding logo error reset whenever logo URL changes
@@ -917,6 +971,7 @@ export function AdminPanel({
                   revisionTabs={adminData.revision_tabs}
                   parts={adminData.parts}
                   revisionParts={adminData.revision_parts}
+                  revisionTmo={adminData.revision_tmo}
                   onSaved={handleSavedAndRefresh}
                   onToast={showToast}
                   autoSaveEnabled={autoSaveEnabled}
@@ -941,6 +996,8 @@ export function AdminPanel({
               {activeTab === 'mao_de_obra' && (
                 <TabLabor
                   models={adminData.models}
+                  revisionTabs={adminData.revision_tabs}
+                  revisionTmo={adminData.revision_tmo}
                   onSaved={handleSavedAndRefresh}
                   onToast={showToast}
                   autoSaveEnabled={autoSaveEnabled}
@@ -954,6 +1011,7 @@ export function AdminPanel({
                 <TabPricesParts
                   parts={adminData.parts}
                   lastSync={adminData.last_price_sync}
+                  lastSyncLog={adminData.last_price_sync_log ?? null}
                   onSaved={handleSavedAndRefresh}
                   onToast={showToast}
                   autoSaveEnabled={autoSaveEnabled}
@@ -967,6 +1025,7 @@ export function AdminPanel({
                 <TabModelsPhotos
                   models={adminData.models}
                   segments={adminData.segments}
+                  modelTemplates={adminData.model_templates}
                   onSaved={handleSavedAndRefresh}
                   onToast={showToast}
                   autoSaveEnabled={autoSaveEnabled}

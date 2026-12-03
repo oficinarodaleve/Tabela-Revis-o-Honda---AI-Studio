@@ -7,6 +7,7 @@ import {
   Part,
   RevisionPart,
   RevisionTab,
+  RevisionTmo,
   Segment,
   SeoSettings,
   VisualBuilderConfig,
@@ -60,6 +61,7 @@ export interface GestorExportSource {
   revision_tabs: RevisionTab[];
   parts: Part[];
   revision_parts: RevisionPart[];
+  revision_tmo?: RevisionTmo[];
   faqs: FaqItem[];
   seo: SeoSettings;
   last_price_sync: string;
@@ -75,6 +77,7 @@ export interface BackupRestorePayload {
   revision_tabs?: RevisionTab[];
   parts?: Part[];
   revision_parts?: RevisionPart[];
+  revision_tmo?: RevisionTmo[];
   faqs?: FaqItem[];
   seo?: SeoSettings;
   gestor_branding?: {
@@ -165,6 +168,10 @@ export function buildGestorBackupFiles(source: GestorExportSource): Record<strin
 
   const partsMap: Record<string, Part> = {};
   for (const p of source.parts) partsMap[p.code] = p;
+  const tmoMap: Record<string, number> = {};
+  for (const t of source.revision_tmo || []) {
+    tmoMap[`${t.model_id}_${t.revision_number}`] = Number(t.tmo_hours);
+  }
 
   const revisoesDetalhadas = source.models.map((m) => ({
     model_id: m.id,
@@ -174,6 +181,7 @@ export function buildGestorBackupFiles(source: GestorExportSource): Record<strin
     oil_liters: m.oil_liters ?? null,
     oil_sale_mode: m.oil_sale_mode ?? 'exact',
     revisions: source.revision_tabs.map((tab) => {
+      const tmoHours = tmoMap[`${m.id}_${tab.revision_number}`] ?? null;
       const calc = computeModelRevision(
         m.id,
         tab.revision_number,
@@ -183,12 +191,14 @@ export function buildGestorBackupFiles(source: GestorExportSource): Record<strin
         {
           oilLiters: m.oil_liters,
           oilSaleMode: m.oil_sale_mode,
+          tmoHours,
         }
       );
       return {
         revision_number: tab.revision_number,
         label: tab.label,
         subtitle: tab.subtitle,
+        tmo_hours: calc.tmoHours,
         labor_cost: calc.laborCost,
         total_without_optionals: calc.totalWithoutOptionals,
         total_with_optionals: calc.totalWithOptionals,
@@ -208,6 +218,7 @@ export function buildGestorBackupFiles(source: GestorExportSource): Record<strin
   const revisoesJson = {
     exported_at: exportedAt,
     revision_parts: source.revision_parts,
+    revision_tmo: source.revision_tmo || [],
     calculated_by_model: revisoesDetalhadas,
   };
 
@@ -282,6 +293,7 @@ export function buildGestorBackupFiles(source: GestorExportSource): Record<strin
       models: source.models.length,
       parts: source.parts.length,
       revision_parts: source.revision_parts.length,
+      revision_tmo: source.revision_tmo?.length || 0,
       faqs: source.faqs.length,
       segments: source.segments.length,
       revision_tabs: source.revision_tabs.length,
@@ -291,6 +303,7 @@ export function buildGestorBackupFiles(source: GestorExportSource): Record<strin
     parts: source.parts,
     models: source.models,
     revision_parts: source.revision_parts,
+    revision_tmo: source.revision_tmo || [],
     faqs: source.faqs,
     seo: source.seo,
     integrations: integracoesSeguras,
@@ -314,6 +327,7 @@ export function buildGestorBackupFiles(source: GestorExportSource): Record<strin
     parts: source.parts,
     models: source.models,
     revision_parts: source.revision_parts,
+    revision_tmo: source.revision_tmo || [],
     faqs: source.faqs,
     visual_builder: visualBuilderData,
     embedded_uploads:
@@ -489,6 +503,7 @@ function validateAndSummarizePayload(
     parts: Array.isArray(raw.parts) ? raw.parts : undefined,
     models: Array.isArray(raw.models) ? raw.models : undefined,
     revision_parts: Array.isArray(raw.revision_parts) ? raw.revision_parts : undefined,
+    revision_tmo: Array.isArray(raw.revision_tmo) ? raw.revision_tmo : undefined,
     faqs: Array.isArray(raw.faqs) ? raw.faqs : undefined,
     seo: raw.seo && typeof raw.seo === 'object' ? raw.seo : undefined,
     gestor_branding:
@@ -512,6 +527,7 @@ function validateAndSummarizePayload(
   if (payload.models?.length) sections.push(`Modelos (${payload.models.length})`);
   if (payload.parts?.length) sections.push(`Peças (${payload.parts.length})`);
   if (payload.revision_parts?.length) sections.push(`Itens de Revisão (${payload.revision_parts.length})`);
+  if (payload.revision_tmo?.length) sections.push(`TMO por Revisão (${payload.revision_tmo.length})`);
   if (payload.segments?.length) sections.push(`Segmentos (${payload.segments.length})`);
   if (payload.revision_tabs?.length) sections.push(`Abas de Revisão (${payload.revision_tabs.length})`);
   if (payload.faqs?.length) sections.push(`Perguntas Frequentes (${payload.faqs.length})`);
@@ -656,7 +672,7 @@ export async function parseAndValidateBackupFile(file: File): Promise<ParsedBack
       );
     }
 
-    const rev = await readJson<{ revision_parts?: RevisionPart[] }>('revisoes.json');
+    const rev = await readJson<{ revision_parts?: RevisionPart[]; revision_tmo?: RevisionTmo[] }>('revisoes.json');
     const pecas = await readJson<{ parts?: Part[] }>('precos-e-pecas.json');
     const mods = await readJson<{ models?: MotoModel[] }>('modelos-e-fotos.json');
     const faqs = await readJson<{ faqs?: FaqItem[] }>('perguntas-frequentes.json');
@@ -677,6 +693,7 @@ export async function parseAndValidateBackupFile(file: File): Promise<ParsedBack
         parts: pecas?.parts,
         models: mods?.models,
         revision_parts: rev?.revision_parts,
+        revision_tmo: rev?.revision_tmo,
         faqs: faqs?.faqs,
         seo: seo?.seo,
         integrations: ints || undefined,

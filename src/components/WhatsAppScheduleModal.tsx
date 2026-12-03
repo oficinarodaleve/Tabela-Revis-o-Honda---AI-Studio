@@ -8,6 +8,7 @@ import {
   comparePartNamesPT,
   formatBRL,
   formatLitersPT,
+  formatTmoHours,
   getLaborBadgeText,
   isFreeLaborRevision,
 } from '../utils/pricing';
@@ -359,6 +360,14 @@ export function WhatsAppScheduleModal({
                     {laborTexts.laborItemLabel}:{' '}
                     <span className="font-bold text-ink">
                       {formatBRL(summary.laborCost)}
+                    </span>
+                  </p>
+                )}
+                {summary.tmoHours !== null && summary.tmoHours > 0 && (
+                  <p className="mb-1 text-xs font-semibold text-ink tabular-nums">
+                    TMO previsto:{' '}
+                    <span className="font-bold text-ink">
+                      {formatTmoHours(summary.tmoHours)}
                     </span>
                   </p>
                 )}

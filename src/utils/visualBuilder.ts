@@ -1,7 +1,30 @@
-import { CustomBlockVariant, PageSectionBlock, VisualBuilderConfig } from '../types';
+import { CustomBlockVariant, HeroImagePosition, PageSectionBlock, VisualBuilderConfig } from '../types';
 
 const VISUAL_BUILDER_STORAGE_KEY = 'rodaleve_visual_builder_v1';
 let memoryVisualConfig: string | null = null;
+
+export const DEFAULT_HERO_IMAGE_POSITION: Required<HeroImagePosition> = {
+  x: 100,
+  y: 50,
+  zoom: 100,
+};
+
+export function normalizeHeroImagePosition(raw: unknown): Required<HeroImagePosition> {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return { ...DEFAULT_HERO_IMAGE_POSITION };
+  }
+  const r = raw as Record<string, unknown>;
+  const rawX = Number(r.x);
+  const rawY = Number(r.y);
+  const rawZoom = Number(r.zoom);
+  return {
+    x: Number.isFinite(rawX) ? Math.min(100, Math.max(0, Math.round(rawX))) : DEFAULT_HERO_IMAGE_POSITION.x,
+    y: Number.isFinite(rawY) ? Math.min(100, Math.max(0, Math.round(rawY))) : DEFAULT_HERO_IMAGE_POSITION.y,
+    zoom: Number.isFinite(rawZoom)
+      ? Math.min(160, Math.max(100, Math.round(rawZoom)))
+      : DEFAULT_HERO_IMAGE_POSITION.zoom,
+  };
+}
 
 export const CURRENT_SECTIONS_VERSION = 3;
 
@@ -85,6 +108,7 @@ export function createDefaultVisualConfig(modelIds: number[] = []): VisualBuilde
     hiddenModelIds: [],
     imageOverrides: {},
     htmlOverrides: {},
+    heroImagePosition: { ...DEFAULT_HERO_IMAGE_POSITION },
   };
 }
 
@@ -198,6 +222,7 @@ export function mergeWithDefaultVisualConfig(
     hiddenModelIds,
     imageOverrides,
     htmlOverrides,
+    heroImagePosition: normalizeHeroImagePosition(saved.heroImagePosition),
   };
 }
 

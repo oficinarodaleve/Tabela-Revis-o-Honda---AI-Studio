@@ -7,6 +7,7 @@ import {
   formatExactOilQuantity,
   formatLitersPT,
   formatPartQuantity,
+  formatTmoHours,
   isFreeLaborRevision,
 } from './pricing';
 import { formatKmPT } from './revisionCalculator';
@@ -132,6 +133,10 @@ export function buildWhatsAppScheduleMessage({
         ? '_Inclui itens opcionais selecionados no simulador._'
         : '_Orçamento somente com peças obrigatórias (sem itens opcionais)._'
     );
+  }
+
+  if (summary.tmoHours !== null && summary.tmoHours > 0) {
+    lines.push(`• *TMO previsto (tempo de serviço):* ${formatTmoHours(summary.tmoHours)}`);
   }
 
   if (estimatedTotal > 0) {

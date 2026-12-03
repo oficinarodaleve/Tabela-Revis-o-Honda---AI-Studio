@@ -13,7 +13,14 @@ import {
   persistLanguage,
 } from './utils/i18n';
 
-import { clearPanelToken, getPanelToken } from './utils/panelAuth';
+import { onIdTokenChanged } from 'firebase/auth';
+import {
+  clearPanelToken,
+  fetchPanelStatus,
+  getPanelToken,
+  hasPanelUnlockedHint,
+  logoutPanelSession,
+} from './utils/panelAuth';
 
 const AdminPanel = lazy(() =>
   import('./components/admin/AdminPanel').then((m) => ({ default: m.AdminPanel }))
@@ -24,6 +31,28 @@ const PanelLockScreen = lazy(() => import('./components/PanelLockScreen'));
 
 const BOOTSTRAP_CACHE_KEY = 'rodaleve_bootstrap_cache_v1';
 const ADMIN_HINT_KEY = 'rodaleve_admin_hint';
+
+function readAdminHint(): boolean {
+  if (typeof window === 'undefined') return false;
+  try {
+    return window.localStorage?.getItem(ADMIN_HINT_KEY) === '1';
+  } catch {
+    return false;
+  }
+}
+
+function writeAdminHint(loggedIn: boolean): void {
+  if (typeof window === 'undefined') return;
+  try {
+    if (loggedIn) {
+      window.localStorage?.setItem(ADMIN_HINT_KEY, '1');
+    } else {
+      window.localStorage?.removeItem(ADMIN_HINT_KEY);
+    }
+  } catch {
+    // Ignore storage errors
+  }
+}
 
 type InitialBootstrapState = {
   data: PublicBootstrapData | null;
@@ -131,8 +160,12 @@ export default function App() {
     }
   });
   const [gmpQuotaExceeded, setGmpQuotaExceeded] = useState(false);
-  const [isAdminLoggedIn, setIsAdminLoggedIn] = useState<boolean>(() => Boolean(getAdminToken()));
-  const [panelUnlocked, setPanelUnlocked] = useState<boolean>(() => Boolean(getPanelToken()));
+  const [isAdminLoggedIn, setIsAdminLoggedIn] = useState<boolean>(
+    () => Boolean(getAdminToken()) || readAdminHint()
+  );
+  const [panelUnlocked, setPanelUnlocked] = useState<boolean>(
+    () => Boolean(getPanelToken()) || hasPanelUnlockedHint()
+  );
   const [isEditMode, setIsEditMode] = useState<boolean>(() => {
     if (typeof window === 'undefined') return false;
     return window.location.search.includes('visual_editor=1');
@@ -225,76 +258,96 @@ export default function App() {
     return undefined;
   }, [initialBootstrap.source, loadPublicData]);
 
-  // Verifica sessão administrativa Firebase apenas em rotas do gestor ou quando já existe sessão prévia
+  // Verifica e mantém a sessão administrativa Firebase sincronizada sem derrubar o usuário em falhas transitórias
   useEffect(() => {
     let active = true;
-    const isUrgentAuthRoute =
-      route.startsWith('/gestor') ||
-      (typeof window !== 'undefined' &&
-        (window.location.search.includes('visual_editor=1') ||
-          window.location.search.includes('html_editor=1')));
+    let unsubscribeIdToken: (() => void) | undefined;
 
-    let hasAdminHint = Boolean(getAdminToken());
-    if (!hasAdminHint && typeof window !== 'undefined') {
+    const verifyAdminSession = async () => {
       try {
-        hasAdminHint = window.localStorage?.getItem(ADMIN_HINT_KEY) === '1';
-      } catch {
-        hasAdminHint = false;
-      }
-    }
-
-    if (!isUrgentAuthRoute && !hasAdminHint) {
-      return () => {
-        active = false;
-      };
-    }
-
-    const checkAuth = async () => {
-      try {
+        const { adminFetch, setAdminToken } = await import('./utils/adminAuth');
         const { auth } = await import('./lib/firebase');
         await auth.authStateReady();
         if (!active) return;
+
+        unsubscribeIdToken = onIdTokenChanged(auth, async (fbUser) => {
+          if (!active) return;
+          if (!fbUser) {
+            clearAdminToken();
+            writeAdminHint(false);
+            setIsAdminLoggedIn(false);
+            setIsEditMode(false);
+            setIsHtmlEditMode(false);
+            return;
+          }
+          try {
+            const freshToken = await fbUser.getIdToken();
+            if (active) setAdminToken(freshToken);
+          } catch {
+            // Mantém token atual em caso de falha transitória de rede
+          }
+        });
+
         if (!auth.currentUser) {
           clearAdminToken();
-          try {
-            window.localStorage?.removeItem(ADMIN_HINT_KEY);
-          } catch {
-            // Ignore storage errors
-          }
+          writeAdminHint(false);
           setIsAdminLoggedIn(false);
           setIsEditMode(false);
           setIsHtmlEditMode(false);
           return;
         }
+
         const res = await adminFetch('/api/auth/me');
         if (!active) return;
         if (res.ok) {
-          try {
-            window.localStorage?.setItem(ADMIN_HINT_KEY, '1');
-          } catch {
-            // Ignore storage errors
-          }
+          writeAdminHint(true);
           setIsAdminLoggedIn(true);
-        } else {
-          try {
-            window.localStorage?.removeItem(ADMIN_HINT_KEY);
-          } catch {
-            // Ignore storage errors
-          }
+        } else if (res.status === 401 || res.status === 403) {
+          clearAdminToken();
+          writeAdminHint(false);
           setIsAdminLoggedIn(false);
           setIsEditMode(false);
           setIsHtmlEditMode(false);
         }
       } catch {
-        if (active) {
-          setIsAdminLoggedIn(false);
-          setIsEditMode(false);
-          setIsHtmlEditMode(false);
-        }
+        // Nunca desloga automaticamente por falha temporária de rede ou do servidor
       }
     };
 
-    void checkAuth();
+    const shouldVerifyImmediately =
+      route.startsWith('/gestor') ||
+      Boolean(getAdminToken()) ||
+      readAdminHint() ||
+      (typeof window !== 'undefined' &&
+        (window.location.search.includes('visual_editor=1') ||
+          window.location.search.includes('html_editor=1')));
+
+    if (shouldVerifyImmediately) {
+      void verifyAdminSession();
+    }
+
+    return () => {
+      active = false;
+      unsubscribeIdToken?.();
+    };
+  }, [route]);
+
+  // Verifica sessão do painel (/box e /relatorio) via cookie HttpOnly de forma não destrutiva
+  useEffect(() => {
+    const normalized = route.replace(/\/+$/, '');
+    const isPanelRoute = normalized === '/box' || normalized === '/relatorio';
+    if (!isPanelRoute && !hasPanelUnlockedHint()) return;
+
+    let active = true;
+    void fetchPanelStatus()
+      .then((status) => {
+        if (!active) return;
+        setPanelUnlocked(status.unlocked);
+      })
+      .catch(() => {
+        // Mantém estado atual em caso de falha temporária de conexão
+      });
+
     return () => {
       active = false;
     };
@@ -425,8 +478,22 @@ export default function App() {
   }, []);
 
   const handlePanelAuthExpired = useCallback(() => {
-    clearPanelToken();
-    setPanelUnlocked(false);
+    void fetchPanelStatus()
+      .then((status) => {
+        if (!status.unlocked) {
+          clearPanelToken();
+          setPanelUnlocked(false);
+        }
+      })
+      .catch(() => {
+        // Não bloqueia a tela se foi erro momentâneo de rede
+      });
+  }, []);
+
+  const handlePanelLogout = useCallback(() => {
+    void logoutPanelSession().finally(() => {
+      setPanelUnlocked(false);
+    });
   }, []);
 
   return (
@@ -472,6 +539,7 @@ export default function App() {
                 isAdminLoggedIn={isAdminLoggedIn}
                 onNavigate={navigate}
                 onPanelAuthExpired={handlePanelAuthExpired}
+                onLogoutPanel={handlePanelLogout}
               />
             ) : (
               <PanelLockScreen
@@ -499,7 +567,9 @@ export default function App() {
             {panelUnlocked ? (
               <BoxPage
                 logoUrl={panelLogoUrl}
+                onNavigate={navigate}
                 onPanelAuthExpired={handlePanelAuthExpired}
+                onLogoutPanel={handlePanelLogout}
               />
             ) : (
               <PanelLockScreen

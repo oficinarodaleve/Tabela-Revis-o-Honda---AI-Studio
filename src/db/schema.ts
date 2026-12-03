@@ -6,6 +6,7 @@ import {
   serial,
   text,
   timestamp,
+  uniqueIndex,
 } from 'drizzle-orm/pg-core';
 
 export const users = pgTable('users', {
@@ -55,6 +56,8 @@ export const parts = pgTable('parts', {
   mode: text('mode').notNull().default('auto'),
   isOptional: integer('is_optional').notNull().default(0),
   microworkPrice: doublePrecision('microwork_price'),
+  manualFallbackPrice: doublePrecision('manual_fallback_price'),
+  manualFallbackUpdatedAt: text('manual_fallback_updated_at'),
   syncStatus: text('sync_status').notNull().default('Manual'),
   updatedAt: text('updated_at').notNull(),
 });
@@ -78,6 +81,19 @@ export const revisionParts = pgTable('revision_parts', {
     .references(() => parts.code, { onDelete: 'cascade' }),
   quantity: doublePrecision('quantity').notNull().default(1),
 });
+
+export const revisionTmo = pgTable(
+  'revision_tmo',
+  {
+    id: serial('id').primaryKey(),
+    modelId: integer('model_id')
+      .notNull()
+      .references(() => models.id, { onDelete: 'cascade' }),
+    revisionNumber: integer('revision_number').notNull(),
+    tmoHours: doublePrecision('tmo_hours').notNull(),
+  },
+  (table) => [uniqueIndex('revision_tmo_model_rev_uidx').on(table.modelId, table.revisionNumber)]
+);
 
 export const faqs = pgTable('faqs', {
   id: serial('id').primaryKey(),
@@ -119,6 +135,7 @@ export const uploadedFiles = pgTable('uploaded_files', {
 
 export const modelsRelations = relations(models, ({ many }) => ({
   revisionParts: many(revisionParts),
+  revisionTmo: many(revisionTmo),
 }));
 
 export const partsRelations = relations(parts, ({ many }) => ({
@@ -133,5 +150,12 @@ export const revisionPartsRelations = relations(revisionParts, ({ one }) => ({
   part: one(parts, {
     fields: [revisionParts.partCode],
     references: [parts.code],
+  }),
+}));
+
+export const revisionTmoRelations = relations(revisionTmo, ({ one }) => ({
+  model: one(models, {
+    fields: [revisionTmo.modelId],
+    references: [models.id],
   }),
 }));

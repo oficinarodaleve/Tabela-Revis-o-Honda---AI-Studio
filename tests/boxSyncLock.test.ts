@@ -613,7 +613,7 @@ test('11) Extração de obterapontamentos/{id}/3: múltiplos técnicos, TMOServi
     Id: 61427,
     Numero: 214373,
     OSSituacaoTexto: 'ABERTA',
-    DataPrevisaoEntrega: '2026-12-03T17:30:00',
+    DataPrevisaoEntrega: '2099-12-03T17:30:00',
     IdPessoaConsultorAbertura: 95,
     SolicitacaoCliente: 'Revisão geral',
     ApontamentosDetalhes: normalizedPayload,
@@ -643,4 +643,463 @@ test('11) Extração de obterapontamentos/{id}/3: múltiplos técnicos, TMOServi
   assert.equal(matchesTecnicoFilter(mapped[0].tecnico, 'CLEITON'), true);
   assert.equal(matchesTecnicoFilter(mapped[0].tecnico, 'WALLAS'), false);
 });
+
+test('12) TMO por revisão: normalização, formatação, computeModelRevision e mensagem WhatsApp', async () => {
+  const { computeModelRevision, formatTmoHours, normalizeTmoHours } = await import(
+    '../src/utils/pricing.ts'
+  );
+  const { buildWhatsAppScheduleMessage } = await import('../src/utils/whatsappSchedule.ts');
+
+  assert.equal(normalizeTmoHours('1,35'), 1.35);
+  assert.equal(normalizeTmoHours(2.5), 2.5);
+  assert.equal(normalizeTmoHours(''), null);
+  assert.equal(normalizeTmoHours(-1), null);
+  assert.equal(formatTmoHours(1.35), '1,35 h');
+  assert.equal(formatTmoHours(2), '2,0 h');
+  assert.equal(formatTmoHours(0), '0,0 h');
+
+  const partsMap = {
+    '90401KRMR20': {
+      code: '90401KRMR20',
+      description: 'ARRUELA DRENO 12MM',
+      unit: 'UN',
+      default_qty: 1,
+      price: 5.5,
+      mode: 'manual' as const,
+      is_optional: false,
+      microwork_price: null,
+      sync_status: 'Manual',
+      updated_at: '2026-12-02T00:00:00Z',
+    },
+  };
+  const revisionParts = [
+    {
+      id: 1,
+      model_id: 10,
+      revision_number: 3,
+      part_code: '90401KRMR20',
+      quantity: 1,
+    },
+  ];
+  const summary = computeModelRevision(10, 3, revisionParts, partsMap, 120, {
+    tmoHours: 1.35,
+  });
+
+  assert.equal(summary.tmoHours, 1.35);
+  assert.equal(summary.partsTotalWithOptionals, 5.5);
+  assert.equal(summary.laborCost, 120);
+  assert.equal(summary.totalWithOptionals, 125.5);
+
+  const msg = buildWhatsAppScheduleMessage({
+    model: {
+      id: 10,
+      name: 'CG 160 Titan',
+      segment_slug: 'street',
+      image_url: '',
+      labor_price: 120,
+      hidden: false,
+      sort_order: 1,
+    },
+    revisionNumber: 3,
+    revisionLabel: '3ª Revisão',
+    revisionSubtitle: '12.000 km ou 12 meses',
+    summary,
+    includeOptionals: true,
+    includeDownloadedImageNote: false,
+  });
+
+  assert.match(msg, /TMO previsto \(tempo de serviço\):\* 1,35 h/);
+  assert.match(msg, /CG 160 TITAN/);
+});
+
+test('13) Catálogo Honda Abril/2026: peças oficiais por revisão (1ª à 7ª), TMO padrão dos 14 modelos e 6 templates futuros', async () => {
+  const {
+    INITIAL_PARTS,
+    UPCOMING_APRIL_2026_MODEL_TEMPLATES,
+    getDefaultTmoByModelName,
+    getOfficialRevisionPartsByModelName,
+    normalizeCanonicalPartCode,
+  } = await import('../src/server/seedData.ts');
+
+  assert.equal(normalizeCanonicalPartCode('90401-KRM-R20'), '90401KRMR20');
+  assert.ok(INITIAL_PARTS.length >= 60);
+
+  const expectedModels = [
+    'POP 110i',
+    'BIZ 125',
+    'ELITE 125',
+    'PCX 160',
+    'ADV 160',
+    'CG 160',
+    'NXR Bros 160',
+    'XRE 190',
+    'CB 300F Twister',
+    'Sahara 300',
+    'XR 300L Tornado',
+    'CB 500X',
+    'CB Hornet 500',
+    'NX 500',
+  ];
+
+  for (const name of expectedModels) {
+    const tmo = getDefaultTmoByModelName(name);
+    assert.ok(tmo, `TMO padrão deve existir para ${name}`);
+    assert.equal(tmo!.length, 7);
+    let totalModelParts = 0;
+    for (let rev = 1; rev <= 7; rev++) {
+      assert.ok(
+        typeof tmo![rev - 1] === 'number' && tmo![rev - 1] > 0,
+        `TMO inválido em ${name} rev ${rev}`
+      );
+      const revParts = getOfficialRevisionPartsByModelName(name, rev);
+      totalModelParts += revParts.length;
+      if (!['CB 500X', 'CB Hornet 500', 'NX 500'].includes(name) || ![2, 6].includes(rev)) {
+        assert.ok(revParts.length > 0, `Peças oficiais devem existir para ${name} rev ${rev}`);
+      }
+    }
+    assert.ok(totalModelParts > 0, `Total de peças oficiais deve ser > 0 para ${name}`);
+  }
+
+  // Confere exemplo específico: POP 110i na 1ª e 2ª revisão
+  const popRev1 = getOfficialRevisionPartsByModelName('POP 110i (2025~2026)', 1);
+  const popRev2 = getOfficialRevisionPartsByModelName('POP 110i (2025~2026)', 2);
+  assert.ok(popRev1.some((p) => normalizeCanonicalPartCode(p.part_code) === '90401KRMR20'));
+  assert.ok(popRev2.some((p) => normalizeCanonicalPartCode(p.part_code) === '12365K1MT00'));
+
+  // Confere os 6 templates futuros do Manual Abril/2026
+  assert.equal(UPCOMING_APRIL_2026_MODEL_TEMPLATES.length, 6);
+  for (const tpl of UPCOMING_APRIL_2026_MODEL_TEMPLATES) {
+    assert.ok(tpl.name.length > 0);
+    assert.ok(Array.isArray(tpl.tmo_by_revision) && tpl.tmo_by_revision.length === 7);
+  }
+});
+
+test('14) Fila global MicroWork executa estritamente 1 requisição por vez e respeita intervalo mínimo', async () => {
+  const {
+    MICROWORK_MIN_GAP_MS,
+    enqueueMicroWorkSessionCall,
+  } = await import('../src/server/microwork.ts');
+
+  assert.ok(MICROWORK_MIN_GAP_MS >= 300 && MICROWORK_MIN_GAP_MS <= 500);
+
+  let active = 0;
+  let maxActive = 0;
+  const timestamps: number[] = [];
+
+  await Promise.all(
+    [0, 1, 2].map((idx) =>
+      enqueueMicroWorkSessionCall(
+        async () => {
+          active += 1;
+          maxActive = Math.max(maxActive, active);
+          timestamps.push(Date.now());
+          await new Promise((r) => setTimeout(r, 15));
+          active -= 1;
+          return idx;
+        },
+        { minGapMs: 80 }
+      )
+    )
+  );
+
+  assert.equal(maxActive, 1);
+  assert.equal(timestamps.length, 3);
+  assert.ok(timestamps[1] - timestamps[0] >= 75);
+  assert.ok(timestamps[2] - timestamps[1] >= 75);
+});
+
+test('15) Backoff exponencial em HTTP 409 (2s/4s/8s) e captura automática de X-New-Token', async () => {
+  const {
+    MICROWORK_409_BACKOFF_DELAYS_MS,
+    executeQueuedMicroWorkRequest,
+    getEffectiveMicroWorkToken,
+  } = await import('../src/server/microwork.ts');
+
+  assert.deepEqual([...MICROWORK_409_BACKOFF_DELAYS_MS], [2000, 4000, 8000]);
+
+  let callCount = 0;
+  const seenAuthHeaders: string[] = [];
+
+  const res = await executeQueuedMicroWorkRequest({
+    url: 'https://microworkcloud.com.br/api/mercadoria/teste',
+    method: 'GET',
+    minGapMs: 0,
+    backoffDelaysMs: [5, 10, 15],
+    baseToken: 'token-inicial-abc',
+    buildHeaders: (effectiveToken) => ({
+      Authorization: `Bearer ${effectiveToken || 'token-inicial-abc'}`,
+    }),
+    fetchImpl: (async (_input: RequestInfo | URL, init?: RequestInit) => {
+      callCount += 1;
+      const headers = (init?.headers || {}) as Record<string, string>;
+      seenAuthHeaders.push(headers.Authorization || '');
+
+      if (callCount <= 2) {
+        return new Response('Token locked due to concurrent access', {
+          status: 409,
+          headers: callCount === 2 ? { 'X-New-Token': 'Bearer token-renovado-xyz' } : {},
+        });
+      }
+      return new Response(JSON.stringify({ ok: true }), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      });
+    }) as typeof fetch,
+  });
+
+  assert.equal(callCount, 3);
+  assert.equal(res.attempts, 3);
+  assert.equal(res.resp.status, 200);
+  assert.equal(seenAuthHeaders[2], 'Bearer token-renovado-xyz');
+  assert.equal(getEffectiveMicroWorkToken(), 'token-renovado-xyz');
+
+  // Garante também limite máximo de 3 retries (4 tentativas totais) quando 409 persiste
+  let exhaustedCalls = 0;
+  const exhausted = await executeQueuedMicroWorkRequest({
+    url: 'https://microworkcloud.com.br/api/mercadoria/teste-409',
+    method: 'GET',
+    minGapMs: 0,
+    backoffDelaysMs: [5, 5, 5],
+    buildHeaders: () => ({ Authorization: 'Bearer token-renovado-xyz' }),
+    fetchImpl: (async () => {
+      exhaustedCalls += 1;
+      return new Response('locked', { status: 409 });
+    }) as typeof fetch,
+  });
+  assert.equal(exhaustedCalls, 4);
+  assert.equal(exhausted.attempts, 4);
+  assert.equal(exhausted.resp.status, 409);
+});
+
+test('16) Normalização de códigos de peças (com/sem hífen) e extração de ValorBaseVenda da empresa 3', async () => {
+  const {
+    extractValorBaseVendaForCompany,
+    findExactMercadoriaMatch,
+    normalizePartCodeForMatch,
+  } = await import('../src/server/microwork.ts');
+
+  assert.equal(normalizePartCodeForMatch('12365-K1M-T00'), '12365K1MT00');
+  assert.equal(normalizePartCodeForMatch(' 90401-krm-r20 '), '90401KRMR20');
+
+  const items = [
+    { IdMercadoriaBase: 4412, Codigo: '12365K1MT00', Descricao: 'GUARNIÇÃO TAMPA VÁLVULA' },
+    { IdMercadoriaBase: 4413, CodigoOriginal: '90401-KRM-R20', Descricao: 'ARRUELA DRENO 12MM' },
+  ];
+
+  const matchWithHyphens = findExactMercadoriaMatch(items, '12365-K1M-T00');
+  assert.ok(matchWithHyphens);
+  assert.equal(matchWithHyphens!.idMercadoriaBase, '4412');
+
+  const matchWithoutHyphens = findExactMercadoriaMatch(items, '90401KRMR20');
+  assert.ok(matchWithoutHyphens);
+  assert.equal(matchWithoutHyphens!.idMercadoriaBase, '4413');
+
+  const saldoPayload = [
+    { IdEmpresa: 1, ValorBaseVenda: 99.9 },
+    { IdEmpresa: 3, ValorBaseVenda: '42,75' },
+  ];
+  const company3 = extractValorBaseVendaForCompany(saldoPayload, '3');
+  assert.equal(company3.companyMatched, true);
+  assert.equal(company3.salePrice, 42.75);
+});
+
+test('17) Rota /relatorio valida URL antes de chamar MicroWork e consulta exclusivamente MICROWORK_RELATORIO_API_URL', async () => {
+  const { fetchMicroWorkRelatorio } = await import('../src/server/relatorio.ts');
+
+  const prevUrl = process.env.MICROWORK_RELATORIO_API_URL;
+  const prevSchema = process.env.MICROWORK_SCHEMA;
+  const prevToken = process.env.MICROWORK_TOKEN;
+  const prevCookie = process.env.MICROWORK_COOKIE;
+  const origFetch = globalThis.fetch;
+
+  try {
+    process.env.MICROWORK_SCHEMA = 'org000485';
+    process.env.MICROWORK_TOKEN = 'test-token-relatorio';
+    process.env.MICROWORK_COOKIE = 'session=ok';
+
+    // 1. URL inválida ou local bloqueada não dispara chamadas HTTP e retorna 400
+    let calledUrls: string[] = [];
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      calledUrls.push(String(input));
+      return new Response('{}', { status: 200 });
+    }) as typeof fetch;
+
+    process.env.MICROWORK_RELATORIO_API_URL = 'http://127.0.0.1:9000/interno';
+    const blockedRes = await fetchMicroWorkRelatorio({
+      mes: '2026-12',
+      dataInicial: '2026-12-01',
+      dataFinal: '2026-12-02',
+    });
+    assert.equal(blockedRes.ok, false);
+    assert.equal(blockedRes.status, 400);
+    assert.equal(calledUrls.length, 0);
+
+    // 2. URL dedicada válida chama SOMENTE o endpoint de relatório (sem ObterMultiSelect / pesquisarpessoas)
+    calledUrls = [];
+    const targetEndpoint = 'https://microworkcloud.com.br/api/relatorio/oficina/consolidado';
+    process.env.MICROWORK_RELATORIO_API_URL = targetEndpoint;
+
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      calledUrls.push(String(input));
+      return new Response(
+        JSON.stringify({
+          summary: {
+            vendasGerais: 1500,
+            vendasMaoDeObra: 600,
+            vendasMercadorias: 900,
+            passagens: 5,
+            revisoes: 450,
+          },
+          mixMercadorias: [{ key: 'pecas', valor: 900, unidades: 10 }],
+        }),
+        {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        }
+      );
+    }) as typeof fetch;
+
+    const okRes = await fetchMicroWorkRelatorio({
+      mes: '2026-12',
+      dataInicial: '2026-12-01',
+      dataFinal: '2026-12-03',
+    });
+    assert.equal(okRes.ok, true);
+    assert.equal(okRes.status, 200);
+    assert.deepEqual(calledUrls, [targetEndpoint]);
+    assert.equal(okRes.data?.summary.vendasGerais, 1500);
+    assert.equal(okRes.data?.summary.passagens, 5);
+  } finally {
+    globalThis.fetch = origFetch;
+    if (prevUrl !== undefined) process.env.MICROWORK_RELATORIO_API_URL = prevUrl;
+    else delete process.env.MICROWORK_RELATORIO_API_URL;
+    if (prevSchema !== undefined) process.env.MICROWORK_SCHEMA = prevSchema;
+    else delete process.env.MICROWORK_SCHEMA;
+    if (prevToken !== undefined) process.env.MICROWORK_TOKEN = prevToken;
+    else delete process.env.MICROWORK_TOKEN;
+    if (prevCookie !== undefined) process.env.MICROWORK_COOKIE = prevCookie;
+    else delete process.env.MICROWORK_COOKIE;
+  }
+});
+
+test('18) Preço de contingência: resolveContingencyFallbackUpdate preserva/ativa valor salvo sem zerar em falhas do MicroWork', async () => {
+  const { resolveContingencyFallbackUpdate } = await import('../src/server/microwork.ts');
+  const nowIso = '2026-12-03T12:00:00.000Z';
+
+  // 1. Usa manualFallbackPrice salvo quando ERP falha (401/403/sem resposta)
+  const withStoredFallback = resolveContingencyFallbackUpdate(
+    {
+      code: '90401KRMR20',
+      price: 12.5,
+      mode: 'auto',
+      manualFallbackPrice: 14.9,
+      manualFallbackUpdatedAt: '2026-12-01T10:00:00.000Z',
+    },
+    'Falha HTTP 401 no MicroWork',
+    nowIso
+  );
+  assert.equal(withStoredFallback.usedContingency, true);
+  assert.equal(withStoredFallback.price, 14.9);
+  assert.equal(withStoredFallback.manualFallbackPrice, 14.9);
+  assert.equal(withStoredFallback.manualFallbackUpdatedAt, '2026-12-01T10:00:00.000Z');
+  assert.match(withStoredFallback.syncStatus, /Contingência \(último preço salvo\)/);
+
+  // 2. Faz backfill automático a partir de price positivo se manualFallbackPrice ainda for nulo
+  const withBackfilledCurrent = resolveContingencyFallbackUpdate(
+    {
+      code: '12365K1MT00',
+      price: 29.9,
+      mode: 'auto',
+      manualFallbackPrice: null,
+      updatedAt: '2026-12-02T09:00:00.000Z',
+    },
+    'Preço não informado para empresa 3',
+    nowIso
+  );
+  assert.equal(withBackfilledCurrent.usedContingency, true);
+  assert.equal(withBackfilledCurrent.price, 29.9);
+  assert.equal(withBackfilledCurrent.manualFallbackPrice, 29.9);
+  assert.equal(withBackfilledCurrent.manualFallbackUpdatedAt, '2026-12-02T09:00:00.000Z');
+
+  // 3. Sem fallback nem preço positivo, não gera NaN
+  const withoutFallback = resolveContingencyFallbackUpdate(
+    {
+      code: 'SEM_PRECO',
+      price: 0,
+      mode: 'auto',
+      manualFallbackPrice: null,
+    },
+    'Item não localizado',
+    nowIso
+  );
+  assert.equal(withoutFallback.usedContingency, false);
+  assert.equal(withoutFallback.price, 0);
+  assert.equal(withoutFallback.manualFallbackPrice, null);
+  assert.match(withoutFallback.syncStatus, /sem preço de contingência/);
+});
+
+test('19) Opção e filtro Garantia no BOX: reconhecimento por tipo/solicitação e presença garantida nas opções', async () => {
+  const { getBoxTipoFilterOptions, isGarantiaOrder, matchesTipoFilter } = await import(
+    '../src/utils/boxNormalize.ts'
+  );
+
+  const garantiaPorTipo = { tipo: 'Garantia Honda', solicitacao: 'Troca de retentor' };
+  const garantiaPorSolicitacao = { tipo: '—', solicitacao: 'Atendimento em garantia de fábrica' };
+  const revisaoComum = { tipo: 'Revisão', solicitacao: 'Revisão 6.000 km' };
+
+  assert.equal(isGarantiaOrder(garantiaPorTipo), true);
+  assert.equal(isGarantiaOrder(garantiaPorSolicitacao), true);
+  assert.equal(isGarantiaOrder(revisaoComum), false);
+
+  // Mesmo quando não há O.S. de Garantia no dia, a opção Garantia deve aparecer com contagem 0
+  const emptyOptions = getBoxTipoFilterOptions([revisaoComum]);
+  assert.equal(emptyOptions[0].value, 'GARANTIA');
+  assert.equal(emptyOptions[0].label, 'Garantia');
+  assert.equal(emptyOptions[0].count, 0);
+
+  const mixedOptions = getBoxTipoFilterOptions([
+    garantiaPorTipo,
+    garantiaPorSolicitacao,
+    revisaoComum,
+  ]);
+  assert.equal(mixedOptions[0].value, 'GARANTIA');
+  assert.equal(mixedOptions[0].count, 2);
+  assert.ok(mixedOptions.some((opt) => opt.label === 'Revisão' && opt.count === 1));
+
+  assert.equal(matchesTipoFilter(garantiaPorTipo, 'GARANTIA'), true);
+  assert.equal(matchesTipoFilter(garantiaPorSolicitacao, 'GARANTIA'), true);
+  assert.equal(matchesTipoFilter(revisaoComum, 'GARANTIA'), false);
+  assert.equal(matchesTipoFilter(revisaoComum, 'TODOS'), true);
+  assert.equal(matchesTipoFilter(revisaoComum, 'TIPO:revisao'), true);
+});
+
+test('20) Enquadramento da imagem do hero: normalizeHeroImagePosition e persistência em mergeWithDefaultVisualConfig', async () => {
+  const {
+    DEFAULT_HERO_IMAGE_POSITION,
+    mergeWithDefaultVisualConfig,
+    normalizeHeroImagePosition,
+  } = await import('../src/utils/visualBuilder.ts');
+
+  assert.deepEqual(normalizeHeroImagePosition(undefined), DEFAULT_HERO_IMAGE_POSITION);
+  assert.deepEqual(normalizeHeroImagePosition({ x: -15, y: 140, zoom: 250 }), {
+    x: 0,
+    y: 100,
+    zoom: 160,
+  });
+  assert.deepEqual(normalizeHeroImagePosition({ x: 50, y: 50, zoom: 80 }), {
+    x: 50,
+    y: 50,
+    zoom: 100,
+  });
+
+  const merged = mergeWithDefaultVisualConfig(
+    { heroImagePosition: { x: 50, y: 38, zoom: 115 } },
+    [1, 2]
+  );
+  assert.deepEqual(merged.heroImagePosition, { x: 50, y: 38, zoom: 115 });
+});
+
+
+
+
 

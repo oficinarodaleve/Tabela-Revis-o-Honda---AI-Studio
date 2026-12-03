@@ -32,23 +32,69 @@ export const DEFAULT_MICROWORK_COMPANY_ID = '3';
 export const MICROWORK_TEST_PART_CODE = '90401';
 
 let runtimeMicroWorkTokenState: { token: string; sourceBase: string; updatedAt: number } | null = null;
+let lastPersistedRuntimeToken = '';
 
-export function captureMicroWorkNewToken(headers: Headers, sourceBase?: string): void {
-  const newToken = headers.get('x-new-token') || headers.get('X-New-Token');
-  const cleaned = normalizeBearerToken(newToken);
-  if (cleaned && cleaned.length > 10) {
+async function persistRuntimeMicroWorkTokenToDb(token: string): Promise<void> {
+  if (!token || token === lastPersistedRuntimeToken) return;
+  lastPersistedRuntimeToken = token;
+  try {
+    const existing = await getIntegrationRow('microwork');
+    if (existing) {
+      await db
+        .update(integrations)
+        .set({ secretValue: token })
+        .where(eq(integrations.key, 'microwork'));
+    }
+  } catch {
+    // Falha ao persistir token renovado não interrompe a sincronização
+  }
+}
+
+function extractRenewedTokenFromHeaders(headers: Headers): string {
+  const headerCandidates = [
+    'x-new-token',
+    'X-New-Token',
+    'x-refresh-token',
+    'x-access-token',
+    'new-token',
+  ];
+  for (const name of headerCandidates) {
+    const raw = headers.get(name);
+    if (raw && raw.trim()) {
+      const cleaned = normalizeBearerToken(raw);
+      if (cleaned && cleaned.length > 10) return cleaned;
+    }
+  }
+  return '';
+}
+
+export function captureMicroWorkNewToken(headers: Headers, sourceBase?: string): string {
+  const cleaned = extractRenewedTokenFromHeaders(headers);
+  if (cleaned) {
+    const resolvedBase =
+      sourceBase !== undefined
+        ? normalizeBearerToken(sourceBase)
+        : runtimeMicroWorkTokenState?.sourceBase ||
+          normalizeBearerToken(process.env.MICROWORK_TOKEN || '');
     runtimeMicroWorkTokenState = {
       token: cleaned,
-      sourceBase: sourceBase ?? runtimeMicroWorkTokenState?.sourceBase ?? '',
+      sourceBase: resolvedBase,
       updatedAt: Date.now(),
     };
+    void persistRuntimeMicroWorkTokenToDb(cleaned);
+    return cleaned;
   }
+  return '';
 }
 
 export function getEffectiveMicroWorkToken(dbToken?: string | null): string {
   const baseToken = normalizeBearerToken(process.env.MICROWORK_TOKEN || dbToken || '');
   if (runtimeMicroWorkTokenState?.token) {
-    if (!baseToken || runtimeMicroWorkTokenState.sourceBase === baseToken) {
+    if (
+      !baseToken ||
+      !runtimeMicroWorkTokenState.sourceBase ||
+      runtimeMicroWorkTokenState.sourceBase === baseToken
+    ) {
       return runtimeMicroWorkTokenState.token;
     }
     runtimeMicroWorkTokenState = null;
@@ -56,16 +102,139 @@ export function getEffectiveMicroWorkToken(dbToken?: string | null): string {
   return baseToken;
 }
 
+export async function attemptMicroWorkAuthRecovery(ctx: {
+  baseUrl: string;
+  schema: string;
+  failedToken: string;
+  dbSecretValue?: string | null;
+  cookie: string;
+  baseToken: string;
+}): Promise<{ recovered: boolean; token: string; useCookieOnly: boolean }> {
+  // 1. Verifica se X-New-Token já foi capturado nesta resposta ou em chamada paralela
+  const currentEffective = getEffectiveMicroWorkToken(ctx.dbSecretValue);
+  if (currentEffective && currentEffective !== ctx.failedToken) {
+    return { recovered: true, token: currentEffective, useCookieOnly: false };
+  }
+
+  // 2. Se houver credenciais de login servidor-para-servidor configuradas, tenta renovar sessão
+  const username = process.env.MICROWORK_USERNAME?.trim() || '';
+  const password = process.env.MICROWORK_PASSWORD?.trim() || '';
+  const loginUrlRaw = process.env.MICROWORK_AUTH_URL?.trim() || process.env.MICROWORK_LOGIN_URL?.trim() || '';
+
+  if (username && password) {
+    try {
+      let targetLoginUrl = `${normalizeMicroWorkBaseUrl(ctx.baseUrl)}/api/autenticacao/login`;
+      if (loginUrlRaw) {
+        const parsed = new URL(loginUrlRaw);
+        if (
+          (parsed.protocol === 'https:' || parsed.protocol === 'http:') &&
+          !isBlockedMicroWorkHost(parsed.hostname)
+        ) {
+          targetLoginUrl = parsed.toString();
+        }
+      }
+
+      const renewedToken = await enqueueMicroWorkSessionCall(async () => {
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), 6000);
+        try {
+          const r = await fetch(targetLoginUrl, {
+            method: 'POST',
+            headers: {
+              Accept: 'application/json, text/plain, */*',
+              'Content-Type': 'application/json; charset=UTF-8',
+              Origin: 'https://microworkcloud.com.br',
+              Referer: 'https://microworkcloud.com.br/cloud/',
+              'x-schema': normalizeMicroWorkSchema(ctx.schema),
+              ...(ctx.cookie ? { Cookie: ctx.cookie } : {}),
+            },
+            body: JSON.stringify({
+              Usuario: username,
+              Senha: password,
+              usuario: username,
+              senha: password,
+            }),
+            signal: controller.signal,
+          });
+          const headerToken = captureMicroWorkNewToken(r.headers, ctx.baseToken);
+          if (headerToken) return headerToken;
+          if (!r.ok) return '';
+          const bodyText = await r.text();
+          if (!bodyText.trim()) return '';
+          const parsed = JSON.parse(bodyText) as Record<string, unknown>;
+          const candidate =
+            parsed?.token ??
+            parsed?.Token ??
+            parsed?.access_token ??
+            parsed?.AccessToken ??
+            (parsed?.data && typeof parsed.data === 'object'
+              ? (parsed.data as Record<string, unknown>).token ??
+                (parsed.data as Record<string, unknown>).Token
+              : '');
+          const cleaned = normalizeBearerToken(typeof candidate === 'string' ? candidate : '');
+          if (cleaned && cleaned.length > 10) {
+            runtimeMicroWorkTokenState = {
+              token: cleaned,
+              sourceBase: normalizeBearerToken(ctx.baseToken),
+              updatedAt: Date.now(),
+            };
+            void persistRuntimeMicroWorkTokenToDb(cleaned);
+            return cleaned;
+          }
+          return '';
+        } catch {
+          return '';
+        } finally {
+          clearTimeout(timer);
+        }
+      });
+
+      if (renewedToken && renewedToken !== ctx.failedToken) {
+        return { recovered: true, token: renewedToken, useCookieOnly: false };
+      }
+    } catch {
+      // Falha na tentativa de login segue para demais fallbacks
+    }
+  }
+
+  // 3. Verifica token alternativo salvo no banco caso o da env esteja desatualizado
+  const dbToken = normalizeBearerToken(ctx.dbSecretValue || '');
+  if (dbToken && dbToken !== ctx.failedToken) {
+    runtimeMicroWorkTokenState = {
+      token: dbToken,
+      sourceBase: normalizeBearerToken(ctx.baseToken),
+      updatedAt: Date.now(),
+    };
+    return { recovered: true, token: dbToken, useCookieOnly: false };
+  }
+
+  // 4. Se o cookie de sessão estiver presente e o Bearer enviado falhou, tenta 1 chamada apenas com Cookie
+  if (ctx.cookie && ctx.failedToken) {
+    return { recovered: true, token: '', useCookieOnly: true };
+  }
+
+  return { recovered: false, token: ctx.failedToken, useCookieOnly: false };
+}
+
 // Fila/mutex global de sessão MicroWork para impedir chamadas paralelas no mesmo token/cookie (HTTP 409)
 let microWorkSessionTail: Promise<void> = Promise.resolve();
 let lastMicroWorkCallEndedAt = 0;
-const MICROWORK_MIN_GAP_MS = 120;
+export const MICROWORK_MIN_GAP_MS = 350;
+export const MICROWORK_409_BACKOFF_DELAYS_MS = [2000, 4000, 8000] as const;
 
-export function enqueueMicroWorkSessionCall<T>(task: () => Promise<T>): Promise<T> {
+export function enqueueMicroWorkSessionCall<T>(
+  task: () => Promise<T>,
+  options?: { minGapMs?: number }
+): Promise<T> {
+  const gapMs =
+    typeof options?.minGapMs === 'number' && options.minGapMs >= 0
+      ? options.minGapMs
+      : MICROWORK_MIN_GAP_MS;
+
   const run = microWorkSessionTail.then(async () => {
     const elapsed = Date.now() - lastMicroWorkCallEndedAt;
-    if (elapsed < MICROWORK_MIN_GAP_MS) {
-      await new Promise((resolve) => setTimeout(resolve, MICROWORK_MIN_GAP_MS - elapsed));
+    if (lastMicroWorkCallEndedAt > 0 && elapsed < gapMs) {
+      await new Promise((resolve) => setTimeout(resolve, gapMs - elapsed));
     }
     try {
       return await task();
@@ -80,12 +249,149 @@ export function enqueueMicroWorkSessionCall<T>(task: () => Promise<T>): Promise<
   return run;
 }
 
+export async function executeQueuedMicroWorkRequest(params: {
+  url: string;
+  method?: 'GET' | 'POST';
+  buildHeaders: (effectiveToken: string) => Record<string, string>;
+  body?: string;
+  timeoutMs?: number;
+  dbSecretValue?: string | null;
+  baseToken?: string;
+  backoffDelaysMs?: readonly number[];
+  minGapMs?: number;
+  logContext?: string;
+  fetchImpl?: typeof fetch;
+}): Promise<{ resp: globalThis.Response; rawText: string; attempts: number }> {
+  const delays = params.backoffDelaysMs ?? MICROWORK_409_BACKOFF_DELAYS_MS;
+  const maxAttempts = delays.length + 1;
+  const timeoutMs = params.timeoutMs ?? 15000;
+  const method = params.method ?? 'GET';
+  const doFetch = params.fetchImpl ?? fetch;
+
+  let lastResp!: globalThis.Response;
+  let lastRawText = '';
+
+  for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+    const { resp, rawText } = await enqueueMicroWorkSessionCall(
+      async () => {
+        const effectiveToken = getEffectiveMicroWorkToken(params.dbSecretValue);
+        const headers = params.buildHeaders(effectiveToken);
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), timeoutMs);
+        try {
+          const r = await doFetch(params.url, {
+            method,
+            headers,
+            ...(params.body !== undefined ? { body: params.body } : {}),
+            signal: controller.signal,
+          });
+          captureMicroWorkNewToken(r.headers, params.baseToken);
+          const bodyText = await r.text();
+          return { resp: r, rawText: bodyText };
+        } finally {
+          clearTimeout(timer);
+        }
+      },
+      { minGapMs: params.minGapMs }
+    );
+
+    lastResp = resp;
+    lastRawText = rawText;
+
+    if (resp.status !== 409 || attempt >= delays.length) {
+      return { resp, rawText, attempts: attempt + 1 };
+    }
+
+    const waitMs = delays[attempt];
+    console.warn(
+      `[MICROWORK QUEUE] HTTP 409${params.logContext ? ` (${params.logContext})` : ''}; aguardando ${waitMs}ms antes da tentativa ${attempt + 2}/${maxAttempts}...`
+    );
+    await new Promise((resolve) => setTimeout(resolve, waitMs));
+  }
+
+  return { resp: lastResp, rawText: lastRawText, attempts: maxAttempts };
+}
+
+export interface SyncErrorDetail {
+  code: string;
+  detail: string;
+}
+
 export interface SyncResult {
   success: boolean;
   timestamp: string;
   updatedCount: number;
   preservedCount: number;
+  manualCount?: number;
+  contingencyCount?: number;
+  contingencyCodes?: string[];
+  updatedCodes?: string[];
+  notFoundCodes?: string[];
+  companyNotFoundCodes?: string[];
+  zeroOrNullCodes?: string[];
+  errorDetails?: SyncErrorDetail[];
   message: string;
+}
+
+export interface PartContingencyInput {
+  code: string;
+  price: number;
+  mode: string;
+  manualFallbackPrice?: number | null;
+  manualFallbackUpdatedAt?: string | null;
+  updatedAt?: string | null;
+}
+
+export function resolveContingencyFallbackUpdate(
+  part: PartContingencyInput,
+  reasonLabel: string,
+  nowIso: string
+): {
+  price: number;
+  manualFallbackPrice: number | null;
+  manualFallbackUpdatedAt: string | null;
+  syncStatus: string;
+  usedContingency: boolean;
+} {
+  const storedFallback =
+    part.manualFallbackPrice !== null &&
+    part.manualFallbackPrice !== undefined &&
+    Number.isFinite(Number(part.manualFallbackPrice)) &&
+    Number(part.manualFallbackPrice) > 0
+      ? Number(part.manualFallbackPrice)
+      : null;
+
+  const currentValidPrice =
+    Number.isFinite(Number(part.price)) && Number(part.price) > 0 ? Number(part.price) : null;
+
+  const effectiveFallback = storedFallback ?? currentValidPrice;
+  if (effectiveFallback !== null) {
+    const cleanReason = reasonLabel.trim();
+    return {
+      price: effectiveFallback,
+      manualFallbackPrice: effectiveFallback,
+      manualFallbackUpdatedAt:
+        part.manualFallbackUpdatedAt && part.manualFallbackUpdatedAt.trim()
+          ? part.manualFallbackUpdatedAt
+          : part.updatedAt && part.updatedAt.trim()
+            ? part.updatedAt
+            : nowIso,
+      syncStatus: cleanReason
+        ? `Contingência (último preço salvo) · ${cleanReason}`
+        : 'Contingência (último preço salvo)',
+      usedContingency: true,
+    };
+  }
+
+  return {
+    price: Number.isFinite(Number(part.price)) ? Number(part.price) : 0,
+    manualFallbackPrice: null,
+    manualFallbackUpdatedAt: part.manualFallbackUpdatedAt ?? null,
+    syncStatus: reasonLabel
+      ? `${reasonLabel} · sem preço de contingência`
+      : 'Sem preço de contingência',
+    usedContingency: false,
+  };
 }
 
 export interface MicroWorkConnectionTestResult {
@@ -216,11 +522,15 @@ export function buildMicroWorkHeaders(token: string, schema: string): Record<str
   return headers;
 }
 
-function normalizeCode(code: string): string {
+export function normalizePartCodeForMatch(code: string): string {
   return String(code || '')
-    .replace(/\s+/g, '')
     .trim()
-    .toUpperCase();
+    .toUpperCase()
+    .replace(/[\s\-._/]+/g, '');
+}
+
+function normalizeCode(code: string): string {
+  return normalizePartCodeForMatch(code);
 }
 
 function getPropertyCaseInsensitive(
@@ -284,19 +594,32 @@ interface HttpJsonResult {
 
 async function fetchMicroWorkJson(
   url: string,
-  headers: Record<string, string>,
-  timeoutMs = 10000
+  headersOrResolver: Record<string, string> | ((effectiveToken: string) => Record<string, string>),
+  timeoutMs = 12000,
+  options?: { dbSecretValue?: string | null; baseToken?: string; logContext?: string }
 ): Promise<HttpJsonResult> {
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  const buildHeaders =
+    typeof headersOrResolver === 'function'
+      ? headersOrResolver
+      : (effectiveToken: string) => {
+          const next = { ...headersOrResolver };
+          if (effectiveToken) {
+            next.Authorization = `Bearer ${effectiveToken}`;
+          }
+          return next;
+        };
+
   try {
-    const resp = await fetch(url, {
+    const { resp, rawText } = await executeQueuedMicroWorkRequest({
+      url,
       method: 'GET',
-      headers,
-      signal: controller.signal,
+      buildHeaders,
+      timeoutMs,
+      dbSecretValue: options?.dbSecretValue,
+      baseToken: options?.baseToken,
+      logContext: options?.logContext,
     });
-    captureMicroWorkNewToken(resp.headers);
-    const rawText = await resp.text();
+
     let parsed: unknown = undefined;
     let jsonValid = false;
     if (rawText.trim().length > 0) {
@@ -318,7 +641,9 @@ async function fetchMicroWorkJson(
           ? 'token expirado ou inválido'
           : resp.status === 403
             ? 'acesso negado para este schema/empresa'
-            : '';
+            : resp.status === 409
+              ? 'token bloqueado por acesso simultâneo após tentativas'
+              : '';
       const statusLabel = `HTTP ${resp.status}${
         authHint ? ` (${authHint})` : resp.statusText ? ` (${resp.statusText})` : ''
       }`;
@@ -361,8 +686,6 @@ async function fetchMicroWorkJson(
       networkError: true,
       errorMessage: msg,
     };
-  } finally {
-    clearTimeout(timer);
   }
 }
 
@@ -422,11 +745,12 @@ function parseMicroWorkNumber(val: unknown): number | null {
   return Number.isFinite(num) ? num : null;
 }
 
-function findExactMercadoriaMatch(
+export function findExactMercadoriaMatch(
   items: Record<string, unknown>[],
   partCode: string
-): { idMercadoriaBase: string } | null {
+): { idMercadoriaBase: string; matchedCode: string } | null {
   const targetTrimmed = partCode.trim().toUpperCase();
+  const targetCompact = partCode.replace(/\s+/g, '').trim().toUpperCase();
   const targetNormalized = normalizeCode(partCode);
 
   const readCode = (item: Record<string, unknown>): string => {
@@ -434,6 +758,8 @@ function findExactMercadoriaMatch(
       'CodigoMercadoria',
       'Codigo',
       'CodigoProduto',
+      'CodigoOriginal',
+      'Referencia',
     ]);
     return value == null ? '' : String(value);
   };
@@ -451,15 +777,22 @@ function findExactMercadoriaMatch(
 
   let matched = items.find((item) => readCode(item).trim().toUpperCase() === targetTrimmed);
   if (!matched) {
+    matched = items.find(
+      (item) => readCode(item).replace(/\s+/g, '').trim().toUpperCase() === targetCompact
+    );
+  }
+  if (!matched && targetNormalized) {
     matched = items.find((item) => normalizeCode(readCode(item)) === targetNormalized);
   }
   if (!matched) return null;
 
   const idMercadoriaBase = readIdBase(matched);
-  return idMercadoriaBase ? { idMercadoriaBase } : null;
+  return idMercadoriaBase
+    ? { idMercadoriaBase, matchedCode: readCode(matched).trim() || targetTrimmed }
+    : null;
 }
 
-function extractValorBaseVendaForCompany(
+export function extractValorBaseVendaForCompany(
   payload: unknown,
   companyId: string
 ): { salePrice: number | null; companyMatched: boolean } {
@@ -616,9 +949,13 @@ export async function syncMicroWorkPrices(manualTrigger = false): Promise<SyncRe
     frequency: 'weekly',
   });
 
-  const token = normalizeBearerToken(row?.secretValue || process.env.MICROWORK_TOKEN || '');
-  const schema = normalizeMicroWorkSchema(config.schema);
-  const companyId = normalizeMicroWorkCompanyId(config.company_id);
+  const baseToken = normalizeBearerToken(row?.secretValue || process.env.MICROWORK_TOKEN || '');
+  const token = getEffectiveMicroWorkToken(row?.secretValue);
+  const cookie = sanitizeMicroWorkCookie(process.env.MICROWORK_COOKIE);
+  const schema = normalizeMicroWorkSchema(process.env.MICROWORK_SCHEMA?.trim() || config.schema);
+  const companyId = normalizeMicroWorkCompanyId(
+    process.env.MICROWORK_COMPANY_ID?.trim() || config.company_id
+  );
 
   let baseUrl = DEFAULT_MICROWORK_BASE_URL;
   let urlErrorMsg = '';
@@ -629,13 +966,44 @@ export async function syncMicroWorkPrices(manualTrigger = false): Promise<SyncRe
   }
 
   const allParts = await db
-    .select({ code: parts.code, price: parts.price, mode: parts.mode })
+    .select({
+      code: parts.code,
+      price: parts.price,
+      mode: parts.mode,
+      manualFallbackPrice: parts.manualFallbackPrice,
+      manualFallbackUpdatedAt: parts.manualFallbackUpdatedAt,
+      updatedAt: parts.updatedAt,
+    })
     .from(parts);
 
-  const persistFailureState = async (message: string, statusLabel: string) => {
+  const persistFailureState = async (result: SyncResult, reasonLabel: string) => {
+    const contingencyCodes: string[] = [];
     await db.transaction(async (tx) => {
-      await tx.update(parts).set({ syncStatus: 'Manual (preservado)' }).where(eq(parts.mode, 'manual'));
-      await tx.update(parts).set({ syncStatus: statusLabel }).where(eq(parts.mode, 'auto'));
+      for (const part of allParts) {
+        if (part.mode === 'manual') {
+          await tx
+            .update(parts)
+            .set({ syncStatus: 'Manual (preservado)' })
+            .where(eq(parts.code, part.code));
+          continue;
+        }
+        const fallbackUpdate = resolveContingencyFallbackUpdate(part, reasonLabel, nowIso);
+        if (fallbackUpdate.usedContingency) {
+          contingencyCodes.push(part.code);
+        }
+        await tx
+          .update(parts)
+          .set({
+            price: fallbackUpdate.price,
+            manualFallbackPrice: fallbackUpdate.manualFallbackPrice,
+            manualFallbackUpdatedAt: fallbackUpdate.manualFallbackUpdatedAt,
+            syncStatus: fallbackUpdate.syncStatus,
+          })
+          .where(eq(parts.code, part.code));
+      }
+
+      result.contingencyCount = contingencyCodes.length;
+      result.contingencyCodes = contingencyCodes;
 
       const updatedConfig = {
         ...config,
@@ -643,7 +1011,7 @@ export async function syncMicroWorkPrices(manualTrigger = false): Promise<SyncRe
         schema,
         company_id: companyId,
         last_sync_at: nowIso,
-        last_sync_result: message,
+        last_sync_result: result.message,
       };
       await tx
         .update(integrations)
@@ -652,67 +1020,87 @@ export async function syncMicroWorkPrices(manualTrigger = false): Promise<SyncRe
     });
 
     await upsertSettingValue('last_price_sync', JSON.stringify({ timestamp: nowIso }));
+    await upsertSettingValue('last_price_sync_log', JSON.stringify(result));
   };
 
   if (urlErrorMsg) {
-    const message = `${urlErrorMsg} Últimos preços salvos mantidos com segurança.`;
-    await persistFailureState(message, 'URL inválida · mantido');
-    return {
+    const result: SyncResult = {
       success: false,
       timestamp: nowIso,
       updatedCount: 0,
       preservedCount: allParts.length,
-      message,
+      manualCount: allParts.filter((p) => p.mode === 'manual').length,
+      errorDetails: [{ code: 'CONFIG', detail: urlErrorMsg }],
+      message: `${urlErrorMsg} Preços de contingência mantidos com segurança.`,
     };
+    await persistFailureState(result, 'URL inválida');
+    return result;
   }
 
-  if (!token) {
+  if (!token && !cookie) {
     const message = manualTrigger
-      ? 'Token Bearer do MicroWork não configurado. Últimos preços salvos mantidos com segurança.'
-      : 'Rotina periódica executada: token MicroWork não configurado, últimos preços salvos mantidos.';
-    await persistFailureState(message, 'Token não configurado · mantido');
-    return {
+      ? 'Token Bearer do MicroWork não configurado. Preços manuais de contingência mantidos com segurança.'
+      : 'Rotina periódica executada: token MicroWork não configurado, preços de contingência mantidos.';
+    const result: SyncResult = {
       success: false,
       timestamp: nowIso,
       updatedCount: 0,
       preservedCount: allParts.length,
+      manualCount: allParts.filter((p) => p.mode === 'manual').length,
+      errorDetails: [{ code: 'TOKEN', detail: message }],
       message,
     };
+    await persistFailureState(result, 'Token não configurado');
+    return result;
   }
 
-  const headers = buildMicroWorkHeaders(token, schema);
+  const buildPriceSyncHeaders = (effectiveToken: string): Record<string, string> => {
+    const h = buildMicroWorkHeaders(effectiveToken, schema);
+    if (cookie) h.Cookie = cookie;
+    return h;
+  };
 
-  // Passo inicial de verificação rápida com a 1ª peça automática para detectar token expirado/inválido (HTTP 401/403) ou falha de URL
-  const firstAutoPart = allParts.find((p) => p.mode !== 'manual') || allParts[0];
-  if (firstAutoPart) {
-    const probeUrl = `${baseUrl}/api/mercadoria/obtermercadoriascomboboxsimples?texto=${encodeURIComponent(
-      firstAutoPart.code.trim()
-    )}&idEmpresa=${encodeURIComponent(companyId)}`;
-    const probe = await fetchMicroWorkJson(probeUrl, headers, 10000);
-    if (!probe.ok) {
-      const errDetail = probe.errorMessage || 'Falha na consulta ao MicroWork.';
-      const partLabel =
-        probe.status === 401
-          ? 'HTTP 401 (token expirado/inválido) · mantido'
-          : probe.status === 403
-            ? 'HTTP 403 (sem permissão) · mantido'
-            : `Erro ${probe.status ? `HTTP ${probe.status}` : 'de rede'} · mantido`;
-      const message = `Falha ao consultar MicroWork (${errDetail}). Últimos preços salvos mantidos.`;
-      await persistFailureState(message, partLabel);
-      return {
-        success: false,
-        timestamp: nowIso,
-        updatedCount: 0,
-        preservedCount: allParts.length,
-        message,
-      };
+  const fetchWithAuthRecovery = async (url: string, logContext: string): Promise<HttpJsonResult> => {
+    const tokenBefore = getEffectiveMicroWorkToken(row?.secretValue);
+    let res = await fetchMicroWorkJson(url, buildPriceSyncHeaders, 12000, {
+      dbSecretValue: row?.secretValue,
+      baseToken,
+      logContext,
+    });
+    if (!res.ok && (res.status === 401 || res.status === 403)) {
+      const recovery = await attemptMicroWorkAuthRecovery({
+        baseUrl,
+        schema,
+        failedToken: tokenBefore,
+        dbSecretValue: row?.secretValue,
+        cookie,
+        baseToken,
+      });
+      if (recovery.recovered) {
+        res = await fetchMicroWorkJson(
+          url,
+          (effectiveToken: string) => {
+            const h = buildMicroWorkHeaders(
+              recovery.useCookieOnly ? '' : effectiveToken || recovery.token,
+              schema
+            );
+            if (cookie) h.Cookie = cookie;
+            return h;
+          },
+          12000,
+          {
+            dbSecretValue: row?.secretValue,
+            baseToken,
+            logContext: `${logContext}-recovery`,
+          }
+        );
+      }
     }
-  }
+    return res;
+  };
 
-  const outcomes: PartLookupOutcome[] = new Array(allParts.length);
-  let nextIndex = 0;
+  const outcomes: PartLookupOutcome[] = [];
   let fatalAbort: { message: string; status?: number } | null = null;
-  const CONCURRENCY = 6;
 
   const lookupSinglePart = async (part: {
     code: string;
@@ -730,8 +1118,11 @@ export async function syncMicroWorkPrices(manualTrigger = false): Promise<SyncRe
       };
     }
 
-    const cleanPartCode = part.code.trim();
-    if (!cleanPartCode) {
+    const cleanTrimmed = part.code.trim().toUpperCase();
+    const compactCode = cleanTrimmed.replace(/\s+/g, '');
+    const canonicalCode = normalizePartCodeForMatch(part.code);
+
+    if (!cleanTrimmed && !canonicalCode) {
       return {
         code: part.code,
         mode: part.mode,
@@ -741,35 +1132,45 @@ export async function syncMicroWorkPrices(manualTrigger = false): Promise<SyncRe
       };
     }
 
-    // Passo 1: Descobrir IdMercadoriaBase em obtermercadoriascomboboxsimples
-    const step1Url = `${baseUrl}/api/mercadoria/obtermercadoriascomboboxsimples?texto=${encodeURIComponent(
-      cleanPartCode
-    )}&idEmpresa=${encodeURIComponent(companyId)}`;
-    const step1 = await fetchMicroWorkJson(step1Url, headers, 10000);
-    if (!step1.ok) {
-      if (step1.status === 401 || step1.status === 403) {
+    // Lista deduplicada de variantes de busca (código limpo e código canônico sem hífens/espaços)
+    const searchVariants = Array.from(
+      new Set([compactCode || cleanTrimmed, canonicalCode].filter(Boolean))
+    );
+
+    let match: { idMercadoriaBase: string; matchedCode: string } | null = null;
+
+    for (const queryVariant of searchVariants) {
+      const step1Url = `${baseUrl}/api/mercadoria/obtermercadoriascomboboxsimples?texto=${encodeURIComponent(
+        queryVariant
+      )}&idEmpresa=${encodeURIComponent(companyId)}`;
+      const step1 = await fetchWithAuthRecovery(step1Url, `peca:${queryVariant}`);
+      if (!step1.ok) {
+        if (step1.status === 401 || step1.status === 403) {
+          return {
+            code: part.code,
+            mode: part.mode,
+            currentPrice: part.price,
+            outcomeType: 'request_error',
+            salePrice: null,
+            fatalError: step1.errorMessage,
+            fatalStatus: step1.status,
+          };
+        }
         return {
           code: part.code,
           mode: part.mode,
           currentPrice: part.price,
           outcomeType: 'request_error',
           salePrice: null,
-          fatalError: step1.errorMessage,
-          fatalStatus: step1.status,
+          errorDetail: step1.errorMessage,
         };
       }
-      return {
-        code: part.code,
-        mode: part.mode,
-        currentPrice: part.price,
-        outcomeType: 'request_error',
-        salePrice: null,
-        errorDetail: step1.errorMessage,
-      };
+
+      const step1Items = unwrapArray(step1.data);
+      match = findExactMercadoriaMatch(step1Items, part.code);
+      if (match) break;
     }
 
-    const step1Items = unwrapArray(step1.data);
-    const match = findExactMercadoriaMatch(step1Items, cleanPartCode);
     if (!match) {
       return {
         code: part.code,
@@ -784,7 +1185,7 @@ export async function syncMicroWorkPrices(manualTrigger = false): Promise<SyncRe
     const step2Url = `${baseUrl}/api/mercadoria/consultagerencial/obtergridsaldo/${encodeURIComponent(
       match.idMercadoriaBase
     )}/${encodeURIComponent(companyId)}/true/true/true`;
-    const step2 = await fetchMicroWorkJson(step2Url, headers, 10000);
+    const step2 = await fetchWithAuthRecovery(step2Url, `saldo:${part.code}`);
     if (!step2.ok) {
       if (step2.status === 401 || step2.status === 403) {
         return {
@@ -837,52 +1238,60 @@ export async function syncMicroWorkPrices(manualTrigger = false): Promise<SyncRe
     };
   };
 
-  const worker = async () => {
-    while (true) {
-      if (fatalAbort) return;
-      const idx = nextIndex;
-      nextIndex += 1;
-      if (idx >= allParts.length) return;
-      const outcome = await lookupSinglePart(allParts[idx]);
-      outcomes[idx] = outcome;
-      if (outcome.fatalError && !fatalAbort) {
-        fatalAbort = { message: outcome.fatalError, status: outcome.fatalStatus };
-      }
+  // Execução estritamente sequencial (1 peça por vez na fila global) para evitar HTTP 409
+  for (const part of allParts) {
+    const outcome = await lookupSinglePart(part);
+    outcomes.push(outcome);
+    if (outcome.fatalError) {
+      fatalAbort = { message: outcome.fatalError, status: outcome.fatalStatus };
+      break;
     }
-  };
-
-  await Promise.all(
-    Array.from({ length: Math.min(CONCURRENCY, Math.max(1, allParts.length)) }, () => worker())
-  );
+  }
 
   if (fatalAbort) {
-    const errInfo = fatalAbort as { message: string; status?: number };
-    const statusLabel =
-      errInfo.status === 401
-        ? 'HTTP 401 (token expirado/inválido) · mantido'
-        : 'HTTP 403 (sem permissão) · mantido';
-    const message = `Falha de autenticação no MicroWork (${errInfo.message}). Últimos preços salvos mantidos.`;
-    await persistFailureState(message, statusLabel);
-    return {
+    const reasonLabel =
+      fatalAbort.status === 401
+        ? 'HTTP 401 (token expirado/inválido)'
+        : 'HTTP 403 (sem permissão)';
+    const message = `Falha de autenticação no MicroWork (${fatalAbort.message}). Preços manuais de contingência mantidos sem encerrar sua sessão.`;
+    const failResult: SyncResult = {
       success: false,
       timestamp: nowIso,
       updatedCount: 0,
       preservedCount: allParts.length,
+      manualCount: allParts.filter((p) => p.mode === 'manual').length,
+      errorDetails: [{ code: 'AUTH', detail: fatalAbort.message }],
       message,
     };
+    await persistFailureState(failResult, reasonLabel);
+    return failResult;
   }
 
   let updatedCount = 0;
   let preservedCount = 0;
   let manualCount = 0;
+  let contingencyCount = 0;
+  const contingencyCodes: string[] = [];
+  const updatedCodes: string[] = [];
   const notFoundCodes: string[] = [];
   const companyNotFoundCodes: string[] = [];
   const zeroOrNullCodes: string[] = [];
   const errorCodes: string[] = [];
+  const errorDetails: SyncErrorDetail[] = [];
+
+  const partByCode = new Map(allParts.map((p) => [p.code, p]));
 
   await db.transaction(async (tx) => {
     for (const outcome of outcomes) {
       if (!outcome) continue;
+      const partRecord = partByCode.get(outcome.code) || {
+        code: outcome.code,
+        price: outcome.currentPrice,
+        mode: outcome.mode,
+        manualFallbackPrice: null,
+        manualFallbackUpdatedAt: null,
+        updatedAt: nowIso,
+      };
 
       if (outcome.outcomeType === 'manual') {
         preservedCount += 1;
@@ -901,11 +1310,14 @@ export async function syncMicroWorkPrices(manualTrigger = false): Promise<SyncRe
         outcome.salePrice > 0
       ) {
         updatedCount += 1;
+        updatedCodes.push(outcome.code);
         await tx
           .update(parts)
           .set({
             price: outcome.salePrice,
             microworkPrice: outcome.salePrice,
+            manualFallbackPrice: outcome.salePrice,
+            manualFallbackUpdatedAt: nowIso,
             syncStatus: 'Atualizado MicroWork (ValorBaseVenda)',
             updatedAt: nowIso,
           })
@@ -920,61 +1332,94 @@ export async function syncMicroWorkPrices(manualTrigger = false): Promise<SyncRe
       }
 
       preservedCount += 1;
-      let syncLabel = 'Preservado';
+      let shortReason = 'Indisponível no ERP';
       if (outcome.outcomeType === 'not_found') {
         notFoundCodes.push(outcome.code);
-        syncLabel = 'Código não encontrado · mantido';
+        shortReason = 'Código não encontrado';
       } else if (outcome.outcomeType === 'company_not_found') {
         companyNotFoundCodes.push(outcome.code);
-        syncLabel = `Empresa ${companyId} sem registro · mantido`;
+        shortReason = `Empresa ${companyId} sem registro`;
       } else if (outcome.outcomeType === 'zero_or_null') {
         zeroOrNullCodes.push(outcome.code);
-        syncLabel = 'ValorBaseVenda nulo/zerado · mantido';
+        shortReason = 'ValorBaseVenda zerado';
       } else {
         errorCodes.push(outcome.code);
-        syncLabel = outcome.errorDetail
-          ? `Erro (${outcome.errorDetail.slice(0, 48)}) · mantido`
-          : 'Erro na consulta · mantido';
+        errorDetails.push({
+          code: outcome.code,
+          detail: outcome.errorDetail || 'Erro desconhecido na consulta ao MicroWork.',
+        });
+        shortReason = outcome.errorDetail
+          ? `Erro (${outcome.errorDetail.slice(0, 42)})`
+          : 'Erro na consulta';
+      }
+
+      // Aplica automaticamente o preço manual de contingência sem zerar preços válidos
+      const fallbackUpdate = resolveContingencyFallbackUpdate(partRecord, shortReason, nowIso);
+      if (fallbackUpdate.usedContingency) {
+        contingencyCount += 1;
+        contingencyCodes.push(outcome.code);
       }
 
       await tx
         .update(parts)
         .set({
-          microworkPrice: null,
-          syncStatus: syncLabel,
+          price: fallbackUpdate.price,
+          manualFallbackPrice: fallbackUpdate.manualFallbackPrice,
+          manualFallbackUpdatedAt: fallbackUpdate.manualFallbackUpdatedAt,
+          syncStatus: fallbackUpdate.syncStatus,
         })
         .where(eq(parts.code, outcome.code));
     }
   });
 
-  const formatSample = (codes: string[]) =>
-    codes.length <= 3 ? codes.join(', ') : `${codes.slice(0, 3).join(', ')}...`;
+  const formatList = (codes: string[]) => codes.join(', ');
 
   const reasons: string[] = [];
   if (manualCount > 0) reasons.push(`Manual: ${manualCount}`);
+  if (contingencyCount > 0) {
+    reasons.push(`Contingência ativa (${contingencyCount}): ${formatList(contingencyCodes)}`);
+  }
   if (notFoundCodes.length > 0) {
-    reasons.push(`Código não encontrado: ${notFoundCodes.length} (${formatSample(notFoundCodes)})`);
+    reasons.push(`Não encontradas no ERP (${notFoundCodes.length}): ${formatList(notFoundCodes)}`);
   }
   if (companyNotFoundCodes.length > 0) {
     reasons.push(
-      `Empresa ${companyId} ausente no grid: ${companyNotFoundCodes.length} (${formatSample(
+      `Empresa ${companyId} ausente no grid (${companyNotFoundCodes.length}): ${formatList(
         companyNotFoundCodes
-      )})`
+      )}`
     );
   }
   if (zeroOrNullCodes.length > 0) {
     reasons.push(
-      `ValorBaseVenda nulo/zerado: ${zeroOrNullCodes.length} (${formatSample(zeroOrNullCodes)})`
+      `ValorBaseVenda nulo/zerado (${zeroOrNullCodes.length}): ${formatList(zeroOrNullCodes)}`
     );
   }
   if (errorCodes.length > 0) {
-    reasons.push(`Erro na consulta: ${errorCodes.length} (${formatSample(errorCodes)})`);
+    reasons.push(`Erros de API (${errorCodes.length}): ${formatList(errorCodes)}`);
   }
 
-  const reasonSummary = reasons.length > 0 ? ` Motivos (preço mantido) — ${reasons.join('; ')}.` : '';
+  const reasonSummary = reasons.length > 0 ? ` Detalhes — ${reasons.join('; ')}.` : '';
   const allAutoErrored =
     updatedCount === 0 && errorCodes.length > 0 && errorCodes.length === allParts.length - manualCount;
   const message = `Sincronização concluída (${schema} · Empresa ${companyId}): ${updatedCount} atualizada(s), ${preservedCount} preservada(s).${reasonSummary}`;
+
+  const syncResult: SyncResult = {
+    success: !allAutoErrored,
+    timestamp: nowIso,
+    updatedCount,
+    preservedCount,
+    manualCount,
+    contingencyCount,
+    contingencyCodes,
+    updatedCodes,
+    notFoundCodes,
+    companyNotFoundCodes,
+    zeroOrNullCodes,
+    errorDetails,
+    message,
+  };
+
+  console.log(`[PRECOS SYNC] ${message}`);
 
   const updatedConfig = {
     ...config,
@@ -989,14 +1434,9 @@ export async function syncMicroWorkPrices(manualTrigger = false): Promise<SyncRe
     .set({ configJson: JSON.stringify(updatedConfig), updatedAt: nowIso })
     .where(eq(integrations.key, 'microwork'));
   await upsertSettingValue('last_price_sync', JSON.stringify({ timestamp: nowIso }));
+  await upsertSettingValue('last_price_sync_log', JSON.stringify(syncResult));
 
-  return {
-    success: !allAutoErrored,
-    timestamp: nowIso,
-    updatedCount,
-    preservedCount,
-    message,
-  };
+  return syncResult;
 }
 
 export function startWeeklySyncScheduler() {
@@ -1430,23 +1870,53 @@ export async function fetchMicroWorkBoxOsGrid(params?: {
     };
 
     try {
-      const { resp, rawText } = await enqueueMicroWorkSessionCall(async () => {
-        const controller = new AbortController();
-        const timer = setTimeout(() => controller.abort(), BOX_SYNC_HTTP_TIMEOUT_MS);
-        try {
-          const r = await fetch(targetUrl, {
-            method: 'POST',
-            headers,
-            body: JSON.stringify(requestBody),
-            signal: controller.signal,
-          });
-          captureMicroWorkNewToken(r.headers, baseToken);
-          const bodyText = await r.text();
-          return { resp: r, rawText: bodyText };
-        } finally {
-          clearTimeout(timer);
+      const callGridWithAuth = async (authToken: string, useCookieOnly: boolean) => {
+        const result = await executeQueuedMicroWorkRequest({
+          url: targetUrl,
+          method: 'POST',
+          timeoutMs: BOX_SYNC_HTTP_TIMEOUT_MS,
+          dbSecretValue: row?.secretValue,
+          baseToken,
+          logContext: 'box-grid',
+          body: JSON.stringify(requestBody),
+          buildHeaders: (effectiveToken) => {
+            const effective = useCookieOnly ? '' : effectiveToken || authToken;
+            const reqHeaders: Record<string, string> = {
+              Accept: 'application/json, text/plain, */*',
+              'Content-Type': 'application/json; charset=UTF-8',
+              Origin: 'https://microworkcloud.com.br',
+              Referer: 'https://microworkcloud.com.br/cloud/',
+              'x-schema': schema,
+            };
+            if (effective && !useCookieOnly) {
+              reqHeaders.Authorization = `Bearer ${effective}`;
+            }
+            if (cookie) {
+              reqHeaders.Cookie = cookie;
+            }
+            return reqHeaders;
+          },
+        });
+        return { resp: result.resp, rawText: result.rawText };
+      };
+
+      let { resp, rawText } = await callGridWithAuth(token, false);
+
+      if (resp.status === 401 || resp.status === 403) {
+        const recovery = await attemptMicroWorkAuthRecovery({
+          baseUrl,
+          schema,
+          failedToken: token,
+          dbSecretValue: row?.secretValue,
+          cookie,
+          baseToken,
+        });
+        if (recovery.recovered) {
+          const retried = await callGridWithAuth(recovery.token, recovery.useCookieOnly);
+          resp = retried.resp;
+          rawText = retried.rawText;
         }
-      });
+      }
 
       let parsed: unknown = undefined;
       let jsonValid = false;
@@ -1954,11 +2424,29 @@ async function fetchSingleOrderApontamentos(
   const endpointUrl = `${safeBaseUrl}/api/servico/os/apontamentos/obterapontamentos/${encodeURIComponent(
     idOS
   )}/${encodeURIComponent(String(ctx.companyIdNum))}`;
-  let retried409 = false;
 
-  while (true) {
-    const token = getEffectiveMicroWorkToken(ctx.dbSecretValue);
-    if (!token && !ctx.cookie) {
+  try {
+    const { resp, rawText } = await executeQueuedMicroWorkRequest({
+      url: endpointUrl,
+      method: 'GET',
+      timeoutMs: 8000,
+      dbSecretValue: ctx.dbSecretValue,
+      baseToken: ctx.baseToken,
+      logContext: `apontamentos:${idOS}`,
+      buildHeaders: (token) => {
+        const headers: Record<string, string> = {
+          Accept: 'application/json, text/plain, */*',
+          Origin: 'https://microworkcloud.com.br',
+          Referer: 'https://microworkcloud.com.br/cloud/',
+          'x-schema': normalizeMicroWorkSchema(ctx.schema),
+        };
+        if (token) headers.Authorization = `Bearer ${token}`;
+        if (ctx.cookie) headers.Cookie = ctx.cookie;
+        return headers;
+      },
+    });
+
+    if (resp.status === 401 || resp.status === 403) {
       return {
         apontamentos: null,
         authError: true,
@@ -1968,96 +2456,53 @@ async function fetchSingleOrderApontamentos(
       };
     }
 
-    const headers: Record<string, string> = {
-      Accept: 'application/json, text/plain, */*',
-      Origin: 'https://microworkcloud.com.br',
-      Referer: 'https://microworkcloud.com.br/cloud/',
-      'x-schema': normalizeMicroWorkSchema(ctx.schema),
-    };
-    if (token) headers.Authorization = `Bearer ${token}`;
-    if (ctx.cookie) headers.Cookie = ctx.cookie;
-
-    try {
-      const { resp, bodyText } = await enqueueMicroWorkSessionCall(async () => {
-        const controller = new AbortController();
-        const timer = setTimeout(() => controller.abort(), 5000);
-        try {
-          const r = await fetch(endpointUrl, {
-            method: 'GET',
-            headers,
-            signal: controller.signal,
-          });
-          captureMicroWorkNewToken(r.headers, ctx.baseToken);
-          const txt = await r.text();
-          return { resp: r, bodyText: txt };
-        } finally {
-          clearTimeout(timer);
-        }
-      });
-
-      if (resp.status === 401 || resp.status === 403) {
-        return {
-          apontamentos: null,
-          authError: true,
-          conflict: false,
-          methodUnavailable: false,
-          transientFailure: true,
-        };
-      }
-
-      if (resp.status === 409) {
-        if (!retried409) {
-          retried409 = true;
-          await new Promise((resolve) => setTimeout(resolve, 350));
-          continue;
-        }
-        return {
-          apontamentos: null,
-          authError: false,
-          conflict: true,
-          methodUnavailable: false,
-          transientFailure: true,
-        };
-      }
-
-      if (resp.status === 405) {
-        return {
-          apontamentos: null,
-          authError: false,
-          conflict: false,
-          methodUnavailable: true,
-          transientFailure: false,
-        };
-      }
-
-      if (resp.status === 404 || !resp.ok || !bodyText.trim()) {
-        return {
-          apontamentos: null,
-          authError: false,
-          conflict: false,
-          methodUnavailable: false,
-          transientFailure: resp.status !== 404,
-        };
-      }
-
-      const parsedPayload = JSON.parse(bodyText) as unknown;
-      const normalized = normalizeOsApontamentosPayload(parsedPayload);
+    if (resp.status === 409) {
       return {
-        apontamentos: normalized,
+        apontamentos: null,
+        authError: false,
+        conflict: true,
+        methodUnavailable: false,
+        transientFailure: true,
+      };
+    }
+
+    if (resp.status === 405) {
+      return {
+        apontamentos: null,
         authError: false,
         conflict: false,
-        methodUnavailable: false,
+        methodUnavailable: true,
         transientFailure: false,
       };
-    } catch {
+    }
+
+    if (resp.status === 404 || !resp.ok || !rawText.trim()) {
       return {
         apontamentos: null,
         authError: false,
         conflict: false,
         methodUnavailable: false,
-        transientFailure: true,
+        transientFailure: resp.status !== 404,
       };
     }
+
+    const parsedPayload = JSON.parse(rawText) as unknown;
+    const normalized = normalizeOsApontamentosPayload(parsedPayload);
+    return {
+      apontamentos: normalized,
+      authError: false,
+      conflict: false,
+      methodUnavailable: false,
+      transientFailure: false,
+    };
+  } catch {
+    return {
+      apontamentos: null,
+      authError: false,
+      conflict: false,
+      methodUnavailable: false,
+      transientFailure: true,
+    };
   }
 }
 
@@ -2092,8 +2537,7 @@ async function enrichBoxOrdersWithDetails(
 
   const overrideTemplate = resolveValidatedOsDetailOverrideUrl();
   const MAX_ENRICH_ROWS = 100;
-  const BATCH_SIZE = 4;
-  const BATCH_BUDGET_MS = 40_000;
+  const BATCH_BUDGET_MS = 45_000;
   const batchStartedAt = Date.now();
 
   let abortedDueToAuthError = false;
@@ -2208,94 +2652,74 @@ async function enrichBoxOrdersWithDetails(
         }
 
         const spec = specs[patternIdx];
-        let retried409 = false;
+        const initialToken = getEffectiveMicroWorkToken(ctx.dbSecretValue);
+        if (!initialToken && !ctx.cookie) {
+          abortedDueToAuthError = true;
+          transientFailure = true;
+          break;
+        }
 
-        while (true) {
-          const token = getEffectiveMicroWorkToken(ctx.dbSecretValue);
-          if (!token && !ctx.cookie) {
+        try {
+          const { resp, rawText } = await executeQueuedMicroWorkRequest({
+            url: spec.url,
+            method: spec.method,
+            ...(spec.body ? { body: spec.body } : {}),
+            timeoutMs: 8000,
+            dbSecretValue: ctx.dbSecretValue,
+            baseToken: ctx.baseToken,
+            logContext: `obterprincipal:${item.idOS}`,
+            buildHeaders: (token) => {
+              const headers: Record<string, string> = {
+                Accept: 'application/json, text/plain, */*',
+                Origin: 'https://microworkcloud.com.br',
+                Referer: 'https://microworkcloud.com.br/cloud/',
+                'x-schema': normalizeMicroWorkSchema(ctx.schema),
+              };
+              if (spec.method === 'POST') {
+                headers['Content-Type'] = 'application/json; charset=UTF-8';
+              }
+              if (token) headers.Authorization = `Bearer ${token}`;
+              if (ctx.cookie) headers.Cookie = ctx.cookie;
+              return headers;
+            },
+          });
+
+          if (resp.status === 401 || resp.status === 403) {
             abortedDueToAuthError = true;
             transientFailure = true;
             break;
           }
 
-          const headers: Record<string, string> = {
-            Accept: 'application/json, text/plain, */*',
-            Origin: 'https://microworkcloud.com.br',
-            Referer: 'https://microworkcloud.com.br/cloud/',
-            'x-schema': normalizeMicroWorkSchema(ctx.schema),
-          };
-          if (spec.method === 'POST') {
-            headers['Content-Type'] = 'application/json; charset=UTF-8';
-          }
-          if (token) headers.Authorization = `Bearer ${token}`;
-          if (ctx.cookie) headers.Cookie = ctx.cookie;
-
-          try {
-            const { resp, bodyText } = await enqueueMicroWorkSessionCall(async () => {
-              const controller = new AbortController();
-              const timer = setTimeout(() => controller.abort(), 5000);
-              try {
-                const r = await fetch(spec.url, {
-                  method: spec.method,
-                  headers,
-                  ...(spec.body ? { body: spec.body } : {}),
-                  signal: controller.signal,
-                });
-                captureMicroWorkNewToken(r.headers, ctx.baseToken);
-                const txt = await r.text();
-                return { resp: r, bodyText: txt };
-              } finally {
-                clearTimeout(timer);
-              }
-            });
-
-            if (resp.status === 401 || resp.status === 403) {
-              abortedDueToAuthError = true;
-              transientFailure = true;
-              break;
-            }
-
-            if (resp.status === 409) {
-              transientFailure = true;
-              if (!retried409) {
-                retried409 = true;
-                await new Promise((resolve) => setTimeout(resolve, 350));
-                continue;
-              }
-              consecutiveConflicts += 1;
-              break;
-            }
-
-            consecutiveConflicts = 0;
-
-            if (resp.status === 404 || resp.status === 405) {
-              saw404Or405 = true;
-              break;
-            }
-            if (!resp.ok || !bodyText.trim()) {
-              transientFailure = true;
-              break;
-            }
-
-            const parsedPayload = JSON.parse(bodyText) as unknown;
-            const normalized = normalizeOsDetailPayload(parsedPayload);
-            if (normalized) {
-              resolvedDetail = normalized;
-              workingPatternIndex = patternIdx;
-              osDetailEndpointPatternCache.set(patternCacheKey, {
-                patternIndex: patternIdx,
-                expiresAt: Date.now() + OS_DETAIL_ENDPOINT_NONE_TTL_MS,
-              });
-            }
-            break;
-          } catch {
+          if (resp.status === 409) {
             transientFailure = true;
+            consecutiveConflicts += 1;
             break;
           }
-        }
 
-        if (resolvedDetail || abortedDueToAuthError || consecutiveConflicts >= 2) {
-          break;
+          consecutiveConflicts = 0;
+
+          if (resp.status === 404 || resp.status === 405) {
+            saw404Or405 = true;
+            continue;
+          }
+          if (!resp.ok || !rawText.trim()) {
+            transientFailure = true;
+            continue;
+          }
+
+          const parsedPayload = JSON.parse(rawText) as unknown;
+          const normalized = normalizeOsDetailPayload(parsedPayload);
+          if (normalized) {
+            resolvedDetail = normalized;
+            workingPatternIndex = patternIdx;
+            osDetailEndpointPatternCache.set(patternCacheKey, {
+              patternIndex: patternIdx,
+              expiresAt: Date.now() + OS_DETAIL_ENDPOINT_NONE_TTL_MS,
+            });
+            break;
+          }
+        } catch {
+          transientFailure = true;
         }
       }
 
@@ -2359,12 +2783,12 @@ async function enrichBoxOrdersWithDetails(
     enrichedRows[item.index] = workingRow;
   };
 
-  for (let start = 0; start < pendingItems.length; start += BATCH_SIZE) {
+  // Enriquecimento estritamente sequencial (sem Promise.all) usando a fila global
+  for (const item of pendingItems) {
     if (abortedDueToAuthError || consecutiveConflicts >= 2) break;
     if (Date.now() - batchStartedAt > BATCH_BUDGET_MS) break;
 
-    const batch = pendingItems.slice(start, start + BATCH_SIZE);
-    await Promise.all(batch.map((item) => processSingleOrder(item)));
+    await processSingleOrder(item);
 
     const principalNone =
       workingPatternIndex === null &&
@@ -2583,41 +3007,35 @@ export async function fetchMicroWorkOsDetailById(
 
       for (const patternIdx of indicesToTry) {
         const spec = specs[patternIdx];
-        const currentToken = getEffectiveMicroWorkToken(row?.secretValue);
-        if (!currentToken && !cookie) {
+        const initialToken = getEffectiveMicroWorkToken(row?.secretValue);
+        if (!initialToken && !cookie) {
           abortedSession = true;
           break;
         }
 
-        const headers: Record<string, string> = {
-          Accept: 'application/json, text/plain, */*',
-          Origin: 'https://microworkcloud.com.br',
-          Referer: 'https://microworkcloud.com.br/cloud/',
-          'x-schema': schema,
-        };
-        if (spec.method === 'POST') {
-          headers['Content-Type'] = 'application/json; charset=UTF-8';
-        }
-        if (currentToken) headers.Authorization = `Bearer ${currentToken}`;
-        if (cookie) headers.Cookie = cookie;
-
         try {
-          const { resp, bodyText } = await enqueueMicroWorkSessionCall(async () => {
-            const controller = new AbortController();
-            const timer = setTimeout(() => controller.abort(), 5000);
-            try {
-              const r = await fetch(spec.url, {
-                method: spec.method,
-                headers,
-                ...(spec.body ? { body: spec.body } : {}),
-                signal: controller.signal,
-              });
-              captureMicroWorkNewToken(r.headers, baseToken);
-              const txt = await r.text();
-              return { resp: r, bodyText: txt };
-            } finally {
-              clearTimeout(timer);
-            }
+          const { resp, rawText: bodyText } = await executeQueuedMicroWorkRequest({
+            url: spec.url,
+            method: spec.method,
+            ...(spec.body ? { body: spec.body } : {}),
+            timeoutMs: 8000,
+            dbSecretValue: row?.secretValue,
+            baseToken,
+            logContext: `os-detail:${resolvedOsId}`,
+            buildHeaders: (currentToken) => {
+              const headers: Record<string, string> = {
+                Accept: 'application/json, text/plain, */*',
+                Origin: 'https://microworkcloud.com.br',
+                Referer: 'https://microworkcloud.com.br/cloud/',
+                'x-schema': schema,
+              };
+              if (spec.method === 'POST') {
+                headers['Content-Type'] = 'application/json; charset=UTF-8';
+              }
+              if (currentToken) headers.Authorization = `Bearer ${currentToken}`;
+              if (cookie) headers.Cookie = cookie;
+              return headers;
+            },
           });
 
           if (resp.status === 401 || resp.status === 403 || resp.status === 409) {
@@ -2824,16 +3242,6 @@ export async function resolveMissingMicroWorkPeople(
     return resultMap;
   }
 
-  const headers: Record<string, string> = {
-    Accept: 'application/json, text/plain, */*',
-    'Content-Type': 'application/json; charset=UTF-8',
-    Origin: 'https://microworkcloud.com.br',
-    Referer: 'https://microworkcloud.com.br/cloud/',
-    'x-schema': normalizeMicroWorkSchema(ctx.schema),
-  };
-  if (ctx.token) headers.Authorization = `Bearer ${ctx.token}`;
-  if (ctx.cookie) headers.Cookie = ctx.cookie;
-
   const cappedIds = idsToFetch.slice(0, 10);
   let cursor = 0;
 
@@ -2847,27 +3255,31 @@ export async function resolveMissingMicroWorkPeople(
       const endpoint = `${safeBaseUrl}/api/utilitario/pessoa/pesquisarpessoas`;
 
       try {
-        const { resp, text } = await enqueueMicroWorkSessionCall(async () => {
-          const innerController = new AbortController();
-          const innerTimer = setTimeout(() => innerController.abort(), 3000);
-          try {
-            const r = await fetch(endpoint, {
-              method: 'POST',
-              headers,
-              body: JSON.stringify({
-                Texto: personId,
-                IdPessoa: Number(personId),
-                Skip: 0,
-                Take: 10,
-              }),
-              signal: innerController.signal,
-            });
-            captureMicroWorkNewToken(r.headers);
-            const bodyText = await r.text();
-            return { resp: r, text: bodyText };
-          } finally {
-            clearTimeout(innerTimer);
-          }
+        const { resp, rawText: text } = await executeQueuedMicroWorkRequest({
+          url: endpoint,
+          method: 'POST',
+          timeoutMs: 5000,
+          baseToken: ctx.token,
+          logContext: `pesquisarpessoas:${personId}`,
+          body: JSON.stringify({
+            Texto: personId,
+            IdPessoa: Number(personId),
+            Skip: 0,
+            Take: 10,
+          }),
+          buildHeaders: (effectiveToken) => {
+            const reqHeaders: Record<string, string> = {
+              Accept: 'application/json, text/plain, */*',
+              'Content-Type': 'application/json; charset=UTF-8',
+              Origin: 'https://microworkcloud.com.br',
+              Referer: 'https://microworkcloud.com.br/cloud/',
+              'x-schema': normalizeMicroWorkSchema(ctx.schema),
+            };
+            const tok = effectiveToken || ctx.token;
+            if (tok) reqHeaders.Authorization = `Bearer ${tok}`;
+            if (ctx.cookie) reqHeaders.Cookie = ctx.cookie;
+            return reqHeaders;
+          },
         });
 
         if (!resp.ok) {
@@ -2939,6 +3351,13 @@ const cachedConsultoresByFilter = new Map<
   }
 >();
 const inFlightConsultoresByFilter = new Map<string, Promise<MicroWorkConsultoresResponse>>();
+
+export function getCachedMicroWorkConsultoresSnapshot(): ConsultorPublicEntry[] {
+  if (cachedConsultoresState && cachedConsultoresState.consultores.length > 0) {
+    return cachedConsultoresState.consultores;
+  }
+  return getStaticFallbackConsultores();
+}
 
 function getStaticFallbackConsultores(): ConsultorPublicEntry[] {
   return CONSULTOR_CATALOG.map((c) => ({
@@ -3137,36 +3556,33 @@ export async function fetchMicroWorkConsultores(
         );
       }
 
-      const headers: Record<string, string> = {
-        Accept: 'application/json, text/plain, */*',
-        'Content-Type': 'application/json; charset=UTF-8',
-        Origin: 'https://microworkcloud.com.br',
-        Referer: 'https://microworkcloud.com.br/cloud/',
-        'x-schema': schema,
-      };
-      if (token) headers.Authorization = `Bearer ${token}`;
-      if (cookie) headers.Cookie = cookie;
+      const schemaHeader = schema;
 
-      const { resp, rawText } = await enqueueMicroWorkSessionCall(async () => {
-        const controller = new AbortController();
-        const timer = setTimeout(() => controller.abort(), 10000);
-        try {
-          const r = await fetch(`${baseUrl}/api/utilitario/pessoa/pesquisarpessoas`, {
-            method: 'POST',
-            headers,
-            body: JSON.stringify({
-              Limite: 50,
-              Filtro: cleanFiltro || '',
-              ListaIdPessoaFuncionarioTipoAtuacao: [3],
-            }),
-            signal: controller.signal,
-          });
-          captureMicroWorkNewToken(r.headers, baseToken);
-          const bodyText = await r.text();
-          return { resp: r, rawText: bodyText };
-        } finally {
-          clearTimeout(timer);
-        }
+      const { resp, rawText } = await executeQueuedMicroWorkRequest({
+        url: `${baseUrl}/api/utilitario/pessoa/pesquisarpessoas`,
+        method: 'POST',
+        timeoutMs: 10000,
+        logContext: 'pesquisarpessoas:consultores',
+        baseToken,
+        dbSecretValue: row?.secretValue,
+        body: JSON.stringify({
+          Limite: 50,
+          Filtro: cleanFiltro || '',
+          ListaIdPessoaFuncionarioTipoAtuacao: [3],
+        }),
+        buildHeaders: (effectiveToken) => {
+          const reqHeaders: Record<string, string> = {
+            Accept: 'application/json, text/plain, */*',
+            'Content-Type': 'application/json; charset=UTF-8',
+            Origin: 'https://microworkcloud.com.br',
+            Referer: 'https://microworkcloud.com.br/cloud/',
+            'x-schema': schemaHeader,
+          };
+          const tok = effectiveToken || token;
+          if (tok) reqHeaders.Authorization = `Bearer ${tok}`;
+          if (cookie) reqHeaders.Cookie = cookie;
+          return reqHeaders;
+        },
       });
 
       if (!resp.ok) {

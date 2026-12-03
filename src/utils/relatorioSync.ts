@@ -162,6 +162,7 @@ async function performSyncRequest(filters: RelatorioFilters): Promise<RelatorioP
   const headers: Record<string, string> = {
     'Content-Type': 'application/json',
     Accept: 'application/json',
+    'X-Requested-With': 'XMLHttpRequest',
   };
   if (panelToken) {
     headers.Authorization = `Bearer ${panelToken}`;
@@ -170,6 +171,7 @@ async function performSyncRequest(filters: RelatorioFilters): Promise<RelatorioP
   const res = await fetch('/api/relatorio/sync', {
     method: 'POST',
     headers,
+    credentials: 'include',
     body: JSON.stringify({
       mes: filters.mes,
       dataInicial: filters.dataInicial,
@@ -206,6 +208,8 @@ async function performSyncRequest(filters: RelatorioFilters): Promise<RelatorioP
         ? obj.error.trim()
         : `Falha ao atualizar relatório (HTTP ${res.status}).`;
 
+    const isPanelRequired = res.status === 401 && code === 'PANEL_AUTH_REQUIRED';
+
     throw new RelatorioSyncError(msg, {
       status: res.status,
       code,
@@ -216,11 +220,12 @@ async function performSyncRequest(filters: RelatorioFilters): Promise<RelatorioP
         res.status === 409 ||
         code === 'MICROWORK_CONFLICT' ||
         /token\s+locked\s+due\s+to\s+concurrent\s+access/i.test(msg),
-      isAuthError: res.status === 401 || code === 'MICROWORK_AUTH_ERROR',
-      isForbidden: res.status === 403 || code === 'MICROWORK_FORBIDDEN',
+      isAuthError: code === 'MICROWORK_AUTH_ERROR' || (res.status === 401 && !isPanelRequired),
+      isForbidden:
+        code === 'MICROWORK_FORBIDDEN' || (res.status === 403 && code !== 'CSRF_CHECK_FAILED'),
       isTokenMissing: code === 'MICROWORK_TOKEN_MISSING',
       isConfigMissing: code === 'MICROWORK_CONFIG_MISSING',
-      isPanelAuthRequired: code === 'PANEL_AUTH_REQUIRED',
+      isPanelAuthRequired: isPanelRequired,
     });
   }
 
@@ -239,17 +244,7 @@ export async function syncRelatorioFromServer(filters: RelatorioFilters): Promis
     return inFlightPromise;
   }
 
-  const run = (async () => {
-    try {
-      return await performSyncRequest(filters);
-    } catch (err) {
-      if (err instanceof RelatorioSyncError && err.isTokenLocked) {
-        await new Promise((resolve) => setTimeout(resolve, 4000));
-        return await performSyncRequest(filters);
-      }
-      throw err;
-    }
-  })().finally(() => {
+  const run = performSyncRequest(filters).finally(() => {
     if (inFlightPromise === run) {
       inFlightPromise = null;
       inFlightKey = '';

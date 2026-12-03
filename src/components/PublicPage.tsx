@@ -1,13 +1,17 @@
 import React, { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
+  ArrowDown,
   ArrowLeft,
   ArrowRight,
+  ArrowUp,
+  Check,
   ChevronDown,
   ChevronLeft,
   ChevronRight,
   Clock,
   Code2,
+  Crosshair,
   Eye,
   EyeOff,
   GripVertical,
@@ -17,16 +21,21 @@ import {
   List,
   MapPin,
   Moon,
+  Move,
   Paintbrush,
+  RotateCcw,
   Search,
   Sun,
   Wrench,
   X,
+  ZoomIn,
+  ZoomOut,
 } from 'lucide-react';
 import {
   CalculatorContextForWhatsApp,
   CustomBlockVariant,
   EditableTextEntry,
+  HeroImagePosition,
   MotoModel,
   PageSectionBlock,
   PublicBootstrapData,
@@ -48,6 +57,7 @@ import {
   formatExactOilQuantity,
   formatLitersPT,
   formatPartQuantity,
+  formatTmoHours,
   getLaborBadgeText,
   isFreeLaborRevision,
 } from '../utils/pricing';
@@ -59,12 +69,14 @@ import {
 } from '../utils/revisionCalculator';
 import {
   CURRENT_SECTIONS_VERSION,
+  DEFAULT_HERO_IMAGE_POSITION,
   DEFAULT_SITE_CONTENT,
   clearLocalVisualConfig,
   createCustomBlock,
   createDefaultVisualConfig,
   loadLocalVisualConfig,
   mergeWithDefaultVisualConfig,
+  normalizeHeroImagePosition,
   restoreDefaultSectionOrder,
   saveLocalVisualConfig,
 } from '../utils/visualBuilder';
@@ -486,6 +498,31 @@ export function PublicPage({
   const [htmlModalTarget, setHtmlModalTarget] = useState<HtmlModalTarget | null>(null);
   const [savingHtmlModal, setSavingHtmlModal] = useState(false);
 
+  // Hero image drag / center / zoom state
+  const [isRepositioningHero, setIsRepositioningHero] = useState(false);
+  const [savingHeroPosition, setSavingHeroPosition] = useState(false);
+  const [isDraggingHeroPhoto, setIsDraggingHeroPhoto] = useState(false);
+  const heroPositionSnapshotRef = useRef<Required<HeroImagePosition> | null>(null);
+  const heroDragRef = useRef<{
+    active: boolean;
+    pointerId: number;
+    startX: number;
+    startY: number;
+    originX: number;
+    originY: number;
+    width: number;
+    height: number;
+  }>({
+    active: false,
+    pointerId: -1,
+    startX: 0,
+    startY: 0,
+    originX: DEFAULT_HERO_IMAGE_POSITION.x,
+    originY: DEFAULT_HERO_IMAGE_POSITION.y,
+    width: 800,
+    height: 360,
+  });
+
   // Pending image syncs (applied cleanly on Save & Publish to SEO & Model tables)
   const [pendingLogoUrl, setPendingLogoUrl] = useState<string | undefined>(undefined);
   const [pendingFaviconUrl, setPendingFaviconUrl] = useState<string | undefined>(undefined);
@@ -829,6 +866,138 @@ export function PublicPage({
     showVisualToast('success', 'Ordem padrão dos blocos restaurada!');
   };
 
+  const heroImagePos = useMemo(
+    () => normalizeHeroImagePosition(vbConfig.heroImagePosition),
+    [vbConfig.heroImagePosition]
+  );
+
+  const updateHeroImagePosition = useCallback(
+    (updater: (curr: Required<HeroImagePosition>) => HeroImagePosition) => {
+      setVbConfig((curr) => {
+        const currentPos = normalizeHeroImagePosition(curr.heroImagePosition);
+        const nextPos = normalizeHeroImagePosition(updater(currentPos));
+        const nextConfig: VisualBuilderConfig = {
+          ...curr,
+          sectionsVersion: CURRENT_SECTIONS_VERSION,
+          heroImagePosition: nextPos,
+        };
+        saveLocalVisualConfig(nextConfig);
+        return nextConfig;
+      });
+      setHasUnsavedChanges(true);
+    },
+    []
+  );
+
+  const handleOpenHeroReposition = useCallback(() => {
+    heroPositionSnapshotRef.current = normalizeHeroImagePosition(vbConfig.heroImagePosition);
+    setIsRepositioningHero(true);
+  }, [vbConfig.heroImagePosition]);
+
+  const handleCancelHeroReposition = useCallback(() => {
+    const snap = heroPositionSnapshotRef.current;
+    if (snap) {
+      setVbConfig((curr) => {
+        const reverted: VisualBuilderConfig = {
+          ...curr,
+          sectionsVersion: CURRENT_SECTIONS_VERSION,
+          heroImagePosition: snap,
+        };
+        saveLocalVisualConfig(reverted);
+        return reverted;
+      });
+    }
+    heroPositionSnapshotRef.current = null;
+    setIsDraggingHeroPhoto(false);
+    setIsRepositioningHero(false);
+  }, []);
+
+  const handleSaveHeroReposition = useCallback(async () => {
+    const normalizedPos = normalizeHeroImagePosition(vbConfig.heroImagePosition);
+    const nextConfig: VisualBuilderConfig = {
+      ...vbConfig,
+      sectionsVersion: CURRENT_SECTIONS_VERSION,
+      heroImagePosition: normalizedPos,
+    };
+    setSavingHeroPosition(true);
+    try {
+      saveLocalVisualConfig(nextConfig);
+      if (isAdminLoggedIn) {
+        const res = await adminFetch('/api/admin/visual-builder', {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(nextConfig),
+        });
+        if (!res.ok) {
+          throw new Error(`Falha ao salvar posição da imagem (HTTP ${res.status}).`);
+        }
+        await onPublicDataChanged();
+      }
+      heroPositionSnapshotRef.current = null;
+      setHasUnsavedChanges(false);
+      setIsRepositioningHero(false);
+      showVisualToast('success', 'Posição da foto da fachada salva!');
+    } catch (e) {
+      showVisualToast(
+        'error',
+        e instanceof Error ? e.message : 'Erro ao salvar posição da foto.'
+      );
+    } finally {
+      setSavingHeroPosition(false);
+    }
+  }, [vbConfig, isAdminLoggedIn, onPublicDataChanged, showVisualToast]);
+
+  const handleHeroPointerDown = useCallback(
+    (e: React.PointerEvent<HTMLDivElement>) => {
+      if (!isRepositioningHero) return;
+      if (e.button !== 0 && e.pointerType === 'mouse') return;
+      e.preventDefault();
+      e.stopPropagation();
+      const rect = e.currentTarget.getBoundingClientRect();
+      const currentPos = normalizeHeroImagePosition(vbConfig.heroImagePosition);
+      heroDragRef.current = {
+        active: true,
+        pointerId: e.pointerId,
+        startX: e.clientX,
+        startY: e.clientY,
+        originX: currentPos.x,
+        originY: currentPos.y,
+        width: Math.max(160, rect.width),
+        height: Math.max(140, rect.height),
+      };
+      setIsDraggingHeroPhoto(true);
+      e.currentTarget.setPointerCapture?.(e.pointerId);
+    },
+    [isRepositioningHero, vbConfig.heroImagePosition]
+  );
+
+  const handleHeroPointerMove = useCallback(
+    (e: React.PointerEvent<HTMLDivElement>) => {
+      const drag = heroDragRef.current;
+      if (!drag.active || drag.pointerId !== e.pointerId) return;
+      const dx = e.clientX - drag.startX;
+      const dy = e.clientY - drag.startY;
+      const deltaPctX = (dx / (drag.width * 0.65)) * 100;
+      const deltaPctY = (dy / (drag.height * 0.65)) * 100;
+      updateHeroImagePosition((curr) => ({
+        ...curr,
+        x: drag.originX - deltaPctX,
+        y: drag.originY - deltaPctY,
+      }));
+    },
+    [updateHeroImagePosition]
+  );
+
+  const handleHeroPointerEnd = useCallback((e: React.PointerEvent<HTMLDivElement>) => {
+    const drag = heroDragRef.current;
+    if (!drag.active || drag.pointerId !== e.pointerId) return;
+    heroDragRef.current.active = false;
+    setIsDraggingHeroPhoto(false);
+    if (e.currentTarget.hasPointerCapture?.(e.pointerId)) {
+      e.currentTarget.releasePointerCapture(e.pointerId);
+    }
+  }, []);
+
   // Section manipulation handlers
   const moveSection = (fromIndex: number, toIndex: number) => {
     if (toIndex < 0 || toIndex >= vbConfig.sections.length || fromIndex === toIndex) return;
@@ -1110,6 +1279,10 @@ export function PublicPage({
   const computedModels = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
     const hiddenSet = new Set(vbConfig.hiddenModelIds || []);
+    const tmoMap: Record<string, number> = {};
+    for (const row of data.revision_tmo || []) {
+      tmoMap[`${row.model_id}_${row.revision_number}`] = row.tmo_hours;
+    }
 
     return orderedModels
       .map((model) => {
@@ -1126,6 +1299,7 @@ export function PublicPage({
           {
             oilLiters: model.oil_liters,
             oilSaleMode: model.oil_sale_mode,
+            tmoHours: tmoMap[`${model.id}_${selectedRevision}`] ?? null,
           }
         );
         return {
@@ -1154,6 +1328,7 @@ export function PublicPage({
     pendingModelImageById,
     selectedRevision,
     data.revision_parts,
+    data.revision_tmo,
     partsMap,
     selectedSegment,
     searchQuery,
@@ -1388,55 +1563,113 @@ export function PublicPage({
         const heroTabTable = getLocalizedContent('hero_tab_table');
         const heroTabCalculator = getLocalizedContent('hero_tab_calculator');
         const heroTabFaq = getLocalizedContent('hero_tab_faq');
+        const canAdjustHeroPhoto = isAdminLoggedIn || isEditMode;
+        const heroImgStyle: React.CSSProperties = {
+          objectPosition: `${heroImagePos.x}% ${heroImagePos.y}%`,
+          ...(heroImagePos.zoom !== 100
+            ? {
+                transform: `scale(${heroImagePos.zoom / 100})`,
+                transformOrigin: `${heroImagePos.x}% ${heroImagePos.y}%`,
+              }
+            : {}),
+        };
+
         return (
           <section
             id="hero-tabs"
-            className="w-full border-b border-border bg-card py-10 sm:py-12"
+            className="relative w-full overflow-hidden border-b border-border bg-[#f8f7f4] pt-8 pb-0 md:py-14 lg:py-16 dark:bg-[#0F1115]"
           >
-            <div className="mx-auto w-full max-w-7xl px-4 sm:px-6 lg:px-8">
-              <div className="flex flex-col justify-between gap-6 lg:flex-row lg:items-end">
-                <div className="max-w-2xl">
-                  <EditableText
-                    as="p"
-                    textKey="hero_eyebrow"
-                    defaultText={heroEyebrow.defaultText}
-                    entry={heroEyebrow.entry}
-                    isEditMode={isEditMode}
-                    onCommit={handleCommitText}
-                    className="text-xs font-bold uppercase tracking-widest text-brand-text"
-                  />
-                  <EditableText
-                    as="h1"
-                    textKey="hero_title"
-                    defaultText={heroTitle.defaultText}
-                    entry={heroTitle.entry}
-                    isEditMode={isEditMode}
-                    onCommit={handleCommitText}
-                    className="mt-2 block text-balance font-display text-3xl font-extrabold tracking-tight text-ink sm:text-4xl lg:text-[42px] lg:leading-[1.12]"
-                  />
-                  <EditableText
-                    as="p"
-                    textKey="hero_subtitle"
-                    defaultText={heroSubtitle.defaultText}
-                    entry={heroSubtitle.entry}
-                    isEditMode={isEditMode}
-                    onCommit={handleCommitText}
-                    className="mt-3 block text-base text-ink-muted"
-                  />
+            {/* Desktop/Tablet: Fachada real Honda Rodaleve posicionada do centro para a direita */}
+            <div
+              onPointerDown={handleHeroPointerDown}
+              onPointerMove={handleHeroPointerMove}
+              onPointerUp={handleHeroPointerEnd}
+              onPointerCancel={handleHeroPointerEnd}
+              className={`absolute inset-y-0 right-0 left-[26%] hidden overflow-hidden md:block lg:left-[28%] ${
+                isRepositioningHero
+                  ? `z-20 touch-none select-none border-2 border-dashed border-brand/80 ${
+                      isDraggingHeroPhoto ? 'cursor-grabbing' : 'cursor-grab'
+                    }`
+                  : 'pointer-events-none'
+              }`}
+            >
+              <img
+                src="/assets/aistudio/WhatsApp_Image_2026-12-03_at_11.54.27_df3bc791.jpeg"
+                alt="Concessionária Honda Rodaleve"
+                loading="eager"
+                decoding="async"
+                fetchPriority="high"
+                draggable={false}
+                referrerPolicy="no-referrer"
+                style={heroImgStyle}
+                className="h-full w-full select-none object-cover"
+              />
+              {isRepositioningHero && (
+                <div className="pointer-events-none absolute top-3 right-3 rounded-lg bg-[#111827]/80 px-2.5 py-1 text-[11px] font-semibold text-white shadow-sm backdrop-blur">
+                  Arraste para cima, baixo ou lados · {heroImagePos.x}% × {heroImagePos.y}%
                 </div>
+              )}
+            </div>
 
-                {/* Seletor em pílula com três abas */}
-                <div className="inline-flex max-w-full flex-wrap items-center gap-1 self-start rounded-2xl border border-border bg-surface p-1 sm:rounded-full lg:self-end">
+            {/* Degradê horizontal suave da esquerda para o centro para manter leitura limpa dos textos e botões */}
+            <div
+              aria-hidden="true"
+              className={`pointer-events-none absolute inset-0 hidden bg-[linear-gradient(90deg,#f8f7f4_0%,#f8f7f4_32%,rgba(248,247,244,0.75)_45%,rgba(248,247,244,0)_60%)] md:block dark:bg-[linear-gradient(90deg,#0f1115_0%,#0f1115_32%,rgba(15,17,21,0.75)_45%,rgba(15,17,21,0)_60%)] ${
+                isRepositioningHero ? 'z-20 opacity-85' : ''
+              }`}
+            />
+            <div
+              aria-hidden="true"
+              className="pointer-events-none absolute inset-x-0 bottom-0 hidden h-8 bg-gradient-to-t from-[#f8f7f4]/40 to-transparent md:block dark:from-[#0F1115]/45"
+            />
+
+            {/* Coluna de conteúdo à esquerda */}
+            <div
+              className={`relative mx-auto w-full max-w-7xl px-4 pb-6 sm:px-6 md:pb-0 lg:px-8 ${
+                isRepositioningHero ? 'pointer-events-none z-10' : 'z-10'
+              }`}
+            >
+              <div className="max-w-xl md:max-w-[560px]">
+                <EditableText
+                  as="p"
+                  textKey="hero_eyebrow"
+                  defaultText={heroEyebrow.defaultText}
+                  entry={heroEyebrow.entry}
+                  isEditMode={isEditMode}
+                  onCommit={handleCommitText}
+                  className="text-xs font-bold uppercase tracking-widest text-brand-text"
+                />
+                <EditableText
+                  as="h1"
+                  textKey="hero_title"
+                  defaultText={heroTitle.defaultText}
+                  entry={heroTitle.entry}
+                  isEditMode={isEditMode}
+                  onCommit={handleCommitText}
+                  className="mt-2 block text-balance font-display text-3xl font-extrabold tracking-tight text-ink sm:text-4xl lg:text-[42px] lg:leading-[1.12]"
+                />
+                <EditableText
+                  as="p"
+                  textKey="hero_subtitle"
+                  defaultText={heroSubtitle.defaultText}
+                  entry={heroSubtitle.entry}
+                  isEditMode={isEditMode}
+                  onCommit={handleCommitText}
+                  className="mt-3 block max-w-lg text-base font-medium text-ink/85"
+                />
+
+                {/* Botões horizontais translúcidos logo abaixo do texto na coluna esquerda */}
+                <div className="no-scrollbar mt-6 flex max-w-full flex-nowrap items-center gap-2 overflow-x-auto pb-1 sm:gap-2.5">
                   <button
                     type="button"
                     onClick={() => {
                       setHeroTab('tabela');
                       setActiveNav('revisoes');
                     }}
-                    className={`whitespace-nowrap rounded-full px-3.5 py-2 text-xs font-semibold transition-colors sm:px-4 sm:text-sm ${
+                    className={`inline-flex shrink-0 cursor-pointer items-center whitespace-nowrap rounded-full border px-3.5 py-2 text-xs font-semibold backdrop-blur-[8px] transition-all duration-150 sm:px-4 sm:py-2 sm:text-[13px] ${
                       heroTab === 'tabela'
-                        ? 'bg-brand-soft text-brand-text shadow-xs'
-                        : 'text-ink-muted hover:text-ink'
+                        ? 'border-[#C8102E]/40 bg-[#C8102E]/16 text-[#9E0B23] shadow-xs dark:border-[#FF6B81]/50 dark:bg-[#C8102E]/30 dark:text-[#FFE4E8]'
+                        : 'border-white/65 bg-white/45 text-ink hover:border-white/85 hover:bg-white/65 dark:border-white/20 dark:bg-[#171A21]/55 dark:text-ink dark:hover:bg-[#171A21]/75'
                     }`}
                   >
                     <EditableText
@@ -1453,10 +1686,10 @@ export function PublicPage({
                       setHeroTab('calculadora');
                       setActiveNav('calculadora');
                     }}
-                    className={`whitespace-nowrap rounded-full px-3.5 py-2 text-xs font-semibold transition-colors sm:px-4 sm:text-sm ${
+                    className={`inline-flex shrink-0 cursor-pointer items-center whitespace-nowrap rounded-full border px-3.5 py-2 text-xs font-semibold backdrop-blur-[8px] transition-all duration-150 sm:px-4 sm:py-2 sm:text-[13px] ${
                       heroTab === 'calculadora'
-                        ? 'bg-brand-soft text-brand-text shadow-xs'
-                        : 'text-ink-muted hover:text-ink'
+                        ? 'border-[#C8102E]/40 bg-[#C8102E]/16 text-[#9E0B23] shadow-xs dark:border-[#FF6B81]/50 dark:bg-[#C8102E]/30 dark:text-[#FFE4E8]'
+                        : 'border-white/65 bg-white/45 text-ink hover:border-white/85 hover:bg-white/65 dark:border-white/20 dark:bg-[#171A21]/55 dark:text-ink dark:hover:bg-[#171A21]/75'
                     }`}
                   >
                     <EditableText
@@ -1473,10 +1706,10 @@ export function PublicPage({
                       setHeroTab('faq');
                       setActiveNav('faq');
                     }}
-                    className={`whitespace-nowrap rounded-full px-3.5 py-2 text-xs font-semibold transition-colors sm:px-4 sm:text-sm ${
+                    className={`inline-flex shrink-0 cursor-pointer items-center whitespace-nowrap rounded-full border px-3.5 py-2 text-xs font-semibold backdrop-blur-[8px] transition-all duration-150 sm:px-4 sm:py-2 sm:text-[13px] ${
                       heroTab === 'faq'
-                        ? 'bg-brand-soft text-brand-text shadow-xs'
-                        : 'text-ink-muted hover:text-ink'
+                        ? 'border-[#C8102E]/40 bg-[#C8102E]/16 text-[#9E0B23] shadow-xs dark:border-[#FF6B81]/50 dark:bg-[#C8102E]/30 dark:text-[#FFE4E8]'
+                        : 'border-white/65 bg-white/45 text-ink hover:border-white/85 hover:bg-white/65 dark:border-white/20 dark:bg-[#171A21]/55 dark:text-ink dark:hover:bg-[#171A21]/75'
                     }`}
                   >
                     <EditableText
@@ -1490,6 +1723,188 @@ export function PublicPage({
                 </div>
               </div>
             </div>
+
+            {/* Mobile: Fachada da loja empilhada logo abaixo dos textos e botões com transição suave */}
+            <div
+              onPointerDown={handleHeroPointerDown}
+              onPointerMove={handleHeroPointerMove}
+              onPointerUp={handleHeroPointerEnd}
+              onPointerCancel={handleHeroPointerEnd}
+              className={`relative h-56 w-full overflow-hidden sm:h-72 md:hidden ${
+                isRepositioningHero
+                  ? `touch-none select-none border-2 border-dashed border-brand/80 ${
+                      isDraggingHeroPhoto ? 'cursor-grabbing' : 'cursor-grab'
+                    }`
+                  : ''
+              }`}
+            >
+              <img
+                src="/assets/aistudio/WhatsApp_Image_2026-12-03_at_11.54.27_df3bc791.jpeg"
+                alt="Concessionária Honda Rodaleve"
+                loading="eager"
+                decoding="async"
+                draggable={false}
+                referrerPolicy="no-referrer"
+                style={heroImgStyle}
+                className="h-full w-full select-none object-cover"
+              />
+              <div
+                aria-hidden="true"
+                className="pointer-events-none absolute inset-x-0 top-0 h-10 bg-gradient-to-b from-[#f8f7f4] via-[#f8f7f4]/40 to-transparent dark:from-[#0F1115] dark:via-[#0F1115]/40"
+              />
+            </div>
+
+            {/* Controles de enquadramento da foto (visível apenas para admin/editor) */}
+            {canAdjustHeroPhoto && !isRepositioningHero && (
+              <button
+                type="button"
+                onClick={handleOpenHeroReposition}
+                title="Arrastar, centralizar e ajustar enquadramento da foto da fachada"
+                className="absolute right-3 bottom-3 z-20 inline-flex cursor-pointer items-center gap-1.5 rounded-full border border-white/60 bg-[#111827]/75 px-3 py-1.5 text-xs font-semibold text-white shadow-md backdrop-blur-md transition hover:bg-[#111827]/95"
+              >
+                <Move className="h-3.5 w-3.5" />
+                <span>Ajustar foto</span>
+              </button>
+            )}
+
+            {canAdjustHeroPhoto && isRepositioningHero && (
+              <div className="absolute right-3 bottom-3 left-3 z-30 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-white/20 bg-[#111827]/92 px-3 py-2 text-xs text-white shadow-2xl backdrop-blur-md md:left-auto">
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      updateHeroImagePosition((curr) => ({ ...curr, x: 50, y: 50 }))
+                    }
+                    title="Centralizar foto horizontal e verticalmente"
+                    className="inline-flex cursor-pointer items-center gap-1 rounded-lg border border-white/20 bg-white/10 px-2.5 py-1.5 font-semibold text-white transition hover:bg-white/20"
+                  >
+                    <Crosshair className="h-3.5 w-3.5" />
+                    <span>Centralizar</span>
+                  </button>
+
+                  <div className="inline-flex items-center gap-0.5 rounded-lg border border-white/15 bg-white/5 p-0.5">
+                    <button
+                      type="button"
+                      onClick={() =>
+                        updateHeroImagePosition((curr) => ({ ...curr, y: curr.y - 6 }))
+                      }
+                      title="Mover foto para baixo (mostrar mais acima)"
+                      aria-label="Mover enquadramento para cima"
+                      className="cursor-pointer rounded p-1 text-white/90 transition hover:bg-white/15"
+                    >
+                      <ArrowUp className="h-3.5 w-3.5" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        updateHeroImagePosition((curr) => ({ ...curr, y: curr.y + 6 }))
+                      }
+                      title="Mover foto para cima (mostrar mais abaixo)"
+                      aria-label="Mover enquadramento para baixo"
+                      className="cursor-pointer rounded p-1 text-white/90 transition hover:bg-white/15"
+                    >
+                      <ArrowDown className="h-3.5 w-3.5" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        updateHeroImagePosition((curr) => ({ ...curr, x: curr.x - 6 }))
+                      }
+                      title="Mover foto para direita"
+                      aria-label="Mover enquadramento para esquerda"
+                      className="cursor-pointer rounded p-1 text-white/90 transition hover:bg-white/15"
+                    >
+                      <ArrowLeft className="h-3.5 w-3.5" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        updateHeroImagePosition((curr) => ({ ...curr, x: curr.x + 6 }))
+                      }
+                      title="Mover foto para esquerda"
+                      aria-label="Mover enquadramento para direita"
+                      className="cursor-pointer rounded p-1 text-white/90 transition hover:bg-white/15"
+                    >
+                      <ArrowRight className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
+
+                  <div className="inline-flex items-center gap-1 rounded-lg border border-white/15 bg-white/5 px-2 py-1">
+                    <button
+                      type="button"
+                      onClick={() =>
+                        updateHeroImagePosition((curr) => ({ ...curr, zoom: curr.zoom - 5 }))
+                      }
+                      title="Reduzir zoom"
+                      aria-label="Reduzir zoom"
+                      className="cursor-pointer rounded p-0.5 text-white/80 hover:text-white"
+                    >
+                      <ZoomOut className="h-3.5 w-3.5" />
+                    </button>
+                    <input
+                      type="range"
+                      min={100}
+                      max={160}
+                      step={2}
+                      value={heroImagePos.zoom}
+                      aria-label="Zoom da imagem do topo"
+                      onChange={(e) =>
+                        updateHeroImagePosition((curr) => ({
+                          ...curr,
+                          zoom: Number(e.target.value),
+                        }))
+                      }
+                      className="w-16 accent-[#C8102E] cursor-pointer"
+                    />
+                    <button
+                      type="button"
+                      onClick={() =>
+                        updateHeroImagePosition((curr) => ({ ...curr, zoom: curr.zoom + 5 }))
+                      }
+                      title="Aumentar zoom"
+                      aria-label="Aumentar zoom"
+                      className="cursor-pointer rounded p-0.5 text-white/80 hover:text-white"
+                    >
+                      <ZoomIn className="h-3.5 w-3.5" />
+                    </button>
+                    <span className="ml-0.5 text-[11px] tabular-nums text-white/75">
+                      {heroImagePos.zoom}%
+                    </span>
+                  </div>
+                </div>
+
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      updateHeroImagePosition(() => ({ ...DEFAULT_HERO_IMAGE_POSITION }))
+                    }
+                    title="Restaurar enquadramento padrão à direita"
+                    className="inline-flex cursor-pointer items-center gap-1 rounded-lg border border-white/15 bg-white/5 px-2 py-1.5 text-[11px] font-semibold text-white/85 transition hover:bg-white/15"
+                  >
+                    <RotateCcw className="h-3 w-3" />
+                    <span>Padrão</span>
+                  </button>
+                  <button
+                    type="button"
+                    disabled={savingHeroPosition}
+                    onClick={handleCancelHeroReposition}
+                    className="cursor-pointer rounded-lg border border-white/15 bg-white/5 px-2.5 py-1.5 text-[11px] font-semibold text-white/85 transition hover:bg-white/15 disabled:opacity-50"
+                  >
+                    Cancelar
+                  </button>
+                  <button
+                    type="button"
+                    disabled={savingHeroPosition}
+                    onClick={() => void handleSaveHeroReposition()}
+                    className="inline-flex cursor-pointer items-center gap-1 rounded-lg bg-[#C8102E] px-3 py-1.5 text-[11px] font-bold text-white transition hover:bg-[#A50D25] disabled:opacity-60"
+                  >
+                    <Check className="h-3.5 w-3.5" />
+                    <span>{savingHeroPosition ? 'Salvando...' : 'Salvar'}</span>
+                  </button>
+                </div>
+              </div>
+            )}
           </section>
         );
       }
@@ -2060,6 +2475,12 @@ export function PublicPage({
                             <Wrench className="h-3 w-3 shrink-0 text-brand-text" />
                             <span>{laborBadgeText}</span>
                           </span>
+                          {summary.tmoHours !== null && summary.tmoHours > 0 && (
+                            <span className="inline-flex items-center gap-1 rounded-md bg-surface-neutral px-2 py-0.5 text-[10px] font-semibold text-ink tabular-nums">
+                              <Clock className="h-3 w-3 shrink-0 text-brand-text" />
+                              TMO: {formatTmoHours(summary.tmoHours)}
+                            </span>
+                          )}
                         </div>
 
                         {(vbConfig.htmlOverrides?.[`model_html_${model.id}`]?.trim() ||
@@ -2375,6 +2796,12 @@ export function PublicPage({
                               <Wrench className="h-3 w-3 shrink-0 text-brand-text" />
                               <span>{laborBadgeText}</span>
                             </span>
+                            {summary.tmoHours !== null && summary.tmoHours > 0 && (
+                              <span className="inline-flex items-center gap-1 rounded-md bg-surface-neutral px-2 py-0.5 text-[11px] font-semibold text-ink tabular-nums">
+                                <Clock className="h-3 w-3 shrink-0 text-brand-text" />
+                                TMO: {formatTmoHours(summary.tmoHours)}
+                              </span>
+                            )}
                           </div>
 
                           {(vbConfig.htmlOverrides?.[`model_html_${model.id}`]?.trim() ||
@@ -2546,6 +2973,7 @@ export function PublicPage({
             revisionTabs={data.revision_tabs || []}
             partsMap={partsMap}
             revisionParts={data.revision_parts || []}
+            revisionTmo={data.revision_tmo || []}
             units={data.seo?.units || []}
             language={language}
             calculatorSettings={normalizedCalcSettings}

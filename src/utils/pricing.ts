@@ -229,6 +229,21 @@ export function normalizeLaborPrice(raw: unknown): number | null {
   return Number(num.toFixed(2));
 }
 
+export function normalizeTmoHours(raw: unknown): number | null {
+  if (raw === null || raw === undefined || raw === '') return null;
+  const num = Number(String(raw).replace(',', '.'));
+  if (!Number.isFinite(num) || num < 0) return null;
+  return Number(Math.min(999, num).toFixed(2));
+}
+
+export function formatTmoHours(hours: number): string {
+  const safe = Number.isFinite(hours) && hours >= 0 ? Number(hours.toFixed(2)) : 0;
+  return `${safe.toLocaleString('pt-BR', {
+    minimumFractionDigits: safe % 1 === 0 ? 1 : 1,
+    maximumFractionDigits: 2,
+  })} h`;
+}
+
 export function getLaborBadgeText(
   revisionNumber: number,
   lang: 'pt' | 'en' | 'es' = 'pt'
@@ -252,6 +267,7 @@ export interface ComputedRevisionSummary {
   partsTotalWithoutOptionals: number;
   laborCost: number;
   hasDefinedLabor: boolean;
+  tmoHours: number | null;
   totalWithOptionals: number;
   totalWithoutOptionals: number;
   oilSurplusNotice: {
@@ -270,7 +286,9 @@ export function computeModelRevision(
   oilConfig?: {
     oilLiters?: number | null;
     oilSaleMode?: OilSaleMode | null;
-  }
+    tmoHours?: number | null;
+  },
+  tmoHoursArg?: number | null
 ): ComputedRevisionSummary {
   const safeRevisionParts = Array.isArray(revisionParts) ? revisionParts : [];
   const safePartsMap = partsMap && typeof partsMap === 'object' ? partsMap : {};
@@ -315,6 +333,9 @@ export function computeModelRevision(
   const normalizedLabor = normalizeLaborPrice(laborPrice);
   const freeLabor = isFreeLaborRevision(revisionNumber);
   const laborCost = !freeLabor && normalizedLabor !== null ? normalizedLabor : 0;
+  const tmoHours = normalizeTmoHours(
+    tmoHoursArg !== undefined ? tmoHoursArg : oilConfig?.tmoHours
+  );
 
   return {
     items,
@@ -322,6 +343,7 @@ export function computeModelRevision(
     partsTotalWithoutOptionals: Number(partsTotalWithoutOptionals.toFixed(2)),
     laborCost,
     hasDefinedLabor: normalizedLabor !== null,
+    tmoHours,
     totalWithOptionals: Number((partsTotalWithOptionals + laborCost).toFixed(2)),
     totalWithoutOptionals: Number((partsTotalWithoutOptionals + laborCost).toFixed(2)),
     oilSurplusNotice,

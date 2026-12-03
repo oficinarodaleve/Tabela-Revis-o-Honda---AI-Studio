@@ -1,6 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Droplets, Image as ImageIcon, Plus, Trash2 } from 'lucide-react';
-import { MotoModel, OilSaleMode, Segment } from '../../types';
+import { MotoModel, OilSaleMode, Segment, UpcomingModelTemplate } from '../../types';
 import { adminFetch, uploadAdminImageFile } from '../../utils/adminAuth';
 import { saveGestorDraftCache } from '../../utils/gestorBackup';
 import { formatLitersPT } from '../../utils/pricing';
@@ -8,6 +8,7 @@ import { formatLitersPT } from '../../utils/pricing';
 interface TabModelsPhotosProps {
   models: MotoModel[];
   segments: Segment[];
+  modelTemplates?: UpcomingModelTemplate[];
   onSaved: () => Promise<void>;
   onToast: (type: 'success' | 'error', msg: string) => void;
   autoSaveEnabled?: boolean;
@@ -20,6 +21,7 @@ interface TabModelsPhotosProps {
 export function TabModelsPhotos({
   models,
   segments,
+  modelTemplates = [],
   onSaved,
   onToast,
   autoSaveEnabled = true,
@@ -39,7 +41,16 @@ export function TabModelsPhotos({
   const [newSegment, setNewSegment] = useState(segments[0]?.slug || 'cub_scooter');
   const [newOilLiters, setNewOilLiters] = useState('');
   const [newOilSaleMode, setNewOilSaleMode] = useState<OilSaleMode>('exact');
+  const [newTemplateKey, setNewTemplateKey] = useState<string>('');
+  const [newTemplateImageUrl, setNewTemplateImageUrl] = useState<string>('');
   const [adding, setAdding] = useState(false);
+
+  const availableTemplates = useMemo(() => {
+    const existingNames = new Set(models.map((m) => m.name.trim().toLowerCase()));
+    return modelTemplates.filter(
+      (tpl) => !existingNames.has(tpl.name.trim().toLowerCase())
+    );
+  }, [models, modelTemplates]);
 
   useEffect(() => {
     const map: Record<number, MotoModel> = {};
@@ -205,6 +216,19 @@ export function TabModelsPhotos({
     }
   };
 
+  const handleApplyTemplate = (tpl: UpcomingModelTemplate) => {
+    setNewName(tpl.name);
+    setNewSegment(
+      segments.some((s) => s.slug === tpl.segment_slug)
+        ? tpl.segment_slug
+        : segments[0]?.slug || tpl.segment_slug
+    );
+    setNewOilLiters(String(tpl.oil_liters));
+    setNewOilSaleMode(tpl.oil_sale_mode === 'LITRO' ? 'closed_bottle_1l' : 'exact');
+    setNewTemplateKey(tpl.key);
+    setNewTemplateImageUrl(tpl.image_url);
+  };
+
   const handleAddModel = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!newName.trim()) {
@@ -225,16 +249,19 @@ export function TabModelsPhotos({
         body: JSON.stringify({
           name: newName.trim(),
           segment_slug: newSegment,
-          image_url: '',
+          image_url: newTemplateImageUrl,
           hidden: false,
           oil_liters: validOilLiters,
           oil_sale_mode: newOilSaleMode,
+          template_key: newTemplateKey || undefined,
         }),
       });
       if (!res.ok) throw new Error('Erro ao adicionar modelo.');
       setNewName('');
       setNewOilLiters('');
       setNewOilSaleMode('exact');
+      setNewTemplateKey('');
+      setNewTemplateImageUrl('');
       await onSaved();
       onToast('success', 'Novo modelo cadastrado.');
     } catch (e) {
@@ -432,11 +459,41 @@ export function TabModelsPhotos({
         className="rounded-2xl border border-border bg-card p-5"
       >
         <h2 className="text-sm font-bold text-ink">Novo modelo</h2>
+        {availableTemplates.length > 0 && (
+          <div className="mt-2.5 rounded-xl border border-border/80 bg-surface/65 p-3">
+            <p className="text-[11px] font-semibold text-ink-muted">
+              Templates do Manual Honda (Abril/2026) — clique para preencher com TMO sugerido:
+            </p>
+            <div className="mt-2 flex flex-wrap gap-1.5">
+              {availableTemplates.map((tpl) => {
+                const selected = newTemplateKey === tpl.key;
+                return (
+                  <button
+                    key={tpl.key}
+                    type="button"
+                    onClick={() => handleApplyTemplate(tpl)}
+                    title={tpl.notes}
+                    className={`rounded-lg border px-2.5 py-1 text-[11px] font-semibold transition-colors ${
+                      selected
+                        ? 'border-brand bg-brand text-on-brand'
+                        : 'border-border bg-card text-ink hover:border-brand/50 hover:text-brand-text'
+                    }`}
+                  >
+                    + {tpl.name}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        )}
         <div className="mt-3 flex flex-wrap items-center gap-3">
           <input
             type="text"
             value={newName}
-            onChange={(e) => setNewName(e.target.value)}
+            onChange={(e) => {
+              setNewName(e.target.value);
+              if (newTemplateKey) setNewTemplateKey('');
+            }}
             placeholder="Ex.: CB 500 HORNET"
             className="min-w-[200px] flex-1 rounded-xl border border-border bg-card px-3.5 py-2 text-xs text-ink focus:border-brand focus:outline-none"
           />

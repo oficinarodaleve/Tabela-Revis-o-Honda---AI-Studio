@@ -3366,3 +3366,77 @@ export function groupAndMapRows(
     };
   });
 }
+
+export function isGarantiaOrder(item: { tipo?: string; solicitacao?: string }): boolean {
+  const normTipo = normalizeForSearch(item.tipo || '');
+  if (normTipo.includes('garantia')) {
+    return true;
+  }
+  const cleanTipo = (item.tipo || '').trim();
+  if (!cleanTipo || cleanTipo === '—') {
+    const normSolic = normalizeForSearch(item.solicitacao || '');
+    return /\bgarantia\b/.test(normSolic);
+  }
+  return false;
+}
+
+export interface BoxTipoFilterOption {
+  value: string;
+  label: string;
+  count: number;
+}
+
+export function getBoxTipoFilterOptions(
+  orders: Array<{ tipo?: string; solicitacao?: string }>
+): BoxTipoFilterOption[] {
+  let garantiaCount = 0;
+  const otherCounts = new Map<string, { label: string; count: number }>();
+
+  for (const item of orders) {
+    if (isGarantiaOrder(item)) {
+      garantiaCount += 1;
+      continue;
+    }
+    const rawTipo = (item.tipo || '').trim();
+    if (!rawTipo || rawTipo === '—') continue;
+    const normKey = normalizeForSearch(rawTipo);
+    if (!normKey) continue;
+    const existing = otherCounts.get(normKey);
+    if (existing) {
+      existing.count += 1;
+    } else {
+      otherCounts.set(normKey, { label: rawTipo, count: 1 });
+    }
+  }
+
+  const others = Array.from(otherCounts.entries())
+    .map(([key, info]) => ({
+      value: `TIPO:${key}`,
+      label: info.label,
+      count: info.count,
+    }))
+    .sort((a, b) => a.label.localeCompare(b.label, 'pt-BR'));
+
+  return [
+    {
+      value: 'GARANTIA',
+      label: 'Garantia',
+      count: garantiaCount,
+    },
+    ...others,
+  ];
+}
+
+export function matchesTipoFilter(
+  item: { tipo?: string; solicitacao?: string },
+  filtroTipo: string
+): boolean {
+  if (!filtroTipo || filtroTipo === 'TODOS') return true;
+  if (filtroTipo === 'GARANTIA') return isGarantiaOrder(item);
+  if (filtroTipo.startsWith('TIPO:')) {
+    const expectedNorm = filtroTipo.slice(5);
+    return normalizeForSearch(item.tipo || '') === expectedNorm && !isGarantiaOrder(item);
+  }
+  return normalizeForSearch(item.tipo || '').includes(normalizeForSearch(filtroTipo));
+}
+

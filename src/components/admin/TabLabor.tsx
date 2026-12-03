@@ -1,11 +1,13 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { Info, Plus, Save, Search, Trash2, Wrench } from 'lucide-react';
-import { MotoModel } from '../../types';
+import { Clock, Info, Plus, Save, Search, Trash2, Wrench } from 'lucide-react';
+import { MotoModel, RevisionTab, RevisionTmo } from '../../types';
 import { adminFetch } from '../../utils/adminAuth';
-import { formatBRL, normalizeLaborPrice } from '../../utils/pricing';
+import { formatBRL, normalizeLaborPrice, normalizeTmoHours } from '../../utils/pricing';
 
 interface TabLaborProps {
   models: MotoModel[];
+  revisionTabs?: RevisionTab[];
+  revisionTmo?: RevisionTmo[];
   onSaved: () => Promise<void>;
   onToast: (type: 'success' | 'error', msg: string) => void;
   autoSaveEnabled?: boolean;
@@ -38,8 +40,27 @@ function parseDraftInput(raw: string): { valid: boolean; value: number | null } 
   return { valid: true, value: Number(num.toFixed(2)) };
 }
 
+function formatTmoInput(hours: number | null | undefined): string {
+  const norm = normalizeTmoHours(hours);
+  if (norm === null) return '';
+  return norm.toString().replace('.', ',');
+}
+
+function parseTmoDraftInput(raw: string): { valid: boolean; value: number | null } {
+  const trimmed = raw.trim();
+  if (!trimmed) return { valid: true, value: null };
+  const cleaned = trimmed.replace(/\s*h$/i, '').replace(',', '.');
+  const num = Number(cleaned);
+  if (!Number.isFinite(num) || num < 0) {
+    return { valid: false, value: null };
+  }
+  return { valid: true, value: Number(Math.min(999, num).toFixed(2)) };
+}
+
 export function TabLabor({
   models,
+  revisionTabs = [],
+  revisionTmo = [],
   onSaved,
   onToast,
   autoSaveEnabled = true,
@@ -50,13 +71,30 @@ export function TabLabor({
 }: TabLaborProps) {
   const [search, setSearch] = useState('');
   const [drafts, setDrafts] = useState<Record<number, string>>({});
+  const [tmoDrafts, setTmoDrafts] = useState<Record<string, string>>({});
   const [savingId, setSavingId] = useState<number | null>(null);
   const [deletingId, setDeletingId] = useState<number | null>(null);
+  const [savingAllTmo, setSavingAllTmo] = useState(false);
 
   // Quick add/update form
   const [quickModelId, setQuickModelId] = useState<number>(() => models[0]?.id ?? 0);
   const [quickValue, setQuickValue] = useState('');
   const [savingQuick, setSavingQuick] = useState(false);
+
+  const orderedRevisionNumbers = useMemo(() => {
+    if (revisionTabs.length > 0) {
+      return revisionTabs.map((t) => t.revision_number);
+    }
+    return [1, 2, 3, 4, 5, 6, 7];
+  }, [revisionTabs]);
+
+  const savedTmoMap = useMemo(() => {
+    const map: Record<string, number> = {};
+    for (const row of revisionTmo) {
+      map[`${row.model_id}_${row.revision_number}`] = Number(row.tmo_hours);
+    }
+    return map;
+  }, [revisionTmo]);
 
   useEffect(() => {
     const next: Record<number, string> = {};
@@ -68,6 +106,17 @@ export function TabLabor({
       setQuickModelId(models[0].id);
     }
   }, [models, quickModelId]);
+
+  useEffect(() => {
+    const nextTmo: Record<string, string> = {};
+    for (const m of models) {
+      for (const revNum of orderedRevisionNumbers) {
+        const key = `${m.id}_${revNum}`;
+        nextTmo[key] = formatTmoInput(savedTmoMap[key]);
+      }
+    }
+    setTmoDrafts(nextTmo);
+  }, [models, orderedRevisionNumbers, savedTmoMap]);
 
   const dirtyModelIds = useMemo(() => {
     const dirty: number[] = [];
@@ -85,9 +134,24 @@ export function TabLabor({
     return dirty;
   }, [models, drafts]);
 
+  const dirtyTmoKeys = useMemo(() => {
+    const keys: string[] = [];
+    for (const m of models) {
+      for (const revNum of orderedRevisionNumbers) {
+        const key = `${m.id}_${revNum}`;
+        const savedVal = normalizeTmoHours(savedTmoMap[key]);
+        const parsed = parseTmoDraftInput(tmoDrafts[key] ?? '');
+        if (!parsed.valid || parsed.value !== savedVal) {
+          keys.push(key);
+        }
+      }
+    }
+    return keys;
+  }, [models, orderedRevisionNumbers, savedTmoMap, tmoDrafts]);
+
   useEffect(() => {
-    onDirtyChange?.(dirtyModelIds.length > 0);
-  }, [dirtyModelIds.length, onDirtyChange]);
+    onDirtyChange?.(dirtyModelIds.length > 0 || dirtyTmoKeys.length > 0);
+  }, [dirtyModelIds.length, dirtyTmoKeys.length, onDirtyChange]);
 
   useEffect(() => {
     if (
@@ -136,6 +200,55 @@ export function TabLabor({
     savingId,
     deletingId,
     savingQuick,
+    onSaved,
+    onAutoSaveStart,
+    onAutoSaveComplete,
+    onAutoSaveError,
+  ]);
+
+  useEffect(() => {
+    if (!autoSaveEnabled || dirtyTmoKeys.length === 0 || savingAllTmo) {
+      return;
+    }
+    const validEntries: Array<{
+      model_id: number;
+      revision_number: number;
+      tmo_hours: number | null;
+    }> = [];
+    for (const key of dirtyTmoKeys) {
+      const parsed = parseTmoDraftInput(tmoDrafts[key] ?? '');
+      if (!parsed.valid) return;
+      const [mIdStr, revStr] = key.split('_');
+      validEntries.push({
+        model_id: Number(mIdStr),
+        revision_number: Number(revStr),
+        tmo_hours: parsed.value,
+      });
+    }
+    if (validEntries.length === 0) return;
+
+    const timer = window.setTimeout(async () => {
+      onAutoSaveStart?.();
+      try {
+        const res = await adminFetch('/api/admin/tmo/batch', {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ entries: validEntries }),
+        });
+        if (!res.ok) throw new Error('Erro ao salvar TMO.');
+        await onSaved();
+        onAutoSaveComplete?.();
+      } catch {
+        onAutoSaveError?.('Erro ao salvar TMO — tente novamente');
+      }
+    }, 900);
+
+    return () => window.clearTimeout(timer);
+  }, [
+    autoSaveEnabled,
+    dirtyTmoKeys,
+    tmoDrafts,
+    savingAllTmo,
     onSaved,
     onAutoSaveStart,
     onAutoSaveComplete,
@@ -247,6 +360,47 @@ export function TabLabor({
     }
   };
 
+  const handleSaveAllTmo = async () => {
+    const entries: Array<{
+      model_id: number;
+      revision_number: number;
+      tmo_hours: number | null;
+    }> = [];
+    for (const key of dirtyTmoKeys) {
+      const parsed = parseTmoDraftInput(tmoDrafts[key] ?? '');
+      if (!parsed.valid) {
+        onToast('error', 'Existe algum campo de TMO com valor inválido.');
+        return;
+      }
+      const [mIdStr, revStr] = key.split('_');
+      entries.push({
+        model_id: Number(mIdStr),
+        revision_number: Number(revStr),
+        tmo_hours: parsed.value,
+      });
+    }
+    if (entries.length === 0) {
+      onToast('success', 'Nenhuma alteração pendente na tabela de TMO.');
+      return;
+    }
+    setSavingAllTmo(true);
+    try {
+      const res = await adminFetch('/api/admin/tmo/batch', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ entries }),
+      });
+      const json = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(json.error || 'Erro ao salvar TMOs.');
+      await onSaved();
+      onToast('success', 'TMOs (horas) salvos e sincronizados com as revisões.');
+    } catch (e) {
+      onToast('error', e instanceof Error ? e.message : 'Erro ao salvar TMO.');
+    } finally {
+      setSavingAllTmo(false);
+    }
+  };
+
   return (
     <div className="space-y-6">
       {/* Cabeçalho e regra operacional */}
@@ -258,10 +412,10 @@ export function TabLabor({
             </div>
             <div>
               <h2 className="font-display text-lg font-bold text-ink">
-                Mão de Obra por Motocicleta
+                Mão de Obra e TMO por Motocicleta
               </h2>
               <p className="mt-0.5 text-xs text-ink-muted">
-                Defina o valor fixo da mão de obra por modelo. Aplicado automaticamente nos cards e no orçamento do WhatsApp.
+                Defina o valor fixo da mão de obra (R$) e o tempo de mão de obra (TMO em horas) de cada revisão.
               </p>
             </div>
           </div>
@@ -468,6 +622,93 @@ export function TabLabor({
                   );
                 })
               )}
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      {/* Tabela TMO (Tempo de Mão de Obra em Horas) 1ª à 7ª Revisão */}
+      <div className="overflow-hidden rounded-2xl border border-border bg-card shadow-xs">
+        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-border px-5 py-4">
+          <div className="flex items-center gap-2.5">
+            <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-surface-neutral text-brand-text">
+              <Clock className="h-4 w-4" />
+            </div>
+            <div>
+              <h3 className="font-display text-base font-bold text-ink">
+                TMO por Revisão (Tempo em Horas — 1ª a 7ª)
+              </h3>
+              <p className="text-[11px] text-ink-muted">
+                Sincronizado automaticamente com a aba &ldquo;Revisões&rdquo;, com o site público e com o resumo do WhatsApp.
+              </p>
+            </div>
+          </div>
+
+          <button
+            type="button"
+            disabled={savingAllTmo || dirtyTmoKeys.length === 0}
+            onClick={() => void handleSaveAllTmo()}
+            className="inline-flex items-center gap-1.5 rounded-xl bg-brand px-4 py-2 text-xs font-bold text-on-brand transition-colors hover:bg-brand-hover disabled:opacity-45"
+          >
+            <Save className="h-3.5 w-3.5" />
+            {savingAllTmo
+              ? 'Salvando TMOs...'
+              : dirtyTmoKeys.length > 0
+                ? `Salvar TMOs (${dirtyTmoKeys.length})`
+                : 'TMOs atualizados'}
+          </button>
+        </div>
+
+        <div className="overflow-x-auto">
+          <table className="w-full border-collapse text-left text-xs">
+            <thead>
+              <tr className="border-b border-border bg-surface text-[11px] font-bold uppercase tracking-wider text-ink-muted">
+                <th className="sticky left-0 z-10 bg-surface px-4 py-3">Modelo</th>
+                {orderedRevisionNumbers.map((revNum) => (
+                  <th key={revNum} className="px-2.5 py-3 text-center whitespace-nowrap">
+                    {revNum}ª (h)
+                  </th>
+                ))}
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-border/70">
+              {filteredModels.map((model) => (
+                <tr key={`tmo-row-${model.id}`} className="hover:bg-surface/60">
+                  <td className="sticky left-0 z-10 bg-card px-4 py-2.5 font-bold text-ink whitespace-nowrap">
+                    {model.name}
+                  </td>
+                  {orderedRevisionNumbers.map((revNum) => {
+                    const key = `${model.id}_${revNum}`;
+                    const draftVal = tmoDrafts[key] ?? '';
+                    const parsed = parseTmoDraftInput(draftVal);
+                    const isCellDirty = dirtyTmoKeys.includes(key);
+                    return (
+                      <td key={key} className="px-2 py-2 text-center">
+                        <input
+                          type="text"
+                          inputMode="decimal"
+                          value={draftVal}
+                          onChange={(e) =>
+                            setTmoDrafts((prev) => ({
+                              ...prev,
+                              [key]: e.target.value,
+                            }))
+                          }
+                          placeholder="—"
+                          aria-label={`TMO ${model.name} ${revNum}ª revisão`}
+                          className={`w-16 rounded-lg border px-2 py-1 text-center text-xs font-semibold text-ink tabular-nums focus:outline-none ${
+                            !parsed.valid
+                              ? 'border-brand bg-brand-soft'
+                              : isCellDirty
+                                ? 'border-brand/60 bg-brand-soft/40 focus:border-brand'
+                                : 'border-border bg-card focus:border-brand'
+                          }`}
+                        />
+                      </td>
+                    );
+                  })}
+                </tr>
+              ))}
             </tbody>
           </table>
         </div>

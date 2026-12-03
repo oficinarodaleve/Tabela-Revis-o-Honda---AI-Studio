@@ -18,12 +18,14 @@ import {
   getLastPriceSync,
   getPublicTrackingConfig,
   getSeoSettings,
+  getSettingValue,
   getVisualBuilderConfig,
   listAllModelsOrdered,
   listFaqsOrdered,
   listPartsOrdered,
   listRevisionPartsOrdered,
   listRevisionTabsOrdered,
+  listRevisionTmoOrdered,
   listSegmentsOrdered,
   listVisibleModelsOrdered,
   maskSecret,
@@ -38,6 +40,7 @@ import {
   parts,
   revisionParts,
   revisionTabs,
+  revisionTmo,
   segments,
   siteSettings,
   uploadedFiles,
@@ -64,16 +67,24 @@ import { fetchMicroWorkRelatorio } from './src/server/relatorio.ts';
 import {
   claimInitialPanelPassword,
   clearFailedAttempts,
+  clearPanelSessionCookie,
   extractBearerFromRequest,
+  extractPanelTokenFromRequest,
   isPanelPasswordConfigured,
   isRateLimited,
+  isSameOriginOrCustomHeader,
   issuePanelToken,
   recordFailedAttempt,
   requirePanelAuth,
+  setPanelSessionCookie,
   verifyPanelPassword,
   verifyPanelToken,
 } from './src/server/panelAuth.ts';
-import { INITIAL_SEO_SETTINGS } from './src/server/seedData.ts';
+import {
+  INITIAL_SEO_SETTINGS,
+  UPCOMING_APRIL_2026_MODEL_TEMPLATES,
+  getDefaultTmoByModelName,
+} from './src/server/seedData.ts';
 
 resetBoxSyncLockOnStartup();
 startWeeklySyncScheduler();
@@ -312,6 +323,11 @@ function formatPartRow(row: typeof parts.$inferSelect) {
       row.microworkPrice !== null && row.microworkPrice !== undefined
         ? Number(row.microworkPrice)
         : null,
+    manual_fallback_price:
+      row.manualFallbackPrice !== null && row.manualFallbackPrice !== undefined
+        ? Number(row.manualFallbackPrice)
+        : null,
+    manual_fallback_updated_at: row.manualFallbackUpdatedAt || null,
     sync_status: row.syncStatus || '',
     updated_at: row.updatedAt || '',
   };
@@ -346,6 +362,22 @@ function formatRevisionPartRow(row: typeof revisionParts.$inferSelect) {
     part_code: row.partCode,
     quantity: Number(row.quantity),
   };
+}
+
+function formatRevisionTmoRow(row: typeof revisionTmo.$inferSelect) {
+  return {
+    id: row.id,
+    model_id: row.modelId,
+    revision_number: row.revisionNumber,
+    tmo_hours: Number(row.tmoHours),
+  };
+}
+
+function parseOptionalTmoHours(raw: unknown): number | null {
+  if (raw === null || raw === undefined || raw === '') return null;
+  const num = Number(String(raw).replace(',', '.'));
+  if (!Number.isFinite(num) || num < 0) return null;
+  return Number(Math.min(999, num).toFixed(2));
 }
 
 function formatFaqRow(row: typeof faqs.$inferSelect) {
@@ -411,6 +443,7 @@ async function buildPublicBootstrapPayload() {
     revisionTabRows,
     partRows,
     revisionPartRows,
+    revisionTmoRows,
     faqRows,
     seo,
     lastPriceSync,
@@ -425,6 +458,7 @@ async function buildPublicBootstrapPayload() {
     listRevisionTabsOrdered(true),
     listPartsOrdered(false),
     listRevisionPartsOrdered(),
+    listRevisionTmoOrdered(),
     listFaqsOrdered(),
     getSeoSettings(),
     getLastPriceSync(),
@@ -460,6 +494,7 @@ async function buildPublicBootstrapPayload() {
     revision_tabs: revisionTabRows.map(formatRevisionTabRow),
     parts: partRows.map(formatPartRow),
     revision_parts: revisionPartRows.map(formatRevisionPartRow),
+    revision_tmo: revisionTmoRows.map(formatRevisionTmoRow),
     faqs: faqRows.map(formatFaqRow),
     seo,
     last_price_sync: lastPriceSync,
@@ -490,10 +525,16 @@ app.get('/api/public/bootstrap', async (_req, res) => {
 app.get('/api/panel/status', async (req, res) => {
   try {
     const configured = await isPanelPasswordConfigured();
-    const token = extractBearerFromRequest(req);
-    const unlocked = configured && verifyPanelToken(token);
+    const incomingToken = extractPanelTokenFromRequest(req);
+    const unlocked = configured && verifyPanelToken(incomingToken);
     res.setHeader('Cache-Control', 'no-store');
-    res.json({ configured, unlocked });
+    if (unlocked) {
+      const refreshedToken = issuePanelToken();
+      setPanelSessionCookie(res, refreshedToken);
+      res.json({ configured, unlocked: true, token: refreshedToken });
+      return;
+    }
+    res.json({ configured, unlocked: false });
   } catch (err) {
     console.error('Error in GET /api/panel/status:', err);
     res.status(500).json({ error: 'Falha ao verificar estado de acesso do painel.' });
@@ -510,6 +551,7 @@ app.post('/api/panel/claim', async (req, res) => {
       return;
     }
     const token = issuePanelToken();
+    setPanelSessionCookie(res, token);
     res.json({ ok: true, token });
   } catch (err) {
     console.error('Error in POST /api/panel/claim:', err);
@@ -552,11 +594,26 @@ app.post('/api/panel/unlock', async (req, res) => {
 
     clearFailedAttempts(clientIp);
     const token = issuePanelToken();
+    setPanelSessionCookie(res, token);
     res.json({ ok: true, token });
   } catch (err) {
     console.error('Error in POST /api/panel/unlock:', err);
     res.status(500).json({ error: 'Falha ao validar a senha de acesso.' });
   }
+});
+
+app.post('/api/panel/logout', (req, res) => {
+  if (!extractBearerFromRequest(req) && !isSameOriginOrCustomHeader(req)) {
+    res.setHeader('Cache-Control', 'no-store');
+    res.status(403).json({
+      code: 'CSRF_CHECK_FAILED',
+      error: 'Origem da requisição não autorizada.',
+    });
+    return;
+  }
+  clearPanelSessionCookie(res);
+  res.setHeader('Cache-Control', 'no-store');
+  res.json({ ok: true });
 });
 
 // Snapshot em cache (leitura não-destrutiva para evitar tela zerada se o MicroWork estiver ocupado/indisponível)
@@ -589,8 +646,15 @@ app.post('/api/box/sync', requirePanelAuth, async (req, res) => {
 
     res.setHeader('Cache-Control', 'no-store');
     if (!result.ok) {
-      res.status(result.status || 502).json({
+      const isUpstreamAuthFailure =
+        result.status === 401 ||
+        result.status === 403 ||
+        result.code === 'MICROWORK_AUTH_ERROR' ||
+        result.code === 'MICROWORK_FORBIDDEN';
+      const httpStatus = isUpstreamAuthFailure ? 502 : result.status || 502;
+      res.status(httpStatus).json({
         code: result.code || 'MICROWORK_ERROR',
+        ...(result.status ? { upstream_status: result.status } : {}),
         error: result.errorMessage || 'Falha ao consultar a grade de O.S. do MicroWork.',
         ...(result.startedAt ? { started_at: result.startedAt } : {}),
         ...(result.elapsedSeconds !== undefined ? { elapsed_seconds: result.elapsedSeconds } : {}),
@@ -685,13 +749,21 @@ app.post('/api/relatorio/sync', requirePanelAuth, async (req, res) => {
 
     res.setHeader('Cache-Control', 'no-store');
     if (!result.ok) {
-      const safeStatus = result.status && result.status >= 400 && result.status < 500
-        ? result.status
-        : result.status === 504
-          ? 504
-          : 502;
+      const isUpstreamAuthFailure =
+        result.status === 401 ||
+        result.status === 403 ||
+        result.code === 'MICROWORK_AUTH_ERROR' ||
+        result.code === 'MICROWORK_FORBIDDEN';
+      const safeStatus = isUpstreamAuthFailure
+        ? 502
+        : result.status && result.status >= 400 && result.status < 500
+          ? result.status
+          : result.status === 504
+            ? 504
+            : 502;
       res.status(safeStatus).json({
         code: result.code || 'MICROWORK_ERROR',
+        ...(result.status ? { upstream_status: result.status } : {}),
         error: result.errorMessage || 'Falha ao consultar o relatório da oficina no MicroWork.',
         ...(result.stage ? { stage: result.stage } : {}),
         ...(result.missingVars ? { missingVars: result.missingVars } : {}),
@@ -798,9 +870,11 @@ app.get('/api/admin/bootstrap', requireAuth, async (_req: AuthRequest, res: Resp
       revisionTabRows,
       partRows,
       revisionPartRows,
+      revisionTmoRows,
       faqRows,
       seo,
       lastPriceSync,
+      lastPriceSyncLogRaw,
       mapsRow,
       mwRow,
       customRow,
@@ -812,9 +886,11 @@ app.get('/api/admin/bootstrap', requireAuth, async (_req: AuthRequest, res: Resp
       listRevisionTabsOrdered(false),
       listPartsOrdered(true),
       listRevisionPartsOrdered(),
+      listRevisionTmoOrdered(),
       listFaqsOrdered(),
       getSeoSettings(),
       getLastPriceSync(),
+      getSettingValue('last_price_sync_log'),
       getIntegrationRow('google_maps'),
       getIntegrationRow('microwork'),
       getIntegrationRow('custom_integrations'),
@@ -847,15 +923,61 @@ app.get('/api/admin/bootstrap', requireAuth, async (_req: AuthRequest, res: Resp
     );
     const customIntegrations = customRow ? JSON.parse(customRow.configJson) : [];
 
+    let lastPriceSyncLog: Record<string, unknown> | null = null;
+    if (lastPriceSyncLogRaw) {
+      try {
+        const parsedLog = JSON.parse(lastPriceSyncLogRaw) as Record<string, unknown> | null;
+        if (parsedLog && typeof parsedLog === 'object') {
+          lastPriceSyncLog = {
+            success: Boolean(parsedLog.success),
+            timestamp: typeof parsedLog.timestamp === 'string' ? parsedLog.timestamp : '',
+            updatedCount: Number(parsedLog.updatedCount || 0),
+            preservedCount: Number(parsedLog.preservedCount || 0),
+            manualCount: Number(parsedLog.manualCount || 0),
+            contingencyCount: Number(parsedLog.contingencyCount || 0),
+            contingencyCodes: Array.isArray(parsedLog.contingencyCodes)
+              ? parsedLog.contingencyCodes.map((c) => String(c))
+              : [],
+            updatedCodes: Array.isArray(parsedLog.updatedCodes)
+              ? parsedLog.updatedCodes.map((c) => String(c))
+              : [],
+            notFoundCodes: Array.isArray(parsedLog.notFoundCodes)
+              ? parsedLog.notFoundCodes.map((c) => String(c))
+              : [],
+            companyNotFoundCodes: Array.isArray(parsedLog.companyNotFoundCodes)
+              ? parsedLog.companyNotFoundCodes.map((c) => String(c))
+              : [],
+            zeroOrNullCodes: Array.isArray(parsedLog.zeroOrNullCodes)
+              ? parsedLog.zeroOrNullCodes.map((c) => String(c))
+              : [],
+            errorDetails: Array.isArray(parsedLog.errorDetails)
+              ? parsedLog.errorDetails
+                  .filter((e): e is Record<string, unknown> => Boolean(e && typeof e === 'object'))
+                  .map((e) => ({
+                    code: String(e.code || ''),
+                    detail: String(e.detail || ''),
+                  }))
+              : [],
+            message: typeof parsedLog.message === 'string' ? parsedLog.message : '',
+          };
+        }
+      } catch {
+        lastPriceSyncLog = null;
+      }
+    }
+
     res.json({
       models: modelRows.map(formatModelRow),
       segments: segmentRows.map(formatSegmentRow),
       revision_tabs: revisionTabRows.map(formatRevisionTabRow),
       parts: partRows.map(formatPartRow),
       revision_parts: revisionPartRows.map(formatRevisionPartRow),
+      revision_tmo: revisionTmoRows.map(formatRevisionTmoRow),
+      model_templates: UPCOMING_APRIL_2026_MODEL_TEMPLATES,
       faqs: faqRows.map(formatFaqRow),
       seo,
       last_price_sync: lastPriceSync,
+      last_price_sync_log: lastPriceSyncLog,
       calculator_settings: calculatorSettings,
       integrations: {
         google_maps: {
@@ -894,17 +1016,32 @@ app.get('/api/admin/bootstrap', requireAuth, async (_req: AuthRequest, res: Resp
   }
 });
 
-// Aba 1: Revisões (update model + revision parts)
+// Aba 1: Revisões (update model + revision parts + optional TMO)
 app.put(
   '/api/admin/revisions/:modelId/:revisionNumber',
   requireAuth,
   async (req: AuthRequest, res: Response) => {
     const modelId = Number(req.params.modelId);
     const revisionNumber = Number(req.params.revisionNumber);
-    const { items } = req.body as { items: Array<{ part_code: string; quantity: number }> };
+    const { items, tmo_hours } = req.body as {
+      items: Array<{ part_code: string; quantity: number }>;
+      tmo_hours?: number | string | null;
+    };
 
     if (!Number.isFinite(modelId) || !Number.isFinite(revisionNumber) || !Array.isArray(items)) {
       res.status(400).json({ error: 'Dados inválidos.' });
+      return;
+    }
+
+    const hasTmoField = tmo_hours !== undefined;
+    const parsedTmo = hasTmoField ? parseOptionalTmoHours(tmo_hours) : null;
+    if (
+      hasTmoField &&
+      tmo_hours !== null &&
+      tmo_hours !== '' &&
+      parsedTmo === null
+    ) {
+      res.status(400).json({ error: 'Informe um valor válido de TMO em horas (>= 0).' });
       return;
     }
 
@@ -930,23 +1067,249 @@ app.put(
         if (rows.length > 0) {
           await tx.insert(revisionParts).values(rows);
         }
+
+        if (hasTmoField) {
+          if (parsedTmo === null) {
+            await tx
+              .delete(revisionTmo)
+              .where(
+                and(
+                  eq(revisionTmo.modelId, modelId),
+                  eq(revisionTmo.revisionNumber, revisionNumber)
+                )
+              );
+          } else {
+            await tx
+              .insert(revisionTmo)
+              .values({
+                modelId,
+                revisionNumber,
+                tmoHours: parsedTmo,
+              })
+              .onConflictDoUpdate({
+                target: [revisionTmo.modelId, revisionTmo.revisionNumber],
+                set: { tmoHours: parsedTmo },
+              });
+          }
+        }
       });
 
-      const updated = await db
-        .select()
-        .from(revisionParts)
+      const [updated, tmoRow] = await Promise.all([
+        db
+          .select()
+          .from(revisionParts)
+          .where(
+            and(
+              eq(revisionParts.modelId, modelId),
+              eq(revisionParts.revisionNumber, revisionNumber)
+            )
+          )
+          .orderBy(asc(revisionParts.id)),
+        db
+          .select()
+          .from(revisionTmo)
+          .where(
+            and(
+              eq(revisionTmo.modelId, modelId),
+              eq(revisionTmo.revisionNumber, revisionNumber)
+            )
+          ),
+      ]);
+
+      res.json({
+        ok: true,
+        items: updated.map(formatRevisionPartRow),
+        tmo_hours: tmoRow[0] ? Number(tmoRow[0].tmoHours) : null,
+      });
+    } catch (err) {
+      console.error('Error updating revision parts:', err);
+      res.status(500).json({ error: 'Falha ao salvar itens da revisão.' });
+    }
+  }
+);
+
+app.put(
+  '/api/admin/tmo/batch',
+  requireAuth,
+  async (req: AuthRequest, res: Response) => {
+    const { entries } = req.body as {
+      entries?: Array<{
+        model_id?: number;
+        revision_number?: number;
+        tmo_hours?: number | string | null;
+      }>;
+    };
+
+    if (!Array.isArray(entries)) {
+      res.status(400).json({ error: 'Lista de TMOs inválida.' });
+      return;
+    }
+
+    try {
+      await ensureDatabaseSeeded();
+      await db.transaction(async (tx) => {
+        for (const entry of entries) {
+          const modelId = Number(entry.model_id);
+          const revisionNumber = Number(entry.revision_number);
+          if (
+            !Number.isFinite(modelId) ||
+            modelId <= 0 ||
+            !Number.isFinite(revisionNumber) ||
+            revisionNumber < 1 ||
+            revisionNumber > 7
+          ) {
+            continue;
+          }
+          const parsed = parseOptionalTmoHours(entry.tmo_hours);
+          if (parsed === null) {
+            await tx
+              .delete(revisionTmo)
+              .where(
+                and(
+                  eq(revisionTmo.modelId, modelId),
+                  eq(revisionTmo.revisionNumber, revisionNumber)
+                )
+              );
+          } else {
+            await tx
+              .insert(revisionTmo)
+              .values({
+                modelId,
+                revisionNumber,
+                tmoHours: parsed,
+              })
+              .onConflictDoUpdate({
+                target: [revisionTmo.modelId, revisionTmo.revisionNumber],
+                set: { tmoHours: parsed },
+              });
+          }
+        }
+      });
+
+      const updatedTmo = await listRevisionTmoOrdered();
+      res.json({ ok: true, revision_tmo: updatedTmo.map(formatRevisionTmoRow) });
+    } catch (err) {
+      console.error('Error batch updating TMO:', err);
+      res.status(500).json({ error: 'Falha ao salvar TMOs em lote.' });
+    }
+  }
+);
+
+app.put(
+  '/api/admin/tmo/:modelId/:revisionNumber',
+  requireAuth,
+  async (req: AuthRequest, res: Response) => {
+    const modelId = Number(req.params.modelId);
+    const revisionNumber = Number(req.params.revisionNumber);
+    const { tmo_hours } = req.body as { tmo_hours?: number | string | null };
+
+    if (
+      !Number.isFinite(modelId) ||
+      modelId <= 0 ||
+      !Number.isFinite(revisionNumber) ||
+      revisionNumber < 1 ||
+      revisionNumber > 7
+    ) {
+      res.status(400).json({ error: 'Modelo ou revisão inválido.' });
+      return;
+    }
+
+    const parsed = parseOptionalTmoHours(tmo_hours);
+    if (tmo_hours !== null && tmo_hours !== undefined && tmo_hours !== '' && parsed === null) {
+      res.status(400).json({ error: 'Informe um TMO válido em horas (>= 0).' });
+      return;
+    }
+
+    try {
+      await ensureDatabaseSeeded();
+      if (parsed === null) {
+        await db
+          .delete(revisionTmo)
+          .where(
+            and(
+              eq(revisionTmo.modelId, modelId),
+              eq(revisionTmo.revisionNumber, revisionNumber)
+            )
+          );
+      } else {
+        await db
+          .insert(revisionTmo)
+          .values({
+            modelId,
+            revisionNumber,
+            tmoHours: parsed,
+          })
+          .onConflictDoUpdate({
+            target: [revisionTmo.modelId, revisionTmo.revisionNumber],
+            set: { tmoHours: parsed },
+          });
+      }
+      res.json({ ok: true, model_id: modelId, revision_number: revisionNumber, tmo_hours: parsed });
+    } catch (err) {
+      console.error('Error updating single TMO:', err);
+      res.status(500).json({ error: 'Falha ao salvar TMO da revisão.' });
+    }
+  }
+);
+
+app.delete(
+  '/api/admin/revisions/:modelId/:revisionNumber/parts',
+  requireAuth,
+  async (req: AuthRequest, res: Response) => {
+    const modelId = Number(req.params.modelId);
+    const revisionNumber = Number(req.params.revisionNumber);
+    if (
+      !Number.isFinite(modelId) ||
+      modelId <= 0 ||
+      !Number.isFinite(revisionNumber) ||
+      revisionNumber < 1 ||
+      revisionNumber > 7
+    ) {
+      res.status(400).json({ error: 'Modelo ou revisão inválido.' });
+      return;
+    }
+
+    try {
+      await ensureDatabaseSeeded();
+      const deleted = await db
+        .delete(revisionParts)
         .where(
           and(
             eq(revisionParts.modelId, modelId),
             eq(revisionParts.revisionNumber, revisionNumber)
           )
         )
-        .orderBy(asc(revisionParts.id));
+        .returning({ id: revisionParts.id });
 
-      res.json({ ok: true, items: updated.map(formatRevisionPartRow) });
+      res.json({ ok: true, deleted_count: deleted.length });
     } catch (err) {
-      console.error('Error updating revision parts:', err);
-      res.status(500).json({ error: 'Falha ao salvar itens da revisão.' });
+      console.error('Error clearing model revision parts:', err);
+      res.status(500).json({ error: 'Falha ao excluir peças deste modelo na revisão.' });
+    }
+  }
+);
+
+app.delete(
+  '/api/admin/revisions/by-revision/:revisionNumber/parts',
+  requireAuth,
+  async (req: AuthRequest, res: Response) => {
+    const revisionNumber = Number(req.params.revisionNumber);
+    if (!Number.isFinite(revisionNumber) || revisionNumber < 1 || revisionNumber > 7) {
+      res.status(400).json({ error: 'Número de revisão inválido.' });
+      return;
+    }
+
+    try {
+      await ensureDatabaseSeeded();
+      const deleted = await db
+        .delete(revisionParts)
+        .where(eq(revisionParts.revisionNumber, revisionNumber))
+        .returning({ id: revisionParts.id });
+
+      res.json({ ok: true, revision_number: revisionNumber, deleted_count: deleted.length });
+    } catch (err) {
+      console.error('Error clearing all models revision parts:', err);
+      res.status(500).json({ error: 'Falha ao excluir peças de todos os modelos nesta revisão.' });
     }
   }
 );
@@ -966,15 +1329,24 @@ app.post('/api/admin/revisions/clone', requireAuth, async (req: AuthRequest, res
 
   try {
     await ensureDatabaseSeeded();
-    const sourceItems = await db
-      .select({
-        modelId: revisionParts.modelId,
-        partCode: revisionParts.partCode,
-        quantity: revisionParts.quantity,
-      })
-      .from(revisionParts)
-      .where(eq(revisionParts.revisionNumber, src))
-      .orderBy(asc(revisionParts.id));
+    const [sourceItems, sourceTmo] = await Promise.all([
+      db
+        .select({
+          modelId: revisionParts.modelId,
+          partCode: revisionParts.partCode,
+          quantity: revisionParts.quantity,
+        })
+        .from(revisionParts)
+        .where(eq(revisionParts.revisionNumber, src))
+        .orderBy(asc(revisionParts.id)),
+      db
+        .select({
+          modelId: revisionTmo.modelId,
+          tmoHours: revisionTmo.tmoHours,
+        })
+        .from(revisionTmo)
+        .where(eq(revisionTmo.revisionNumber, src)),
+    ]);
 
     await db.transaction(async (tx) => {
       await tx.delete(revisionParts).where(eq(revisionParts.revisionNumber, tgt));
@@ -987,11 +1359,24 @@ app.post('/api/admin/revisions/clone', requireAuth, async (req: AuthRequest, res
       for (let i = 0; i < rows.length; i += 400) {
         await tx.insert(revisionParts).values(rows.slice(i, i + 400));
       }
+
+      await tx.delete(revisionTmo).where(eq(revisionTmo.revisionNumber, tgt));
+      if (sourceTmo.length > 0) {
+        const tmoRows = sourceTmo.map((t) => ({
+          modelId: t.modelId,
+          revisionNumber: tgt,
+          tmoHours: t.tmoHours,
+        }));
+        for (let i = 0; i < tmoRows.length; i += 400) {
+          await tx.insert(revisionTmo).values(tmoRows.slice(i, i + 400));
+        }
+      }
     });
 
     res.json({
       ok: true,
       copied_count: sourceItems.length,
+      copied_tmo_count: sourceTmo.length,
       source_revision: src,
       target_revision: tgt,
     });
@@ -1003,12 +1388,22 @@ app.post('/api/admin/revisions/clone', requireAuth, async (req: AuthRequest, res
 
 // Aba 2: Preços e Peças
 app.post('/api/admin/parts', requireAuth, async (req: AuthRequest, res: Response) => {
-  const { code, description, unit, default_qty, price, mode, is_optional } = req.body as {
+  const {
+    code,
+    description,
+    unit,
+    default_qty,
+    price,
+    manual_fallback_price,
+    mode,
+    is_optional,
+  } = req.body as {
     code?: string;
     description?: string;
     unit?: string;
     default_qty?: number;
     price?: number;
+    manual_fallback_price?: number | null;
     mode?: string;
     is_optional?: boolean;
   };
@@ -1028,9 +1423,22 @@ app.post('/api/admin/parts', requireAuth, async (req: AuthRequest, res: Response
       return;
     }
 
-    const numPrice = Number(price || 0);
+    const numPrice = Math.max(0, Number(price || 0) || 0);
+    const parsedExplicitFallback =
+      manual_fallback_price !== null &&
+      manual_fallback_price !== undefined &&
+      Number.isFinite(Number(manual_fallback_price)) &&
+      Number(manual_fallback_price) > 0
+        ? Number(manual_fallback_price)
+        : null;
+    const effectiveFallback = parsedExplicitFallback ?? (numPrice > 0 ? numPrice : null);
     const partMode = mode === 'manual' ? 'manual' : 'auto';
-    const status = partMode === 'manual' ? 'Manual' : 'Aguardando sync';
+    const status =
+      partMode === 'manual'
+        ? 'Manual'
+        : effectiveFallback !== null
+          ? 'Contingência inicial salva (aguardando sync)'
+          : 'Aguardando sync';
     const cleanUnit = (unit || 'UN').trim().toUpperCase().slice(0, 16) || 'UN';
 
     const [created] = await db.transaction(async (tx) => {
@@ -1045,6 +1453,8 @@ app.post('/api/admin/parts', requireAuth, async (req: AuthRequest, res: Response
           mode: partMode,
           isOptional: is_optional ? 1 : 0,
           microworkPrice: null,
+          manualFallbackPrice: effectiveFallback,
+          manualFallbackUpdatedAt: effectiveFallback !== null ? nowIso : null,
           syncStatus: status,
           updatedAt: nowIso,
         })
@@ -1075,6 +1485,8 @@ app.put('/api/admin/parts/batch', requireAuth, async (req: AuthRequest, res: Res
       description: string;
       unit: string;
       price: number;
+      manual_fallback_price?: number | null;
+      apply_contingency?: boolean;
       mode: 'auto' | 'manual';
       is_optional: boolean;
     }>;
@@ -1090,30 +1502,77 @@ app.put('/api/admin/parts/batch', requireAuth, async (req: AuthRequest, res: Res
     const nowIso = new Date().toISOString();
 
     await db.transaction(async (tx) => {
+      const existingRows = await tx.select().from(parts);
+      const existingByCode = new Map(existingRows.map((row) => [row.code, row]));
+
       for (const c of changes) {
         const nextCode = c.code.trim();
         const origCode = c.original_code.trim();
         if (!nextCode || !origCode) continue;
 
-        const nextStatus = c.mode === 'manual' ? 'Manual' : 'Atualizado no Gestor';
+        const oldPart = existingByCode.get(origCode);
         const cleanUnit = (c.unit || 'UN').trim().toUpperCase().slice(0, 16) || 'UN';
+        const nextMode = c.mode === 'manual' ? 'manual' : 'auto';
+
+        const requestedPrice = Math.max(0, Number(c.price || 0) || 0);
+        const oldFallback =
+          oldPart?.manualFallbackPrice !== null && oldPart?.manualFallbackPrice !== undefined
+            ? Number(oldPart.manualFallbackPrice)
+            : null;
+
+        let nextFallback: number | null = oldFallback;
+        if (c.manual_fallback_price !== undefined) {
+          const parsedFallback = Number(c.manual_fallback_price);
+          nextFallback =
+            c.manual_fallback_price !== null &&
+            Number.isFinite(parsedFallback) &&
+            parsedFallback > 0
+              ? parsedFallback
+              : null;
+        } else if (nextFallback === null && requestedPrice > 0) {
+          nextFallback = requestedPrice;
+        }
+
+        const fallbackChanged = nextFallback !== oldFallback;
+        const nextFallbackUpdatedAt = fallbackChanged
+          ? nextFallback !== null
+            ? nowIso
+            : null
+          : oldPart?.manualFallbackUpdatedAt ?? (nextFallback !== null ? nowIso : null);
+
+        let effectivePrice = requestedPrice;
+        let nextStatus = oldPart?.syncStatus || 'Atualizado no Gestor';
+
+        if (c.apply_contingency && nextFallback !== null && nextFallback > 0) {
+          effectivePrice = nextFallback;
+          nextStatus = 'Contingência (preço manual aplicado)';
+        } else if (nextMode === 'manual') {
+          nextStatus = 'Manual';
+        } else if (
+          !oldPart ||
+          oldPart.mode !== nextMode ||
+          Math.abs(Number(oldPart.price) - effectivePrice) > 0.0001
+        ) {
+          nextStatus = 'Atualizado no Gestor';
+        }
 
         if (nextCode !== origCode) {
           const linkedRevParts = await tx
             .select()
             .from(revisionParts)
             .where(eq(revisionParts.partCode, origCode));
-          const [oldPart] = await tx.select().from(parts).where(eq(parts.code, origCode));
           if (oldPart) {
             await tx.insert(parts).values({
               code: nextCode,
               description: c.description.trim(),
               unit: cleanUnit,
               defaultQty: oldPart.defaultQty,
-              price: Number(c.price || 0),
-              mode: c.mode === 'manual' ? 'manual' : 'auto',
+              price: effectivePrice,
+              mode: nextMode,
               isOptional: c.is_optional ? 1 : 0,
               microworkPrice: oldPart.microworkPrice,
+              manualFallbackPrice: nextFallback,
+              manualFallbackUpdatedAt: nextFallbackUpdatedAt,
               syncStatus: nextStatus,
               updatedAt: nowIso,
             });
@@ -1131,21 +1590,25 @@ app.put('/api/admin/parts/batch', requireAuth, async (req: AuthRequest, res: Res
             .set({
               description: c.description.trim(),
               unit: cleanUnit,
-              price: Number(c.price || 0),
-              mode: c.mode === 'manual' ? 'manual' : 'auto',
+              price: effectivePrice,
+              mode: nextMode,
               isOptional: c.is_optional ? 1 : 0,
+              manualFallbackPrice: nextFallback,
+              manualFallbackUpdatedAt: nextFallbackUpdatedAt,
               syncStatus: nextStatus,
               updatedAt: nowIso,
             })
             .where(eq(parts.code, origCode));
         }
 
-        await tx.insert(partPrices).values({
-          partCode: nextCode,
-          price: Number(c.price || 0),
-          updatedAt: nowIso,
-          source: 'gestor_edit',
-        });
+        if (!oldPart || Math.abs(Number(oldPart.price) - effectivePrice) > 0.0001) {
+          await tx.insert(partPrices).values({
+            partCode: nextCode,
+            price: effectivePrice,
+            updatedAt: nowIso,
+            source: c.apply_contingency ? 'contingency_manual' : 'gestor_edit',
+          });
+        }
       }
     });
 
@@ -1194,17 +1657,32 @@ app.post('/api/admin/prices/sync', requireAuth, async (_req: AuthRequest, res: R
 });
 
 // Aba 3: Modelos e Fotos
+app.get('/api/admin/model-templates', requireAuth, (_req: AuthRequest, res: Response) => {
+  res.json({ templates: UPCOMING_APRIL_2026_MODEL_TEMPLATES });
+});
+
 app.post('/api/admin/models', requireAuth, async (req: AuthRequest, res: Response) => {
-  const { name, segment_slug, image_url, hidden, labor_price, oil_liters, oil_sale_mode } =
-    req.body as {
-      name?: string;
-      segment_slug?: string;
-      image_url?: string;
-      hidden?: boolean;
-      labor_price?: number | null;
-      oil_liters?: number | string | null;
-      oil_sale_mode?: string;
-    };
+  const {
+    name,
+    segment_slug,
+    image_url,
+    hidden,
+    labor_price,
+    oil_liters,
+    oil_sale_mode,
+    template_key,
+    tmo_by_revision,
+  } = req.body as {
+    name?: string;
+    segment_slug?: string;
+    image_url?: string;
+    hidden?: boolean;
+    labor_price?: number | null;
+    oil_liters?: number | string | null;
+    oil_sale_mode?: string;
+    template_key?: string;
+    tmo_by_revision?: number[];
+  };
   if (!name?.trim()) {
     res.status(400).json({ error: 'Nome do modelo é obrigatório.' });
     return;
@@ -1216,21 +1694,60 @@ app.post('/api/admin/models', requireAuth, async (req: AuthRequest, res: Respons
       .select({ maxSort: max(models.sortOrder) })
       .from(models);
 
-    const [created] = await db
-      .insert(models)
-      .values({
-        name: name.trim(),
-        segmentSlug: segment_slug || 'cub_scooter',
-        imageUrl: image_url || '',
-        hidden: hidden ? 1 : 0,
-        sortOrder: Number(maxSort ?? 0) + 1,
-        laborPrice: parseOptionalLaborPrice(labor_price),
-        oilLiters: parseOptionalOilLiters(oil_liters),
-        oilSaleMode: parseOilSaleMode(oil_sale_mode),
-      })
-      .returning();
+    const matchedTemplate = template_key
+      ? UPCOMING_APRIL_2026_MODEL_TEMPLATES.find((t) => t.key === template_key)
+      : undefined;
 
-    res.json({ model: formatModelRow(created) });
+    const cleanName = name.trim();
+    const resolvedTmos =
+      Array.isArray(tmo_by_revision) && tmo_by_revision.length > 0
+        ? tmo_by_revision
+        : matchedTemplate?.tmo_by_revision || getDefaultTmoByModelName(cleanName);
+
+    const result = await db.transaction(async (tx) => {
+      const [created] = await tx
+        .insert(models)
+        .values({
+          name: cleanName,
+          segmentSlug: segment_slug || matchedTemplate?.segment_slug || 'cub_scooter',
+          imageUrl: image_url || matchedTemplate?.image_url || '',
+          hidden: hidden ? 1 : 0,
+          sortOrder: Number(maxSort ?? 0) + 1,
+          laborPrice: parseOptionalLaborPrice(labor_price),
+          oilLiters: parseOptionalOilLiters(
+            oil_liters !== undefined ? oil_liters : matchedTemplate?.oil_liters
+          ),
+          oilSaleMode: parseOilSaleMode(oil_sale_mode || matchedTemplate?.oil_sale_mode),
+        })
+        .returning();
+
+      let createdTmos: Array<typeof revisionTmo.$inferSelect> = [];
+      if (resolvedTmos && resolvedTmos.length > 0) {
+        const tmoValues = resolvedTmos
+          .slice(0, 7)
+          .map((hours, idx) => ({
+            modelId: created.id,
+            revisionNumber: idx + 1,
+            tmoHours: Number(hours),
+          }))
+          .filter((item) => Number.isFinite(item.tmoHours) && item.tmoHours >= 0);
+
+        if (tmoValues.length > 0) {
+          createdTmos = await tx
+            .insert(revisionTmo)
+            .values(tmoValues)
+            .onConflictDoNothing()
+            .returning();
+        }
+      }
+
+      return { created, createdTmos };
+    });
+
+    res.json({
+      model: formatModelRow(result.created),
+      revision_tmo: result.createdTmos.map(formatRevisionTmoRow),
+    });
   } catch (err) {
     console.error('Error creating model:', err);
     res.status(500).json({ error: 'Falha ao criar modelo.' });
@@ -1646,15 +2163,30 @@ app.post('/api/admin/backup/restore', requireAuth, async (req: AuthRequest, res:
         for (const p of payload.parts as Array<Record<string, unknown>>) {
           if (!p.code || !p.description) continue;
           const partCode = String(p.code).trim();
+          const rowPrice = Number(p.price ?? 0);
+          const restoredFallback =
+            p.manual_fallback_price != null && Number(p.manual_fallback_price) > 0
+              ? Number(p.manual_fallback_price)
+              : rowPrice > 0
+                ? rowPrice
+                : null;
+          const restoredFallbackUpdatedAt =
+            typeof p.manual_fallback_updated_at === 'string' && p.manual_fallback_updated_at.trim()
+              ? p.manual_fallback_updated_at
+              : restoredFallback !== null
+                ? String(p.updated_at || nowIso)
+                : null;
           const rowValues = {
             code: partCode,
             description: String(p.description).trim(),
             unit: String(p.unit || 'UN').trim().toUpperCase().slice(0, 16) || 'UN',
             defaultQty: Number(p.default_qty ?? 1),
-            price: Number(p.price ?? 0),
+            price: rowPrice,
             mode: p.mode === 'manual' ? 'manual' : 'auto',
             isOptional: p.is_optional ? 1 : 0,
             microworkPrice: p.microwork_price != null ? Number(p.microwork_price) : null,
+            manualFallbackPrice: restoredFallback,
+            manualFallbackUpdatedAt: restoredFallbackUpdatedAt,
             syncStatus: String(p.sync_status || 'Restaurado'),
             updatedAt: String(p.updated_at || nowIso),
           };
@@ -1671,6 +2203,8 @@ app.post('/api/admin/backup/restore', requireAuth, async (req: AuthRequest, res:
                 mode: rowValues.mode,
                 isOptional: rowValues.isOptional,
                 microworkPrice: rowValues.microworkPrice,
+                manualFallbackPrice: rowValues.manualFallbackPrice,
+                manualFallbackUpdatedAt: rowValues.manualFallbackUpdatedAt,
                 syncStatus: rowValues.syncStatus,
                 updatedAt: rowValues.updatedAt,
               },
@@ -1679,6 +2213,7 @@ app.post('/api/admin/backup/restore', requireAuth, async (req: AuthRequest, res:
       }
 
       if (Array.isArray(payload.models) && payload.models.length > 0) {
+        await tx.delete(revisionTmo);
         await tx.delete(revisionParts);
         await tx.delete(models);
         const modelRows = (payload.models as Array<Record<string, unknown>>)
@@ -1719,6 +2254,29 @@ app.post('/api/admin/backup/restore', requireAuth, async (req: AuthRequest, res:
           }));
         for (let i = 0; i < rpRows.length; i += 400) {
           await tx.insert(revisionParts).values(rpRows.slice(i, i + 400));
+        }
+      }
+
+      if (Array.isArray(payload.revision_tmo)) {
+        await tx.delete(revisionTmo);
+        const existingModels = await tx.select({ id: models.id }).from(models);
+        const modelSet = new Set(existingModels.map((m) => m.id));
+        const tmoRows = (payload.revision_tmo as Array<Record<string, unknown>>)
+          .map((rt) => ({
+            modelId: Number(rt.model_id),
+            revisionNumber: Number(rt.revision_number),
+            tmoHours: parseOptionalTmoHours(rt.tmo_hours),
+          }))
+          .filter(
+            (rt): rt is { modelId: number; revisionNumber: number; tmoHours: number } =>
+              modelSet.has(rt.modelId) &&
+              Number.isFinite(rt.revisionNumber) &&
+              rt.revisionNumber >= 1 &&
+              rt.revisionNumber <= 7 &&
+              rt.tmoHours !== null
+          );
+        for (let i = 0; i < tmoRows.length; i += 400) {
+          await tx.insert(revisionTmo).values(tmoRows.slice(i, i + 400)).onConflictDoNothing();
         }
       }
 
@@ -2047,6 +2605,7 @@ app.post('/api/admin/export-site-zip', requireAuth, async (req: AuthRequest, res
       revisionTabRows,
       partRows,
       revisionPartRows,
+      revisionTmoRows,
       faqRows,
       seo,
       visualBuilder,
@@ -2056,6 +2615,7 @@ app.post('/api/admin/export-site-zip', requireAuth, async (req: AuthRequest, res
       listRevisionTabsOrdered(false),
       listPartsOrdered(false),
       listRevisionPartsOrdered(),
+      listRevisionTmoOrdered(),
       listFaqsOrdered(),
       getSeoSettings(),
       getVisualBuilderConfig(),
@@ -2071,6 +2631,7 @@ app.post('/api/admin/export-site-zip', requireAuth, async (req: AuthRequest, res
           revision_tabs: revisionTabRows.map(formatRevisionTabRow),
           parts: partRows.map(formatPartRow),
           revision_parts: revisionPartRows.map(formatRevisionPartRow),
+          revision_tmo: revisionTmoRows.map(formatRevisionTmoRow),
           faqs: faqRows.map(formatFaqRow),
           seo,
           visual_builder: visualBuilder,
@@ -2163,6 +2724,26 @@ app.put('/api/admin/visual-builder', requireAuth, async (req: AuthRequest, res: 
       }
     }
     payload.htmlOverrides = sanitizedOverrides;
+  }
+  if (payload.heroImagePosition !== undefined) {
+    const rawPos = payload.heroImagePosition;
+    if (!rawPos || typeof rawPos !== 'object' || Array.isArray(rawPos)) {
+      res.status(400).json({ error: 'Estrutura de heroImagePosition inválida.' });
+      return;
+    }
+    const posObj = rawPos as Record<string, unknown>;
+    const x = Number(posObj.x);
+    const y = Number(posObj.y);
+    const zoom = posObj.zoom === undefined ? 100 : Number(posObj.zoom);
+    if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(zoom)) {
+      res.status(400).json({ error: 'Valores numéricos inválidos em heroImagePosition.' });
+      return;
+    }
+    payload.heroImagePosition = {
+      x: Math.min(100, Math.max(0, Math.round(x))),
+      y: Math.min(100, Math.max(0, Math.round(y))),
+      zoom: Math.min(160, Math.max(100, Math.round(zoom))),
+    };
   }
   try {
     await upsertSettingValue('visual_builder', JSON.stringify(payload));
