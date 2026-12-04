@@ -113,16 +113,18 @@ export const SITE_CONTENT_TRANSLATIONS: Record<Exclude<SiteLanguage, 'pt'>, Reco
     hero_eyebrow: 'AUTHORIZED HONDA DEALERSHIP',
     hero_title: 'Maintenance & Service Price Table',
     hero_subtitle:
-      'Check genuine Honda parts and estimated values by model for each scheduled service.',
+      'Service with genuine Honda parts. On your 1st and 2nd service, labor is free.',
     hero_tab_table: 'Table by Model',
     hero_tab_calculator: 'Service Calculator',
     hero_tab_faq: 'Frequently Asked Questions',
     revisions_prompt_above: 'Choose the desired service',
     revisions_prompt_below: 'Choose your Honda motorcycle model',
     notice_line_1:
-      '1st and 2nd service: labor is free of charge. Only the cost of the parts used is charged.',
+      '1st and 2nd service: free labor. You only pay for the parts used.',
     notice_line_2:
-      "3rd to 6th service: labor and the cost of parts used are charged according to the current price table. The service oil change is free, provided that the service is performed at our dealership, the motorcycle was purchased from us, and it is within the manufacturer's stipulated deadline as stated in the owner's manual.",
+      '3rd to 6th service: parts and labor according to the current price table.',
+    notice_oil_condition:
+      "The service oil change is free, provided that the service is performed at our dealership, the motorcycle was purchased from us, and it is within the manufacturer's stipulated deadline as stated in the owner's manual.",
     filter_all_label: 'All models',
     faq_title: 'Frequently Asked Questions about Honda Services',
     faq_subtitle:
@@ -150,16 +152,18 @@ export const SITE_CONTENT_TRANSLATIONS: Record<Exclude<SiteLanguage, 'pt'>, Reco
     hero_eyebrow: 'CONCESIONARIO AUTORIZADO HONDA',
     hero_title: 'Tabla de Mantenimiento y Revisiones',
     hero_subtitle:
-      'Consulta piezas genuinas y valores estimados por modelo para cada revisión programada.',
+      'Revisión con piezas originales Honda. En la 1ª y 2ª revisión, mano de obra gratuita.',
     hero_tab_table: 'Tabla por Modelo',
     hero_tab_calculator: 'Calculadora de Revisiones',
     hero_tab_faq: 'Preguntas Frecuentes',
     revisions_prompt_above: 'Elige la revisión deseada',
     revisions_prompt_below: 'Elige el modelo de tu motocicleta Honda',
     notice_line_1:
-      '1ª y 2ª revisión: la mano de obra es gratuita. Solo se cobra el valor de las piezas utilizadas.',
+      '1ª y 2ª revisión: mano de obra gratuita. Solo cobramos las piezas utilizadas.',
     notice_line_2:
-      '3ª a 6ª revisión: la mano de obra y el valor de las piezas utilizadas se cobran según la tabla vigente. El cambio de aceite de la revisión es gratuito, siempre que la revisión se realice en nuestro concesionario, la motocicleta haya sido comprada con nosotros y esté dentro del plazo estipulado por el fabricante, conforme al manual del propietario.',
+      '3ª a 6ª revisión: piezas y mano de obra según la tabla vigente.',
+    notice_oil_condition:
+      'El cambio de aceite de la revisión es gratuito, siempre que la revisión se realice en nuestro concesionario, la motocicleta haya sido comprada con nosotros y esté dentro del plazo estipulado por el fabricante, conforme al manual del propietario.',
     filter_all_label: 'Todos los modelos',
     faq_title: 'Preguntas Frecuentes sobre Revisiones Honda',
     faq_subtitle:
@@ -188,8 +192,14 @@ export interface UiDictionary {
   shortcutFaq: string;
   shortcutUnits: string;
   showingModels: (visible: number, total: number) => string;
+  carouselPosition: (current: number, total: number) => string;
   prevModel: string;
   nextModel: string;
+  prevRevision: string;
+  nextRevision: string;
+  selectRevisionAria: string;
+  previousLabel: string;
+  nextLabel: string;
   scrollModelsLeft: string;
   scrollModelsRight: string;
   gridViewAria: string;
@@ -207,7 +217,10 @@ export interface UiDictionary {
   codePrefix: string;
   optionalTag: string;
   totalOfPrefix: string;
+  totalShortLabel: string;
   withoutOptionals: string;
+  viewDetails: string;
+  hideDetails: string;
   bookModelWhatsApp: string;
   bookWhatsAppShort: string;
   generatingImage: string;
@@ -239,6 +252,10 @@ export interface UiDictionary {
   originRequiredError: string;
   focusOnMap: string;
   openInMaps: string;
+  getDirections: string;
+  openNowBadge: string;
+  closedNowBadge: string;
+  hoursLabel: string;
   mapView: string;
   satelliteView: string;
   viewBothUnits: string;
@@ -278,8 +295,14 @@ export const UI_TRANSLATIONS: Record<SiteLanguage, UiDictionary> = {
     shortcutFaq: 'Perguntas Frequentes',
     shortcutUnits: 'Unidades e Como Chegar',
     showingModels: (visible, total) => `Exibindo ${visible} de ${total} modelos`,
+    carouselPosition: (current, total) => `${current} de ${total}`,
     prevModel: 'Modelo anterior',
     nextModel: 'Próximo modelo',
+    prevRevision: 'Revisão anterior',
+    nextRevision: 'Próxima revisão',
+    selectRevisionAria: 'Selecionar revisão desejada',
+    previousLabel: 'Anterior',
+    nextLabel: 'Próxima',
     scrollModelsLeft: 'Rolar modelos para a esquerda',
     scrollModelsRight: 'Rolar modelos para a direita',
     gridViewAria: 'Visualização em carrossel horizontal',
@@ -297,7 +320,10 @@ export const UI_TRANSLATIONS: Record<SiteLanguage, UiDictionary> = {
     codePrefix: 'CÓD.',
     optionalTag: '[Opcional]',
     totalOfPrefix: 'TOTAL DA',
+    totalShortLabel: 'Total',
     withoutOptionals: 'Sem opcionais',
+    viewDetails: 'Ver detalhes',
+    hideDetails: 'Ocultar detalhes',
     bookModelWhatsApp: 'Agendar esta revisão no WhatsApp',
     bookWhatsAppShort: 'Agendar no WhatsApp',
     generatingImage: 'Gerando imagem...',
@@ -332,6 +358,10 @@ export const UI_TRANSLATIONS: Record<SiteLanguage, UiDictionary> = {
     originRequiredError: 'Digite um endereço de partida ou clique em "Usar minha localização".',
     focusOnMap: 'Focar no mapa',
     openInMaps: 'Abrir no Maps',
+    getDirections: 'Como chegar',
+    openNowBadge: 'Aberto agora',
+    closedNowBadge: 'Fechado',
+    hoursLabel: 'Horário',
     mapView: 'Mapa',
     satelliteView: 'Satélite',
     viewBothUnits: 'Ver ambos',
@@ -367,8 +397,14 @@ export const UI_TRANSLATIONS: Record<SiteLanguage, UiDictionary> = {
     shortcutFaq: 'Frequently Asked Questions',
     shortcutUnits: 'Locations & Directions',
     showingModels: (visible, total) => `Showing ${visible} of ${total} models`,
+    carouselPosition: (current, total) => `${current} of ${total}`,
     prevModel: 'Previous model',
     nextModel: 'Next model',
+    prevRevision: 'Previous service',
+    nextRevision: 'Next service',
+    selectRevisionAria: 'Select desired service',
+    previousLabel: 'Previous',
+    nextLabel: 'Next',
     scrollModelsLeft: 'Scroll models left',
     scrollModelsRight: 'Scroll models right',
     gridViewAria: 'Horizontal carousel view',
@@ -386,7 +422,10 @@ export const UI_TRANSLATIONS: Record<SiteLanguage, UiDictionary> = {
     codePrefix: 'CODE',
     optionalTag: '[Optional]',
     totalOfPrefix: 'TOTAL FOR',
+    totalShortLabel: 'Total',
     withoutOptionals: 'Without optionals',
+    viewDetails: 'View details',
+    hideDetails: 'Hide details',
     bookModelWhatsApp: 'Book this service on WhatsApp',
     bookWhatsAppShort: 'Book on WhatsApp',
     generatingImage: 'Generating image...',
@@ -421,6 +460,10 @@ export const UI_TRANSLATIONS: Record<SiteLanguage, UiDictionary> = {
     originRequiredError: 'Enter a starting address or click "Use my location".',
     focusOnMap: 'Focus on map',
     openInMaps: 'Open in Maps',
+    getDirections: 'Directions',
+    openNowBadge: 'Open now',
+    closedNowBadge: 'Closed',
+    hoursLabel: 'Hours',
     mapView: 'Map',
     satelliteView: 'Satellite',
     viewBothUnits: 'View both',
@@ -456,8 +499,14 @@ export const UI_TRANSLATIONS: Record<SiteLanguage, UiDictionary> = {
     shortcutFaq: 'Preguntas Frecuentes',
     shortcutUnits: 'Sucursales y Cómo Llegar',
     showingModels: (visible, total) => `Mostrando ${visible} de ${total} modelos`,
+    carouselPosition: (current, total) => `${current} de ${total}`,
     prevModel: 'Modelo anterior',
     nextModel: 'Siguiente modelo',
+    prevRevision: 'Revisión anterior',
+    nextRevision: 'Siguiente revisión',
+    selectRevisionAria: 'Seleccionar revisión deseada',
+    previousLabel: 'Anterior',
+    nextLabel: 'Siguiente',
     scrollModelsLeft: 'Desplazar modelos a la izquierda',
     scrollModelsRight: 'Desplazar modelos a la derecha',
     gridViewAria: 'Vista en carrusel horizontal',
@@ -475,7 +524,10 @@ export const UI_TRANSLATIONS: Record<SiteLanguage, UiDictionary> = {
     codePrefix: 'CÓD.',
     optionalTag: '[Opcional]',
     totalOfPrefix: 'TOTAL DE LA',
+    totalShortLabel: 'Total',
     withoutOptionals: 'Sin opcionales',
+    viewDetails: 'Ver detalles',
+    hideDetails: 'Ocultar detalles',
     bookModelWhatsApp: 'Agendar esta revisión por WhatsApp',
     bookWhatsAppShort: 'Agendar por WhatsApp',
     generatingImage: 'Generando imagen...',
@@ -510,6 +562,10 @@ export const UI_TRANSLATIONS: Record<SiteLanguage, UiDictionary> = {
     originRequiredError: 'Escribe una dirección de partida o haz clic en "Usar mi ubicación".',
     focusOnMap: 'Enfocar en mapa',
     openInMaps: 'Abrir en Maps',
+    getDirections: 'Cómo llegar',
+    openNowBadge: 'Abierto ahora',
+    closedNowBadge: 'Cerrado',
+    hoursLabel: 'Horario',
     mapView: 'Mapa',
     satelliteView: 'Satélite',
     viewBothUnits: 'Ver ambas',

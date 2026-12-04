@@ -153,6 +153,9 @@ const CALC_TEXTS = {
       `+ ${count} ${count === 1 ? 'outro item' : 'outros itens'} incluídos no orçamento`,
     sinceSaleLabel: (km: number, m: number, d: number) =>
       `Uso informado: ${formatKmPT(km)} km rodados em ${m} ${m === 1 ? 'mês' : 'meses'} e ${d} ${d === 1 ? 'dia' : 'dias'} desde a venda.`,
+    nextRevisionHeadline: (n: number, dateBR: string, targetKm: number) =>
+      `Sua próxima revisão: ${n}ª, vence em ${dateBR} ou com ${formatKmPT(targetKm)} km, o que ocorrer primeiro`,
+    bookWhatsAppShortBtn: 'Agendar no WhatsApp',
     downloadInfoBtn: 'Baixar informações',
     downloadingInfoBtn: 'Gerando imagem...',
   },
@@ -216,6 +219,9 @@ const CALC_TEXTS = {
     moreItemsLabel: (count: number) => `+ ${count} more ${count === 1 ? 'item' : 'items'} included`,
     sinceSaleLabel: (km: number, m: number, d: number) =>
       `Usage: ${formatKmPT(km)} km in ${m} ${m === 1 ? 'month' : 'months'} and ${d} ${d === 1 ? 'day' : 'days'} since sale.`,
+    nextRevisionHeadline: (n: number, dateBR: string, targetKm: number) =>
+      `Your next service: #${n}, due on ${dateBR} or at ${formatKmPT(targetKm)} km, whichever comes first`,
+    bookWhatsAppShortBtn: 'Book on WhatsApp',
     downloadInfoBtn: 'Download summary',
     downloadingInfoBtn: 'Generating image...',
   },
@@ -279,6 +285,9 @@ const CALC_TEXTS = {
     moreItemsLabel: (count: number) => `+ ${count} ${count === 1 ? 'ítem más' : 'ítems más'} incluidos`,
     sinceSaleLabel: (km: number, m: number, d: number) =>
       `Uso: ${formatKmPT(km)} km en ${m} ${m === 1 ? 'mes' : 'meses'} y ${d} ${d === 1 ? 'día' : 'días'} desde la venta.`,
+    nextRevisionHeadline: (n: number, dateBR: string, targetKm: number) =>
+      `Tu próxima revisión: ${n}ª, vence el ${dateBR} o a los ${formatKmPT(targetKm)} km, lo que ocurra primero`,
+    bookWhatsAppShortBtn: 'Agendar por WhatsApp',
     downloadInfoBtn: 'Descargar información',
     downloadingInfoBtn: 'Generando imagen...',
   },
@@ -771,11 +780,11 @@ export function RevisionCalculatorSection({
     <section
       id="calculadora-revisoes"
       aria-labelledby="calculator-section-heading"
-      className="w-full scroll-mt-24 border-t border-border/60 bg-surface py-10 sm:py-12"
+      className="w-full scroll-mt-24 border-t border-border/60 bg-surface py-7 sm:py-10"
     >
       <div className="mx-auto w-full max-w-7xl px-4 sm:px-6 lg:px-8">
       {/* Editorial Section Header */}
-      <div className="mb-7 flex flex-col justify-between gap-4 border-b border-border/80 pb-5 md:flex-row md:items-end">
+      <div className="mb-5 flex flex-col justify-between gap-3.5 border-b border-border/80 pb-4 md:flex-row md:items-end">
         <div className="max-w-2xl">
           <p className="text-xs font-bold uppercase tracking-widest text-brand-text">
             {copy.eyebrow}
@@ -970,77 +979,119 @@ export function RevisionCalculatorSection({
         )}
         </div>
 
-        {/* Coluna 2 (Direita — lg:col-span-7): Linha do tempo das revisões Honda (ou estado inicial) */}
+        {/* Coluna 2 (Direita — lg:col-span-7): Destaque da próxima revisão + Linha do tempo Honda */}
         {!calculation || !targetWarrantyMeta ? (
-          <div className="rounded-2xl border border-border bg-card p-6 shadow-[0_2px_10px_rgba(17,24,39,0.04)] sm:p-8 lg:col-span-7">
-            <div className="flex items-start gap-3.5">
-              <span className="inline-flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-brand-soft text-brand-text">
-                <Wrench className="h-5 w-5" />
+          <div className="rounded-2xl border border-border bg-card p-4 shadow-[0_2px_10px_rgba(17,24,39,0.04)] sm:p-5 lg:col-span-7">
+            <div className="flex items-start gap-3">
+              <span className="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-brand-soft text-brand-text">
+                <Wrench className="h-4.5 w-4.5" />
               </span>
-              <div>
-                <h3 className="font-display text-lg font-bold text-ink">{t.emptyTitle}</h3>
-                <p className="mt-1 text-sm font-normal leading-relaxed text-gray-600 dark:text-gray-300 sm:text-[15px]">
+              <div className="min-w-0">
+                <h3 className="font-display text-base font-bold text-ink sm:text-lg">{t.emptyTitle}</h3>
+                <p className="mt-1 text-xs font-normal leading-relaxed text-gray-600 dark:text-gray-300 sm:text-sm">
                   {t.emptyDesc}
                 </p>
               </div>
             </div>
 
-            <div className="mt-6 grid grid-cols-1 gap-3 sm:grid-cols-3">
-              <div className="rounded-xl border border-border bg-surface p-4">
-                <p className="text-xs font-bold uppercase tracking-wider text-brand-text">
+            <div className="mt-4 grid grid-cols-1 gap-2 sm:grid-cols-3">
+              <div className="rounded-xl border border-border bg-surface px-3 py-2.5">
+                <p className="text-[11px] font-bold uppercase tracking-wider text-brand-text">
                   {t.ruleCard1Title}
                 </p>
-                <p className="mt-1 font-display text-sm font-bold text-ink tabular-nums sm:text-[15px]">
+                <p className="mt-0.5 font-display text-xs font-bold leading-snug text-ink tabular-nums sm:text-[13px]">
                   {copy.rule1Desc}
                 </p>
               </div>
-              <div className="rounded-xl border border-border bg-surface p-4">
-                <p className="text-xs font-bold uppercase tracking-wider text-brand-text">
+              <div className="rounded-xl border border-border bg-surface px-3 py-2.5">
+                <p className="text-[11px] font-bold uppercase tracking-wider text-brand-text">
                   {t.ruleCard2Title}
                 </p>
-                <p className="mt-1 font-display text-sm font-bold text-ink tabular-nums sm:text-[15px]">
+                <p className="mt-0.5 font-display text-xs font-bold leading-snug text-ink tabular-nums sm:text-[13px]">
                   {copy.rule2Desc}
                 </p>
               </div>
-              <div className="rounded-xl border border-border bg-surface p-4">
-                <p className="text-xs font-bold uppercase tracking-wider text-brand-text">
+              <div className="rounded-xl border border-border bg-surface px-3 py-2.5">
+                <p className="text-[11px] font-bold uppercase tracking-wider text-brand-text">
                   {t.ruleCardNTitle}
                 </p>
-                <p className="mt-1 font-display text-sm font-bold text-ink tabular-nums sm:text-[15px]">
+                <p className="mt-0.5 font-display text-xs font-bold leading-snug text-ink tabular-nums sm:text-[13px]">
                   {copy.ruleNDesc}
                 </p>
               </div>
             </div>
           </div>
         ) : (
-          <div className="rounded-2xl border border-border bg-card p-5 shadow-[0_2px_10px_rgba(17,24,39,0.04)] sm:p-6 lg:col-span-7">
-            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border pb-3.5">
-              <div>
-                <h4 className="font-display text-base font-bold text-ink sm:text-lg">
-                  {t.timelineTitle}
-                </h4>
-                <p className="mt-1 text-sm font-normal leading-relaxed text-gray-600 dark:text-gray-300">
-                  {copy.timelineHint}
-                </p>
+          <div className="space-y-4 lg:col-span-7">
+            {/* Destaque imediato do resultado principal com botão Agendar no WhatsApp */}
+            <div
+              className={`rounded-2xl border p-4 shadow-[0_2px_10px_rgba(17,24,39,0.04)] sm:p-5 ${targetWarrantyMeta.cardClass}`}
+            >
+              <div className="flex flex-col justify-between gap-3.5 sm:flex-row sm:items-center">
+                <div className="min-w-0 flex-1">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span
+                      className={`inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-xs font-bold ${targetWarrantyMeta.badgeClass}`}
+                    >
+                      <TargetStatusIcon className="h-3.5 w-3.5" />
+                      {targetWarrantyMeta.title}
+                    </span>
+                    {selectedModel && modelEstimate && (
+                      <span className="inline-flex items-center rounded-md border border-border bg-card px-2 py-0.5 font-mono text-xs font-bold text-ink tabular-nums">
+                        {formatBRL(modelEstimate.totalWithOptionals)}
+                      </span>
+                    )}
+                  </div>
+                  <p className="mt-2 font-display text-base font-extrabold leading-snug text-ink sm:text-lg tabular-nums">
+                    {t.nextRevisionHeadline(
+                      calculation.targetRevision.revisionNumber,
+                      calculation.targetRevision.targetDateBR,
+                      calculation.targetRevision.targetKm
+                    )}
+                  </p>
+                </div>
+
+                <button
+                  type="button"
+                  onClick={() => handleOpenWhatsAppModalForSnapshot(calculation.targetRevision)}
+                  className="inline-flex shrink-0 items-center justify-center gap-2 whitespace-nowrap rounded-xl bg-whatsapp px-4 py-3 text-sm font-bold text-on-whatsapp shadow-xs transition-colors hover:bg-whatsapp-hover"
+                >
+                  <span className="inline-flex h-6 w-6 items-center justify-center rounded-full bg-on-whatsapp/10">
+                    <WhatsAppIcon className="h-4 w-4" />
+                  </span>
+                  {t.bookWhatsAppShortBtn}
+                </button>
               </div>
             </div>
 
-            <div className="mt-3 divide-y divide-border">
-              {calculation.timeline.map((item) => {
-                const isCurrentTarget =
-                  item.revisionNumber === calculation.targetRevision.revisionNumber;
-                const localizedLabel = translateRevisionLabel(
-                  item.revisionNumber,
-                  `${item.revisionNumber}ª Revisão`,
-                  language
-                );
-                return (
-                  <div
-                    key={item.revisionNumber}
-                    className={`flex flex-col justify-between gap-2.5 py-3 sm:flex-row sm:items-center ${
-                      isCurrentTarget ? 'my-1 rounded-xl bg-brand-soft/45 px-3' : 'px-1'
-                    }`}
-                  >
+            <div className="rounded-2xl border border-border bg-card p-4 shadow-[0_2px_10px_rgba(17,24,39,0.04)] sm:p-5">
+              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border pb-3">
+                <div>
+                  <h4 className="font-display text-base font-bold text-ink">
+                    {t.timelineTitle}
+                  </h4>
+                  <p className="mt-0.5 text-xs font-normal leading-relaxed text-gray-600 dark:text-gray-300 sm:text-sm">
+                    {copy.timelineHint}
+                  </p>
+                </div>
+              </div>
+
+              <div className="mt-2 divide-y divide-border">
+                {calculation.timeline.map((item) => {
+                  const isCurrentTarget =
+                    item.revisionNumber === calculation.targetRevision.revisionNumber;
+                  const localizedLabel = translateRevisionLabel(
+                    item.revisionNumber,
+                    `${item.revisionNumber}ª Revisão`,
+                    language
+                  );
+                  return (
+                    <div
+                      key={item.revisionNumber}
+                      className={`flex flex-col justify-between gap-2 py-2 sm:flex-row sm:items-center ${
+                        isCurrentTarget ? 'my-1 rounded-xl bg-brand-soft/45 px-3' : 'px-1'
+                      }`}
+                    >
                     <div className="flex min-w-0 items-center gap-3">
                       <span
                         className={`inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-lg font-display text-xs font-extrabold tabular-nums ${
@@ -1110,6 +1161,7 @@ export function RevisionCalculatorSection({
                   </div>
                 );
               })}
+            </div>
             </div>
           </div>
         )}

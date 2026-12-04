@@ -9,6 +9,7 @@ import {
   ChevronDown,
   ChevronLeft,
   ChevronRight,
+  ChevronUp,
   Clock,
   Code2,
   Crosshair,
@@ -18,13 +19,13 @@ import {
   HelpCircle,
   Image as ImageIcon,
   LayoutGrid,
-  List,
   MapPin,
   Moon,
   Move,
   Paintbrush,
   RotateCcw,
   Search,
+  ShieldCheck,
   Sun,
   Wrench,
   X,
@@ -271,6 +272,28 @@ function getOptimizedMotoImageSources(
   return { fallbackSrc: clean };
 }
 
+function getFaqDisplayPriority(question: string): number {
+  const norm = (question || '')
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '');
+  if (
+    norm.includes('revisao e gratuita') ||
+    norm.includes('is the service free') ||
+    norm.includes('revision es gratuita')
+  ) {
+    return 0;
+  }
+  if (
+    norm.includes('quanto custa a revisao') ||
+    norm.includes('how much does my motorcycle service cost') ||
+    norm.includes('cuanto cuesta la revision')
+  ) {
+    return 1;
+  }
+  return 2;
+}
+
 export function PublicPage({
   data,
   language,
@@ -295,11 +318,20 @@ export function PublicPage({
   );
   const [heroTab, setHeroTab] = useState<'tabela' | 'calculadora' | 'faq'>('tabela');
   const [selectedRevision, setSelectedRevision] = useState<number>(
-    data.revision_tabs?.[0]?.revision_number ?? 1
+    () =>
+      (data.revision_tabs || []).find((t) => t.visible !== false)?.revision_number ??
+      data.revision_tabs?.[0]?.revision_number ??
+      1
   );
   const [searchQuery, setSearchQuery] = useState('');
   const [selectedSegment, setSelectedSegment] = useState<string>('all');
-  const [viewMode, setViewMode] = useState<'grid' | 'list'>('grid');
+  const [activeCarouselIndex, setActiveCarouselIndex] = useState(0);
+  const [isRevisionDropdownOpen, setIsRevisionDropdownOpen] = useState(false);
+  const revisionDropdownRef = useRef<HTMLDivElement | null>(null);
+  const [expandedCardDetailsIds, setExpandedCardDetailsIds] = useState<Record<number, boolean>>({});
+  const toggleCardDetails = useCallback((modelId: number) => {
+    setExpandedCardDetailsIds((prev) => ({ ...prev, [modelId]: !prev[modelId] }));
+  }, []);
   const [highlightedModelId, setHighlightedModelId] = useState<number | null>(null);
   const [scheduleTarget, setScheduleTarget] = useState<{
     model: MotoModel;
@@ -310,8 +342,15 @@ export function PublicPage({
     revisionSubtitle?: string;
     calculatorContext?: CalculatorContextForWhatsApp;
   } | null>(null);
+  const orderedDisplayFaqs = useMemo(() => {
+    const base = data.faqs && data.faqs.length > 0 ? data.faqs : FALLBACK_EDITORIAL_FAQS;
+    return base
+      .map((faq, idx) => ({ faq, idx, priority: getFaqDisplayPriority(faq.question) }))
+      .sort((a, b) => (a.priority !== b.priority ? a.priority - b.priority : a.idx - b.idx))
+      .map((entry) => entry.faq);
+  }, [data.faqs]);
   const [openFaqId, setOpenFaqId] = useState<number | null>(
-    data.faqs?.[0]?.id ?? FALLBACK_EDITORIAL_FAQS[0].id
+    () => orderedDisplayFaqs[0]?.id ?? FALLBACK_EDITORIAL_FAQS[0].id
   );
   const [faqSearchQuery, setFaqSearchQuery] = useState('');
   const [showAllFaqs, setShowAllFaqs] = useState(false);
@@ -319,17 +358,10 @@ export function PublicPage({
   const [legalModal, setLegalModal] = useState<'privacy' | 'terms' | null>(null);
   const [isScrolled, setIsScrolled] = useState(false);
   const railRef = useRef<HTMLDivElement | null>(null);
-  const railDragRef = useRef<{
-    active: boolean;
-    moved: boolean;
-    startX: number;
-    startScrollLeft: number;
-  }>({ active: false, moved: false, startX: 0, startScrollLeft: 0 });
-  const suppressRailClickRef = useRef(false);
-  const railDragCleanupRef = useRef<(() => void) | null>(null);
-  const [isDraggingRail, setIsDraggingRail] = useState(false);
-  const [canScrollLeft, setCanScrollLeft] = useState(false);
-  const [canScrollRight, setCanScrollRight] = useState(true);
+  const railRafRef = useRef<number | null>(null);
+  const programmaticScrollRef = useRef<{ index: number; until: number } | null>(null);
+  const pendingJumpModelIdRef = useRef<number | null>(null);
+  const lastActiveModelIdRef = useRef<number | null>(null);
   const [shouldMountUnits, setShouldMountUnits] = useState(isEditMode);
   const [logoLoadFailed, setLogoLoadFailed] = useState(false);
   const [failedModelImageIds, setFailedModelImageIds] = useState<Record<number, string>>({});
@@ -1191,11 +1223,84 @@ export function PublicPage({
     return map;
   }, [data.parts]);
 
-  const activeRevisionObj = useMemo(
+  const visibleRevisionTabs = useMemo(
     () =>
-      (data.revision_tabs || []).find((t) => t.revision_number === selectedRevision) ||
-      (data.revision_tabs || [])[0],
-    [data.revision_tabs, selectedRevision]
+      (data.revision_tabs || [])
+        .filter((t) => t.visible !== false)
+        .sort(
+          (a, b) =>
+            (a.sort_order ?? a.revision_number) - (b.sort_order ?? b.revision_number)
+        ),
+    [data.revision_tabs]
+  );
+
+  useEffect(() => {
+    if (visibleRevisionTabs.length === 0) return;
+    if (!visibleRevisionTabs.some((t) => t.revision_number === selectedRevision)) {
+      setSelectedRevision(visibleRevisionTabs[0].revision_number);
+    }
+  }, [visibleRevisionTabs, selectedRevision]);
+
+  useEffect(() => {
+    if (!isRevisionDropdownOpen) return;
+    const onPointerDown = (ev: MouseEvent) => {
+      if (
+        revisionDropdownRef.current &&
+        !revisionDropdownRef.current.contains(ev.target as Node)
+      ) {
+        setIsRevisionDropdownOpen(false);
+      }
+    };
+    const onKeyDown = (ev: KeyboardEvent) => {
+      if (ev.key === 'Escape') {
+        setIsRevisionDropdownOpen(false);
+      }
+    };
+    document.addEventListener('mousedown', onPointerDown);
+    document.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.removeEventListener('mousedown', onPointerDown);
+      document.removeEventListener('keydown', onKeyDown);
+    };
+  }, [isRevisionDropdownOpen]);
+
+  const activeRevisionIndex = useMemo(() => {
+    const idx = visibleRevisionTabs.findIndex((t) => t.revision_number === selectedRevision);
+    return idx >= 0 ? idx : 0;
+  }, [visibleRevisionTabs, selectedRevision]);
+
+  const activeRevisionObj = useMemo(
+    () => visibleRevisionTabs[activeRevisionIndex] || visibleRevisionTabs[0],
+    [visibleRevisionTabs, activeRevisionIndex]
+  );
+
+  const selectRevisionTab = useCallback(
+    (tab: (typeof visibleRevisionTabs)[number]) => {
+      setSelectedRevision(tab.revision_number);
+      setIsRevisionDropdownOpen(false);
+      trackAllPixelsViewContent(
+        data.seo,
+        {
+          content_name: tab.label,
+          content_category: 'Revisão Programada',
+        },
+        data.tracking_config
+      );
+    },
+    [data.seo, data.tracking_config]
+  );
+
+  const stepRevision = useCallback(
+    (delta: -1 | 1) => {
+      if (visibleRevisionTabs.length <= 1) return;
+      const nextIdx =
+        (activeRevisionIndex + delta + visibleRevisionTabs.length) % visibleRevisionTabs.length;
+      const targetTab = visibleRevisionTabs[nextIdx];
+      if (targetTab) {
+        selectRevisionTab(targetTab);
+      }
+    },
+    [visibleRevisionTabs, activeRevisionIndex, selectRevisionTab]
   );
 
   const revisionLabel = translateRevisionLabel(
@@ -1232,38 +1337,6 @@ export function PublicPage({
       };
     },
     [language, vbConfig.siteContent]
-  );
-
-  const renderNoticeParagraph = useCallback(
-    (textKey: 'notice_line_1' | 'notice_line_2') => {
-      const { defaultText, entry } = getLocalizedContent(textKey);
-      const hasHtmlOverride = Boolean(vbConfig.htmlOverrides?.[textKey]?.trim());
-      if (isEditMode || activeHtmlEditMode || hasHtmlOverride) {
-        return (
-          <EditableText
-            as="p"
-            textKey={textKey}
-            defaultText={defaultText}
-            entry={entry}
-            isEditMode={isEditMode}
-            onCommit={handleCommitText}
-            className="block"
-          />
-        );
-      }
-      const fullText = entry?.text || defaultText;
-      const match = fullText.match(/^((?:1ª|1st|3ª|3rd)[^:]{3,28}:)\s*(.*)$/i);
-      if (match) {
-        return (
-          <p className="block">
-            <strong className="font-bold text-ink">{match[1]}</strong>{' '}
-            {match[2]}
-          </p>
-        );
-      }
-      return <p className="block">{fullText}</p>;
-    },
-    [getLocalizedContent, handleCommitText, isEditMode, activeHtmlEditMode, vbConfig.htmlOverrides]
   );
 
   const orderedModels = useMemo(() => {
@@ -1355,113 +1428,123 @@ export function PublicPage({
     }
   }, []);
 
-  const railRafRef = useRef<number | null>(null);
+  const safeCarouselIndex =
+    computedModels.length > 0
+      ? Math.max(0, Math.min(activeCarouselIndex, computedModels.length - 1))
+      : 0;
+  const activeCarouselModelId = computedModels[safeCarouselIndex]?.model.id ?? null;
 
-  const updateRailScrollState = useCallback(() => {
-    railRafRef.current = null;
-    const el = railRef.current;
-    if (!el) {
-      setCanScrollLeft(false);
-      setCanScrollRight(false);
-      return;
+  useEffect(() => {
+    if (activeCarouselModelId !== null) {
+      lastActiveModelIdRef.current = activeCarouselModelId;
     }
-    setCanScrollLeft(el.scrollLeft > 8);
-    setCanScrollRight(el.scrollLeft + el.clientWidth < el.scrollWidth - 8);
-  }, []);
+  }, [activeCarouselModelId]);
 
-  const scheduleRailScrollUpdate = useCallback(() => {
-    if (railRafRef.current !== null) return;
-    railRafRef.current = window.requestAnimationFrame(updateRailScrollState);
-  }, [updateRailScrollState]);
-
-  const scrollRailBy = useCallback((direction: -1 | 1) => {
-    const el = railRef.current;
-    if (!el) return;
-    const step = Math.max(320, Math.round(el.clientWidth * 0.72));
-    el.scrollBy({ left: direction * step, behavior: 'smooth' });
-  }, []);
-
-  const handleRailMouseDown = useCallback(
-    (e: React.MouseEvent<HTMLDivElement>) => {
-      if (isEditMode || e.button !== 0) return;
-      const target = e.target as HTMLElement | null;
-      if (target?.closest('input, textarea, select, option')) return;
+  const scrollCarouselToIndex = useCallback(
+    (idx: number, behavior: ScrollBehavior = 'smooth') => {
+      const maxIdx = Math.max(0, computedModels.length - 1);
+      const clamped = Math.max(0, Math.min(idx, maxIdx));
+      setActiveCarouselIndex(clamped);
       const el = railRef.current;
       if (!el) return;
-
-      railDragCleanupRef.current?.();
-      railDragRef.current = {
-        active: true,
-        moved: false,
-        startX: e.clientX,
-        startScrollLeft: el.scrollLeft,
+      const width = el.clientWidth;
+      if (width <= 0) return;
+      programmaticScrollRef.current = {
+        index: clamped,
+        until: Date.now() + (behavior === 'smooth' ? 550 : 80),
       };
-
-      const onMouseMove = (moveEvent: MouseEvent) => {
-        if (!railDragRef.current.active) return;
-        const dx = moveEvent.clientX - railDragRef.current.startX;
-        if (!railDragRef.current.moved && Math.abs(dx) > 6) {
-          railDragRef.current.moved = true;
-          setIsDraggingRail(true);
-        }
-        if (railDragRef.current.moved) {
-          el.scrollLeft = railDragRef.current.startScrollLeft - dx;
-        }
-      };
-
-      const cleanup = () => {
-        window.removeEventListener('mousemove', onMouseMove);
-        window.removeEventListener('mouseup', onMouseUp);
-        railDragCleanupRef.current = null;
-      };
-
-      const onMouseUp = () => {
-        const hadMoved = railDragRef.current.moved;
-        railDragRef.current.active = false;
-        railDragRef.current.moved = false;
-        setIsDraggingRail(false);
-        if (hadMoved) {
-          suppressRailClickRef.current = true;
-          window.setTimeout(() => {
-            suppressRailClickRef.current = false;
-          }, 0);
-        }
-        cleanup();
-      };
-
-      railDragCleanupRef.current = cleanup;
-      window.addEventListener('mousemove', onMouseMove);
-      window.addEventListener('mouseup', onMouseUp);
+      el.scrollTo({ left: clamped * width, behavior });
     },
-    [isEditMode]
+    [computedModels.length]
   );
 
-  const handleRailClickCapture = useCallback((e: React.MouseEvent<HTMLDivElement>) => {
-    if (suppressRailClickRef.current) {
-      e.preventDefault();
-      e.stopPropagation();
-      suppressRailClickRef.current = false;
-    }
-  }, []);
+  const stepCarouselBy = useCallback(
+    (direction: -1 | 1) => {
+      if (computedModels.length <= 1) return;
+      scrollCarouselToIndex(safeCarouselIndex + direction, 'smooth');
+    },
+    [computedModels.length, safeCarouselIndex, scrollCarouselToIndex]
+  );
+
+  const handleCarouselScroll = useCallback(() => {
+    if (railRafRef.current !== null) return;
+    railRafRef.current = window.requestAnimationFrame(() => {
+      railRafRef.current = null;
+      const el = railRef.current;
+      if (!el || el.clientWidth <= 0 || computedModels.length === 0) return;
+      const prog = programmaticScrollRef.current;
+      if (prog && Date.now() < prog.until) {
+        const targetLeft = prog.index * el.clientWidth;
+        if (Math.abs(el.scrollLeft - targetLeft) > 4) {
+          return;
+        }
+        programmaticScrollRef.current = null;
+      }
+      const nextIdx = Math.max(
+        0,
+        Math.min(computedModels.length - 1, Math.round(el.scrollLeft / el.clientWidth))
+      );
+      setActiveCarouselIndex((curr) => (curr === nextIdx ? curr : nextIdx));
+    });
+  }, [computedModels.length]);
 
   useEffect(() => {
-    return () => {
-      railDragCleanupRef.current?.();
+    const syncSlidePosition = () => {
+      const el = railRef.current;
+      if (!el || el.clientWidth <= 0) return;
+      el.scrollTo({ left: safeCarouselIndex * el.clientWidth, behavior: 'auto' });
     };
-  }, []);
-
-  useEffect(() => {
-    const raf = window.requestAnimationFrame(updateRailScrollState);
-    window.addEventListener('resize', scheduleRailScrollUpdate, { passive: true });
+    window.addEventListener('resize', syncSlidePosition, { passive: true });
     return () => {
-      window.cancelAnimationFrame(raf);
+      window.removeEventListener('resize', syncSlidePosition);
       if (railRafRef.current !== null) {
         window.cancelAnimationFrame(railRafRef.current);
         railRafRef.current = null;
       }
-      window.removeEventListener('resize', scheduleRailScrollUpdate);
     };
-  }, [updateRailScrollState, scheduleRailScrollUpdate, computedModels.length, viewMode, heroTab]);
+  }, [safeCarouselIndex]);
+
+  useEffect(() => {
+    if (computedModels.length === 0) {
+      if (activeCarouselIndex !== 0) setActiveCarouselIndex(0);
+      return;
+    }
+
+    const pendingId = pendingJumpModelIdRef.current;
+    if (pendingId !== null) {
+      const targetIdx = computedModels.findIndex((item) => item.model.id === pendingId);
+      if (targetIdx >= 0) {
+        pendingJumpModelIdRef.current = null;
+        window.requestAnimationFrame(() => {
+          scrollCarouselToIndex(targetIdx, 'smooth');
+          const catalogEl = document.getElementById('catalogo-revisoes-card');
+          if (catalogEl) {
+            const rect = catalogEl.getBoundingClientRect();
+            if (rect.top < 88 || rect.bottom > window.innerHeight) {
+              const topTarget = Math.max(0, window.scrollY + rect.top - 108);
+              window.scrollTo({ top: topTarget, behavior: 'smooth' });
+            }
+          }
+        });
+        return;
+      }
+    }
+
+    if (activeCarouselIndex >= computedModels.length) {
+      scrollCarouselToIndex(0, 'auto');
+      return;
+    }
+
+    const prevId = lastActiveModelIdRef.current;
+    if (prevId !== null && computedModels[activeCarouselIndex]?.model.id !== prevId) {
+      const preservedIdx = computedModels.findIndex((item) => item.model.id === prevId);
+      if (preservedIdx >= 0) {
+        scrollCarouselToIndex(preservedIdx, 'auto');
+      } else {
+        scrollCarouselToIndex(0, 'auto');
+      }
+    }
+  }, [computedModels, activeCarouselIndex, scrollCarouselToIndex]);
 
   const handleQuickSelectModel = useCallback(
     (modelIdStr: string) => {
@@ -1479,31 +1562,40 @@ export function PublicPage({
           data.tracking_config
         );
       }
+      pendingJumpModelIdRef.current = id;
       setHeroTab('tabela');
       setSearchQuery('');
       setSelectedSegment('all');
       setHighlightedModelId(id);
-      window.setTimeout(() => {
+
+      const directIdx = computedModels.findIndex((item) => item.model.id === id);
+      if (directIdx >= 0) {
+        pendingJumpModelIdRef.current = null;
         window.requestAnimationFrame(() => {
-          const card = document.getElementById(`model-card-${id}`);
-          if (card) {
-            card.scrollIntoView({ behavior: 'smooth', inline: 'center', block: 'nearest' });
-            window.requestAnimationFrame(() => {
-              const rect = card.getBoundingClientRect();
-              if (rect.top < 120 || rect.bottom > window.innerHeight) {
-                const topTarget = Math.max(0, window.scrollY + rect.top - 165);
-                window.scrollTo({ top: topTarget, behavior: 'smooth' });
-              }
-            });
+          scrollCarouselToIndex(directIdx, 'smooth');
+          const catalogEl = document.getElementById('catalogo-revisoes-card');
+          if (catalogEl) {
+            const rect = catalogEl.getBoundingClientRect();
+            if (rect.top < 88 || rect.bottom > window.innerHeight) {
+              const topTarget = Math.max(0, window.scrollY + rect.top - 108);
+              window.scrollTo({ top: topTarget, behavior: 'smooth' });
+            }
           }
-          scheduleRailScrollUpdate();
         });
-      }, 90);
+      }
+
       window.setTimeout(() => {
         setHighlightedModelId((curr) => (curr === id ? null : curr));
       }, 2400);
     },
-    [orderedModels, data.seo, data.tracking_config, segmentNameMap, scheduleRailScrollUpdate]
+    [
+      orderedModels,
+      computedModels,
+      data.seo,
+      data.tracking_config,
+      segmentNameMap,
+      scrollCarouselToIndex,
+    ]
   );
 
   const handleNavClick = (target: 'revisoes' | 'calculadora' | 'faq' | 'unidades') => {
@@ -1646,7 +1738,7 @@ export function PublicPage({
                   entry={heroTitle.entry}
                   isEditMode={isEditMode}
                   onCommit={handleCommitText}
-                  className="mt-2 block text-balance font-display text-3xl font-extrabold tracking-tight text-ink sm:text-4xl lg:text-[42px] lg:leading-[1.12]"
+                  className="mt-2 block text-balance font-display text-3xl font-extrabold tracking-tight text-ink sm:text-4xl lg:text-[48px] lg:leading-[1.08]"
                 />
                 <EditableText
                   as="p"
@@ -1910,87 +2002,13 @@ export function PublicPage({
       }
 
       case 'revisions_selector': {
-        if (heroTab !== 'tabela' && !isEditMode) return null;
-        const promptAbove = getLocalizedContent('revisions_prompt_above');
+        if (!isEditMode) return null;
         return (
           <section className="w-full bg-surface">
-            <div className="mx-auto w-full max-w-7xl px-4 pt-5 pb-1 sm:px-6 sm:pt-6 sm:pb-2 lg:px-8">
-              <EditableText
-                as="p"
-                textKey="revisions_prompt_above"
-                defaultText={promptAbove.defaultText}
-                entry={promptAbove.entry}
-                isEditMode={isEditMode}
-                onCommit={handleCommitText}
-                className="mb-3 block text-sm font-semibold text-ink"
-              />
-              <div className="no-scrollbar flex flex-nowrap items-stretch gap-2 overflow-x-auto scroll-smooth py-1 xl:overflow-visible">
-                {data.revision_tabs.map((tab) => {
-                  const isSelected = selectedRevision === tab.revision_number;
-                  const localizedTabLabel = translateRevisionLabel(
-                    tab.revision_number,
-                    tab.label,
-                    language
-                  );
-                  const localizedTabSub = translateRevisionSubtitle(tab.subtitle, language);
-                  const savedTabLabel = vbConfig.siteContent[`rev_tab_label_${tab.revision_number}`];
-                  const savedTabSub = vbConfig.siteContent[`rev_tab_sub_${tab.revision_number}`];
-                  const labelEntry =
-                    language === 'pt'
-                      ? savedTabLabel
-                      : savedTabLabel && savedTabLabel.text.trim() !== tab.label.trim()
-                        ? savedTabLabel
-                        : undefined;
-                  const subEntry =
-                    language === 'pt'
-                      ? savedTabSub
-                      : savedTabSub && savedTabSub.text.trim() !== tab.subtitle.trim()
-                        ? savedTabSub
-                        : undefined;
-
-                  return (
-                    <button
-                      key={tab.revision_number}
-                      type="button"
-                      onClick={() => {
-                        setSelectedRevision(tab.revision_number);
-                        trackAllPixelsViewContent(
-                          data.seo,
-                          {
-                            content_name: tab.label,
-                            content_category: 'Revisão Programada',
-                          },
-                          data.tracking_config
-                        );
-                      }}
-                      className={`inline-flex min-w-[106px] shrink-0 cursor-pointer flex-col items-start rounded-2xl border px-3 py-2 text-left transition-all duration-150 ease-out xl:min-w-0 xl:flex-1 xl:px-3 xl:py-2.5 ${
-                        isSelected
-                          ? 'border-brand bg-brand text-on-brand shadow-sm'
-                          : 'border-border bg-card text-ink hover:-translate-y-0.5 hover:border-brand/70 hover:shadow-sm'
-                      }`}
-                    >
-                      <EditableText
-                        textKey={`rev_tab_label_${tab.revision_number}`}
-                        defaultText={localizedTabLabel}
-                        entry={labelEntry}
-                        isEditMode={isEditMode}
-                        onCommit={handleCommitText}
-                        className="max-w-full truncate whitespace-nowrap font-display text-sm font-bold xl:text-[15px]"
-                      />
-                      <EditableText
-                        textKey={`rev_tab_sub_${tab.revision_number}`}
-                        defaultText={localizedTabSub}
-                        entry={subEntry}
-                        isEditMode={isEditMode}
-                        onCommit={handleCommitText}
-                        className={`mt-0.5 max-w-full truncate whitespace-nowrap text-[11px] xl:text-[11.5px] ${
-                          isSelected ? 'text-on-brand/90' : 'text-ink-muted'
-                        }`}
-                      />
-                    </button>
-                  );
-                })}
-              </div>
+            <div className="mx-auto w-full max-w-7xl px-4 py-2 sm:px-6 lg:px-8">
+              <p className="rounded-xl border border-dashed border-border bg-card/70 px-3.5 py-2 text-xs text-ink-muted">
+                O seletor compacto de revisões (▲ / ▼) agora está integrado diretamente no cabeçalho do carrossel de modelos logo abaixo.
+              </p>
             </div>
           </section>
         );
@@ -1999,9 +2017,11 @@ export function PublicPage({
       case 'notice_box': {
         if (heroTab !== 'tabela' && !isEditMode) return null;
         const noticeSectionHtml = vbConfig.htmlOverrides?.['section_html_notice_box']?.trim();
+        const noticeLine1 = getLocalizedContent('notice_line_1');
+        const noticeLine2 = getLocalizedContent('notice_line_2');
         return (
           <section className="w-full bg-surface">
-            <div className="mx-auto w-full max-w-7xl px-4 pt-6 pb-1 sm:px-6 sm:pt-8 sm:pb-2 lg:px-8">
+            <div className="mx-auto w-full max-w-7xl px-4 pt-3 pb-1 sm:px-6 lg:px-8">
               <div
                 onClick={
                   activeHtmlEditMode
@@ -2012,41 +2032,63 @@ export function PublicPage({
                         )
                     : undefined
                 }
-                className={`relative flex items-start gap-3.5 rounded-2xl border border-border bg-card/85 p-4 sm:p-5 ${
+                className={`relative rounded-xl border border-border bg-card/90 px-3.5 py-2 ${
                   activeHtmlEditMode
                     ? 'cursor-pointer border-dashed border-brand/60 hover:border-brand hover:bg-brand-soft/25'
                     : ''
                 }`}
               >
-                <AlertCircle className="mt-0.5 h-5 w-5 shrink-0 text-brand-text" />
-                <div className="min-w-0 flex-1 space-y-1.5 text-xs leading-relaxed text-ink-muted sm:text-sm">
-                  {noticeSectionHtml ? (
-                    <SafeHtml
-                      html={noticeSectionHtml}
-                      className="space-y-1.5 [&_a]:text-brand-text [&_a]:underline [&_strong]:font-bold [&_strong]:text-ink"
-                    />
-                  ) : (
-                    <>
-                      {renderNoticeParagraph('notice_line_1')}
-                      {renderNoticeParagraph('notice_line_2')}
-                    </>
-                  )}
-                </div>
+                {noticeSectionHtml ? (
+                  <SafeHtml
+                    html={noticeSectionHtml}
+                    className="space-y-1 text-xs leading-snug text-ink-muted [&_a]:text-brand-text [&_a]:underline [&_strong]:font-bold [&_strong]:text-ink"
+                  />
+                ) : (
+                  <div className="flex flex-col gap-1.5 md:flex-row md:items-center md:gap-0 md:divide-x md:divide-border">
+                    <div className="flex min-w-0 flex-1 items-center gap-2 md:pr-4">
+                      <ShieldCheck className="h-4 w-4 shrink-0 text-brand-text" />
+                      <EditableText
+                        as="p"
+                        textKey="notice_line_1"
+                        defaultText={noticeLine1.defaultText}
+                        entry={noticeLine1.entry}
+                        isEditMode={isEditMode}
+                        onCommit={handleCommitText}
+                        className="text-xs font-medium leading-snug text-ink"
+                      />
+                    </div>
+
+                    <div className="flex min-w-0 flex-1 items-center gap-2 md:pl-4">
+                      <Wrench className="h-4 w-4 shrink-0 text-brand-text" />
+                      <EditableText
+                        as="p"
+                        textKey="notice_line_2"
+                        defaultText={noticeLine2.defaultText}
+                        entry={noticeLine2.entry}
+                        isEditMode={isEditMode}
+                        onCommit={handleCommitText}
+                        className="text-xs leading-snug text-ink-muted"
+                      />
+                    </div>
+                  </div>
+                )}
                 {activeHtmlEditMode && (
-                  <button
-                    type="button"
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      openHtmlModalForKey(
-                        'section_html_notice_box',
-                        noticeSectionHtml || buildNoticeBoxDefaultHtml(vbConfig)
-                      );
-                    }}
-                    className="inline-flex shrink-0 items-center gap-1 rounded-lg bg-brand px-2.5 py-1 text-[10px] font-bold text-on-brand shadow-xs hover:bg-brand-hover"
-                  >
-                    <Code2 className="h-3 w-3" />
-                    HTML do Aviso
-                  </button>
+                  <div className="mt-1.5 flex justify-end">
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        openHtmlModalForKey(
+                          'section_html_notice_box',
+                          noticeSectionHtml || buildNoticeBoxDefaultHtml(vbConfig)
+                        );
+                      }}
+                      className="inline-flex shrink-0 items-center gap-1 rounded-lg bg-brand px-2.5 py-1 text-[10px] font-bold text-on-brand shadow-xs hover:bg-brand-hover"
+                    >
+                      <Code2 className="h-3 w-3" />
+                      HTML do Aviso
+                    </button>
+                  </div>
                 )}
               </div>
             </div>
@@ -2057,907 +2099,899 @@ export function PublicPage({
       case 'filters_catalog': {
         if (heroTab !== 'tabela' && !isEditMode) return null;
         const visibleModels = computedModels;
+        const totalModels = visibleModels.length;
         const isFreeLabor = isFreeLaborRevision(selectedRevision);
         const laborBadgeText = getLaborBadgeText(selectedRevision, language);
         const laborTexts = LABOR_POLICY_TEXTS[language] || LABOR_POLICY_TEXTS.pt;
+        const activeModelEntry = visibleModels[safeCarouselIndex] ?? null;
 
         const filterAllContent = getLocalizedContent('filter_all_label');
+        const promptAbove = getLocalizedContent('revisions_prompt_above');
         const promptBelow = getLocalizedContent('revisions_prompt_below');
+
+        const activeSavedTabLabel = activeRevisionObj
+          ? vbConfig.siteContent[`rev_tab_label_${activeRevisionObj.revision_number}`]
+          : undefined;
+        const activeSavedTabSub = activeRevisionObj
+          ? vbConfig.siteContent[`rev_tab_sub_${activeRevisionObj.revision_number}`]
+          : undefined;
+        const activeLabelEntry =
+          activeRevisionObj &&
+          (language === 'pt'
+            ? activeSavedTabLabel
+            : activeSavedTabLabel &&
+                activeSavedTabLabel.text.trim() !== activeRevisionObj.label.trim()
+              ? activeSavedTabLabel
+              : undefined);
+        const activeSubEntry =
+          activeRevisionObj &&
+          (language === 'pt'
+            ? activeSavedTabSub
+            : activeSavedTabSub &&
+                activeSavedTabSub.text.trim() !== activeRevisionObj.subtitle.trim()
+              ? activeSavedTabSub
+              : undefined);
+
+        const canPrevModel = safeCarouselIndex > 0;
+        const canNextModel = safeCarouselIndex < totalModels - 1;
+
+        const maxVisibleDots = 7;
+        let dotStart = 0;
+        if (totalModels > maxVisibleDots) {
+          dotStart = Math.max(
+            0,
+            Math.min(safeCarouselIndex - Math.floor(maxVisibleDots / 2), totalModels - maxVisibleDots)
+          );
+        }
+        const dotIndices = Array.from(
+          { length: Math.min(totalModels, maxVisibleDots) },
+          (_, i) => dotStart + i
+        );
+
         return (
-          <section className="w-full bg-surface">
-            <main className="mx-auto w-full max-w-7xl px-4 py-5 sm:px-6 sm:pb-10 lg:px-8">
-              <EditableText
-                as="p"
-                textKey="revisions_prompt_below"
-                defaultText={promptBelow.defaultText}
-                entry={promptBelow.entry}
-                isEditMode={isEditMode}
-                onCommit={handleCommitText}
-                className="mb-3 block text-sm font-semibold text-ink"
-              />
-              {/* Barra horizontal compacta de busca, seleção rápida e filtros */}
-              <div
-                className="relative rounded-2xl border border-border bg-card/95 p-2.5 shadow-sm backdrop-blur sm:p-3"
-              >
-                {/* Linha 1 horizontal: Busca + Ir direto para a moto + Atalhos */}
-                <div className="flex flex-wrap items-center gap-2">
-                  <div className="relative min-w-[200px] flex-1">
-                  <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-ink-muted" />
-                  <input
-                    type="text"
-                    value={searchQuery}
-                    onChange={(e) => setSearchQuery(e.target.value)}
-                    placeholder={dict.searchPlaceholder}
-                    className="w-full rounded-xl border border-border bg-surface py-2 pl-9 pr-8 text-xs text-ink placeholder:text-ink-muted focus:border-brand focus:bg-card focus:outline-none sm:text-sm"
-                  />
-                  {searchQuery && (
+          <section id="catalogo-revisoes-card" className="w-full scroll-mt-24 bg-surface">
+            <main className="mx-auto w-full max-w-7xl px-4 pt-2.5 pb-5 sm:px-6 sm:pb-7 lg:px-8">
+              {/* Barra integrada: Seletor de Revisão (▲ / ▼) + Pesquisa + Seleção Direta + Segmentos + Paginação */}
+              <div className="relative z-20 rounded-2xl border border-border bg-card/95 p-3 shadow-xs backdrop-blur">
+                <div className="flex flex-col gap-2.5 lg:flex-row lg:items-center">
+                  {/* Seletor compacto de Revisão Desejada com setas ▲ e ▼ */}
+                  {visibleRevisionTabs.length > 0 && (
+                    <div
+                      ref={revisionDropdownRef}
+                      className="relative flex w-full shrink-0 flex-col sm:flex-row sm:items-center sm:gap-2 lg:w-auto"
+                    >
+                      <EditableText
+                        as="span"
+                        textKey="revisions_prompt_above"
+                        defaultText={promptAbove.defaultText}
+                        entry={promptAbove.entry}
+                        isEditMode={isEditMode}
+                        onCommit={handleCommitText}
+                        className="mb-1 block shrink-0 text-[11px] font-bold uppercase tracking-wider text-brand-text sm:mb-0"
+                      />
+
+                      <div className="flex items-stretch overflow-hidden rounded-xl border border-brand/35 bg-brand-soft/45 shadow-2xs">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            if (visibleRevisionTabs.length > 1) {
+                              setIsRevisionDropdownOpen((open) => !open);
+                            }
+                          }}
+                          aria-expanded={visibleRevisionTabs.length > 1 ? isRevisionDropdownOpen : undefined}
+                          aria-haspopup={visibleRevisionTabs.length > 1 ? 'listbox' : undefined}
+                          aria-label={dict.selectRevisionAria}
+                          className={`flex min-w-0 flex-1 items-center justify-between gap-2.5 px-3 py-1.5 text-left transition-colors ${
+                            visibleRevisionTabs.length > 1
+                              ? 'cursor-pointer hover:bg-brand-soft/75'
+                              : 'cursor-default'
+                          }`}
+                        >
+                          <div className="min-w-0">
+                            <div className="flex items-center gap-1.5 text-xs font-extrabold text-ink sm:text-[13px]">
+                              <EditableText
+                                textKey={`rev_tab_label_${selectedRevision}`}
+                                defaultText={revisionLabel}
+                                entry={activeLabelEntry}
+                                isEditMode={isEditMode}
+                                onCommit={handleCommitText}
+                                className="whitespace-nowrap font-display text-brand-text"
+                              />
+                              {revisionSubtitle && (
+                                <>
+                                  <span aria-hidden="true" className="text-ink-muted">
+                                    —
+                                  </span>
+                                  <EditableText
+                                    textKey={`rev_tab_sub_${selectedRevision}`}
+                                    defaultText={revisionSubtitle}
+                                    entry={activeSubEntry}
+                                    isEditMode={isEditMode}
+                                    onCommit={handleCommitText}
+                                    className="truncate text-[11px] font-semibold text-ink/80 sm:text-xs"
+                                  />
+                                </>
+                              )}
+                            </div>
+                          </div>
+                          {visibleRevisionTabs.length > 1 && (
+                            <ChevronDown
+                              className={`h-3.5 w-3.5 shrink-0 text-brand-text transition-transform duration-150 ${
+                                isRevisionDropdownOpen ? 'rotate-180' : ''
+                              }`}
+                            />
+                          )}
+                        </button>
+
+                        {visibleRevisionTabs.length > 1 && (
+                          <div className="flex shrink-0 flex-col border-l border-brand/25 bg-card">
+                            <button
+                              type="button"
+                              onClick={() => stepRevision(-1)}
+                              aria-label={dict.prevRevision}
+                              title={dict.prevRevision}
+                              className="flex flex-1 cursor-pointer items-center justify-center border-b border-border px-2 py-0.5 text-ink transition-colors hover:bg-brand hover:text-on-brand"
+                            >
+                              <ChevronUp className="h-3.5 w-3.5" />
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => stepRevision(1)}
+                              aria-label={dict.nextRevision}
+                              title={dict.nextRevision}
+                              className="flex flex-1 cursor-pointer items-center justify-center px-2 py-0.5 text-ink transition-colors hover:bg-brand hover:text-on-brand"
+                            >
+                              <ChevronDown className="h-3.5 w-3.5" />
+                            </button>
+                          </div>
+                        )}
+                      </div>
+
+                      {isRevisionDropdownOpen && visibleRevisionTabs.length > 1 && (
+                        <div
+                          role="listbox"
+                          aria-label={dict.selectRevisionAria}
+                          className="absolute top-full left-0 z-40 mt-1.5 w-full min-w-[270px] overflow-hidden rounded-xl border border-border bg-card py-1 shadow-xl sm:left-auto sm:right-0 sm:w-80"
+                        >
+                          {visibleRevisionTabs.map((tab) => {
+                            const isTabSelected = tab.revision_number === selectedRevision;
+                            const tabLabel = translateRevisionLabel(
+                              tab.revision_number,
+                              tab.label,
+                              language
+                            );
+                            const tabSub = translateRevisionSubtitle(tab.subtitle, language);
+                            return (
+                              <button
+                                key={tab.revision_number}
+                                type="button"
+                                role="option"
+                                aria-selected={isTabSelected}
+                                onClick={() => selectRevisionTab(tab)}
+                                className={`flex w-full cursor-pointer items-center justify-between gap-2 px-3.5 py-2 text-left text-xs transition-colors ${
+                                  isTabSelected
+                                    ? 'bg-brand text-on-brand'
+                                    : 'text-ink hover:bg-surface'
+                                }`}
+                              >
+                                <span className="font-display font-bold whitespace-nowrap">
+                                  {tabLabel}
+                                </span>
+                                {tabSub && (
+                                  <span
+                                    className={`truncate text-[11px] ${
+                                      isTabSelected ? 'text-on-brand/90' : 'text-ink-muted'
+                                    }`}
+                                  >
+                                    {tabSub}
+                                  </span>
+                                )}
+                              </button>
+                            );
+                          })}
+                        </div>
+                      )}
+                    </div>
+                  )}
+
+                  {/* Busca + Seleção Direta + Atalhos */}
+                  <div className="flex min-w-0 flex-1 flex-wrap items-center gap-2">
+                    <div className="relative min-w-[180px] flex-1">
+                      <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-ink-muted" />
+                      <input
+                        type="text"
+                        value={searchQuery}
+                        onChange={(e) => setSearchQuery(e.target.value)}
+                        placeholder={dict.searchPlaceholder}
+                        aria-label={promptBelow.defaultText}
+                        className="w-full rounded-xl border border-border bg-surface py-2 pl-9 pr-8 text-xs text-ink placeholder:text-ink-muted focus:border-brand focus:bg-card focus:outline-none sm:text-sm"
+                      />
+                      {searchQuery && (
+                        <button
+                          type="button"
+                          onClick={() => setSearchQuery('')}
+                          aria-label={dict.clearSearch}
+                          className="absolute right-2 top-1/2 -translate-y-1/2 rounded-md p-1 text-ink-muted hover:text-ink"
+                        >
+                          <X className="h-3.5 w-3.5" />
+                        </button>
+                      )}
+                    </div>
+
+                    <select
+                      aria-label={promptBelow.defaultText || dict.quickSelectPlaceholder}
+                      value={
+                        activeModelEntry &&
+                        quickJumpModels.some((m) => m.id === activeModelEntry.model.id)
+                          ? String(activeModelEntry.model.id)
+                          : ''
+                      }
+                      onChange={(e) => handleQuickSelectModel(e.target.value)}
+                      className="w-full shrink-0 rounded-xl border border-border bg-card px-3 py-2 text-xs font-semibold text-ink focus:border-brand focus:outline-none sm:w-auto sm:min-w-[190px]"
+                    >
+                      <option value="">{dict.quickSelectPlaceholder}</option>
+                      {quickJumpModels.map((m) => (
+                        <option key={m.id} value={String(m.id)}>
+                          {m.name}
+                        </option>
+                      ))}
+                    </select>
+
                     <button
                       type="button"
-                      onClick={() => setSearchQuery('')}
-                      aria-label={dict.clearSearch}
-                      className="absolute right-2 top-1/2 -translate-y-1/2 rounded-md p-1 text-ink-muted hover:text-ink"
+                      onClick={() => scrollToSection('perguntas-frequentes')}
+                      className="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-xl border border-border bg-card px-3 py-2 text-xs font-semibold text-ink transition-colors hover:border-brand hover:text-brand-text"
                     >
-                      <X className="h-3.5 w-3.5" />
+                      <HelpCircle className="h-3.5 w-3.5 text-brand-text" />
+                      {dict.shortcutFaq}
                     </button>
-                  )}
+
+                    <button
+                      type="button"
+                      onClick={() => scrollToSection('unidades')}
+                      className="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-xl border border-border bg-card px-3 py-2 text-xs font-semibold text-ink transition-colors hover:border-brand hover:text-brand-text"
+                    >
+                      <MapPin className="h-3.5 w-3.5 text-brand-text" />
+                      {dict.shortcutUnits}
+                    </button>
+                  </div>
                 </div>
 
-                <select
-                  aria-label={dict.quickSelectPlaceholder}
-                  value=""
-                  onChange={(e) => handleQuickSelectModel(e.target.value)}
-                  className="w-full shrink-0 rounded-xl border border-border bg-card px-3 py-2 text-xs font-semibold text-ink focus:border-brand focus:outline-none sm:w-auto sm:min-w-[190px]"
-                >
-                  <option value="">{dict.quickSelectPlaceholder}</option>
-                  {quickJumpModels.map((m) => (
-                    <option key={m.id} value={String(m.id)}>
-                      {m.name}
-                    </option>
-                  ))}
-                </select>
-
-                <button
-                  type="button"
-                  onClick={() => scrollToSection('perguntas-frequentes')}
-                  className="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-xl border border-border bg-card px-3 py-2 text-xs font-semibold text-ink transition-colors hover:border-brand hover:text-brand-text"
-                >
-                  <HelpCircle className="h-3.5 w-3.5 text-brand-text" />
-                  {dict.shortcutFaq}
-                </button>
-
-                <button
-                  type="button"
-                  onClick={() => scrollToSection('unidades')}
-                  className="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-xl border border-border bg-card px-3 py-2 text-xs font-semibold text-ink transition-colors hover:border-brand hover:text-brand-text"
-                >
-                  <MapPin className="h-3.5 w-3.5 text-brand-text" />
-                  {dict.shortcutUnits}
-                </button>
-              </div>
-
-              {/* Linha 2 horizontal: Pílulas de segmento + contador + setas do carrossel + alternador grade/lista */}
-              <div className="mt-2 flex flex-wrap items-center justify-between gap-2 border-t border-border pt-2">
-                <div className="no-scrollbar flex max-w-full items-center gap-1.5 overflow-x-auto">
-                  <button
-                    type="button"
-                    onClick={() => setSelectedSegment('all')}
-                    className={`shrink-0 whitespace-nowrap rounded-full px-3 py-1 text-xs font-semibold transition-colors ${
-                      selectedSegment === 'all'
-                        ? 'border border-ink bg-ink text-on-ink'
-                        : 'border border-border bg-card text-ink hover:bg-surface'
-                    }`}
-                  >
-                    <EditableText
-                      textKey="filter_all_label"
-                      defaultText={filterAllContent.defaultText}
-                      entry={filterAllContent.entry}
-                      isEditMode={isEditMode}
-                      onCommit={handleCommitText}
-                    />
-                  </button>
-                  {data.segments.map((seg) => (
+                {/* Linha 2 horizontal: Segmentos + Indicador 1 de N + Setas de navegação rápida */}
+                <div className="mt-2.5 flex flex-wrap items-center justify-between gap-2 border-t border-border pt-2">
+                  <div className="no-scrollbar flex max-w-full items-center gap-1.5 overflow-x-auto">
                     <button
-                      key={seg.slug}
                       type="button"
-                      onClick={() => {
-                        setSelectedSegment(seg.slug);
-                        trackAllPixelsViewContent(
-                          data.seo,
-                          {
-                            content_name: seg.name,
-                            content_category: 'Segmento',
-                          },
-                          data.tracking_config
-                        );
-                      }}
+                      onClick={() => setSelectedSegment('all')}
                       className={`shrink-0 whitespace-nowrap rounded-full px-3 py-1 text-xs font-semibold transition-colors ${
-                        selectedSegment === seg.slug
+                        selectedSegment === 'all'
                           ? 'border border-ink bg-ink text-on-ink'
                           : 'border border-border bg-card text-ink hover:bg-surface'
                       }`}
                     >
                       <EditableText
-                        textKey={`segment_${seg.slug}`}
-                        defaultText={seg.name}
-                        entry={vbConfig.siteContent[`segment_${seg.slug}`]}
+                        textKey="filter_all_label"
+                        defaultText={filterAllContent.defaultText}
+                        entry={filterAllContent.entry}
                         isEditMode={isEditMode}
                         onCommit={handleCommitText}
                       />
                     </button>
-                  ))}
-                </div>
-
-                <div className="flex shrink-0 items-center gap-2.5">
-                  <span className="whitespace-nowrap text-xs font-medium text-ink-muted tabular-nums">
-                    {dict.showingModels(visibleModels.length, computedModels.length)}
-                  </span>
-
-                  {viewMode === 'grid' && computedModels.length > 0 && (
-                    <div className="inline-flex items-center gap-1 rounded-xl border border-border bg-card p-0.5">
+                    {data.segments.map((seg) => (
                       <button
+                        key={seg.slug}
                         type="button"
-                        onClick={() => scrollRailBy(-1)}
-                        disabled={!canScrollLeft}
-                        aria-label={dict.prevModel}
-                        title={dict.scrollModelsLeft}
-                        className="rounded-lg p-1.5 text-ink transition-colors hover:bg-surface hover:text-brand-text disabled:opacity-30"
+                        onClick={() => {
+                          setSelectedSegment(seg.slug);
+                          trackAllPixelsViewContent(
+                            data.seo,
+                            {
+                              content_name: seg.name,
+                              content_category: 'Segmento',
+                            },
+                            data.tracking_config
+                          );
+                        }}
+                        className={`shrink-0 whitespace-nowrap rounded-full px-3 py-1 text-xs font-semibold transition-colors ${
+                          selectedSegment === seg.slug
+                            ? 'border border-ink bg-ink text-on-ink'
+                            : 'border border-border bg-card text-ink hover:bg-surface'
+                        }`}
                       >
-                        <ArrowLeft className="h-3.5 w-3.5" />
+                        <EditableText
+                          textKey={`segment_${seg.slug}`}
+                          defaultText={seg.name}
+                          entry={vbConfig.siteContent[`segment_${seg.slug}`]}
+                          isEditMode={isEditMode}
+                          onCommit={handleCommitText}
+                        />
                       </button>
-                      <button
-                        type="button"
-                        onClick={() => scrollRailBy(1)}
-                        disabled={!canScrollRight}
-                        aria-label={dict.nextModel}
-                        title={dict.scrollModelsRight}
-                        className="rounded-lg p-1.5 text-ink transition-colors hover:bg-surface hover:text-brand-text disabled:opacity-30"
-                      >
-                        <ArrowRight className="h-3.5 w-3.5" />
-                      </button>
-                    </div>
-                  )}
+                    ))}
+                  </div>
 
-                  {/* Grid/List switcher */}
-                  <div className="inline-flex rounded-xl border border-border bg-card p-0.5">
-                    <button
-                      type="button"
-                      onClick={() => setViewMode('grid')}
-                      aria-label={dict.gridViewAria}
-                      className={`rounded-lg p-1.5 transition-colors ${
-                        viewMode === 'grid'
-                          ? 'bg-ink text-on-ink'
-                          : 'text-ink-muted hover:text-ink'
-                      }`}
-                    >
-                      <LayoutGrid className="h-4 w-4" />
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setViewMode('list')}
-                      aria-label={dict.listViewAria}
-                      className={`rounded-lg p-1.5 transition-colors ${
-                        viewMode === 'list'
-                          ? 'bg-ink text-on-ink'
-                          : 'text-ink-muted hover:text-ink'
-                      }`}
-                    >
-                      <List className="h-4 w-4" />
-                    </button>
+                  <div className="flex shrink-0 items-center gap-2.5">
+                    {isEditMode && (
+                      <EditableText
+                        as="span"
+                        textKey="revisions_prompt_below"
+                        defaultText={promptBelow.defaultText}
+                        entry={promptBelow.entry}
+                        isEditMode={isEditMode}
+                        onCommit={handleCommitText}
+                        className="text-xs font-semibold text-ink-muted"
+                      />
+                    )}
+                    {totalModels > 0 && (
+                      <>
+                        <span className="whitespace-nowrap text-xs font-semibold text-ink-muted tabular-nums">
+                          {dict.carouselPosition(safeCarouselIndex + 1, totalModels)}
+                        </span>
+                        <div className="inline-flex items-center gap-1 rounded-xl border border-border bg-card p-0.5">
+                          <button
+                            type="button"
+                            onClick={() => stepCarouselBy(-1)}
+                            disabled={!canPrevModel}
+                            aria-label={dict.prevModel}
+                            title={dict.prevModel}
+                            className="cursor-pointer rounded-lg p-1.5 text-ink transition-colors hover:bg-surface hover:text-brand-text disabled:cursor-not-allowed disabled:opacity-30"
+                          >
+                            <ChevronLeft className="h-4 w-4" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => stepCarouselBy(1)}
+                            disabled={!canNextModel}
+                            aria-label={dict.nextModel}
+                            title={dict.nextModel}
+                            className="cursor-pointer rounded-lg p-1.5 text-ink transition-colors hover:bg-surface hover:text-brand-text disabled:cursor-not-allowed disabled:opacity-30"
+                          >
+                            <ChevronRight className="h-4 w-4" />
+                          </button>
+                        </div>
+                      </>
+                    )}
                   </div>
                 </div>
               </div>
-            </div>
 
-            {/* Trilho horizontal rolável / Lista de cards de motos */}
-            {computedModels.length === 0 ? (
-              <div className="mt-6 rounded-2xl border border-border bg-card p-10 text-center">
-                <p className="text-base font-semibold text-ink">{dict.noModelsTitle}</p>
-                <p className="mt-1 text-sm text-ink-muted">{dict.noModelsDesc}</p>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setSearchQuery('');
-                    setSelectedSegment('all');
-                  }}
-                  className="mt-4 rounded-xl bg-ink px-4 py-2 text-xs font-semibold text-on-ink"
-                >
-                  {dict.clearFilters}
-                </button>
-              </div>
-            ) : viewMode === 'grid' ? (
-              <div className="relative mt-5">
-                <button
-                  type="button"
-                  onClick={() => scrollRailBy(-1)}
-                  disabled={!canScrollLeft}
-                  aria-label={dict.scrollModelsLeft}
-                  className="hidden sm:flex absolute left-1 top-1/2 z-20 h-10 w-10 -translate-y-1/2 items-center justify-center rounded-full border border-border bg-card/95 text-ink shadow-md backdrop-blur transition-all hover:border-brand hover:text-brand-text disabled:pointer-events-none disabled:opacity-0"
-                >
-                  <ChevronLeft className="h-5 w-5" />
-                </button>
+              {/* Carrossel Horizontal — 1 card amplo de motocicleta por vez */}
+              {totalModels === 0 ? (
+                <div className="mt-4 rounded-2xl border border-border bg-card p-10 text-center">
+                  <p className="text-base font-semibold text-ink">{dict.noModelsTitle}</p>
+                  <p className="mt-1 text-sm text-ink-muted">{dict.noModelsDesc}</p>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSearchQuery('');
+                      setSelectedSegment('all');
+                    }}
+                    className="mt-4 rounded-xl bg-ink px-4 py-2 text-xs font-semibold text-on-ink"
+                  >
+                    {dict.clearFilters}
+                  </button>
+                </div>
+              ) : (
+                <div className="mt-4">
+                  <div className="relative md:px-14">
+                    {/* Seta lateral esquerda (desktop) */}
+                    <button
+                      type="button"
+                      onClick={() => stepCarouselBy(-1)}
+                      disabled={!canPrevModel}
+                      aria-label={dict.prevModel}
+                      title={dict.prevModel}
+                      className="hidden md:flex absolute left-0 top-1/2 z-20 h-11 w-11 -translate-y-1/2 cursor-pointer items-center justify-center rounded-full border border-border bg-card text-ink shadow-md transition-all hover:border-brand hover:text-brand-text disabled:cursor-not-allowed disabled:opacity-30"
+                    >
+                      <ChevronLeft className="h-5 w-5" />
+                    </button>
 
-                <div
-                  ref={railRef}
-                  onScroll={scheduleRailScrollUpdate}
-                  onMouseDown={handleRailMouseDown}
-                  onClickCapture={handleRailClickCapture}
-                  onDragStart={(e) => {
-                    if (!isEditMode) e.preventDefault();
-                  }}
-                  className={`flex flex-row items-stretch gap-4 overflow-x-auto pb-3 pt-1 ${
-                    isDraggingRail
-                      ? 'cursor-grabbing select-none'
-                      : isEditMode
-                        ? ''
-                        : 'cursor-grab snap-x snap-mandatory scroll-smooth'
-                  }`}
-                >
-                  {visibleModels.map(({ model, summary, isVisuallyHidden }, modelIdx) => {
-                    const categoryLabel = segmentNameMap[model.segment_slug] || 'Street';
-                    const revTitleUpper = `${dict.totalOfPrefix} ${revisionLabel.toUpperCase()}`;
-                    const includeOptionals = true;
-                    const activeTotal = summary.totalWithOptionals;
-                    const isHighlighted = highlightedModelId === model.id;
-                    const failedUrl = failedModelImageIds[model.id];
-                    const useFallbackImg = Boolean(failedUrl && failedUrl === model.image_url);
-                    const imgSources = getOptimizedMotoImageSources(
-                      model.image_url,
-                      useFallbackImg ? model.segment_slug : undefined
-                    );
-
-                    return (
-                      <article
-                        id={`model-card-${model.id}`}
-                        key={model.id}
-                        draggable={isEditMode}
-                        onDragStart={(e) => {
-                          if (!isEditMode) return;
-                          e.stopPropagation();
-                          setDragModelId(model.id);
-                        }}
-                        onDragOver={(e) => {
-                          if (!isEditMode || dragModelId === null) return;
+                    {/* Trilho snap horizontal com 1 card amplo por slide */}
+                    <div
+                      ref={railRef}
+                      onScroll={handleCarouselScroll}
+                      tabIndex={0}
+                      onKeyDown={(e) => {
+                        const target = e.target as HTMLElement | null;
+                        if (
+                          target &&
+                          (target.tagName === 'INPUT' ||
+                            target.tagName === 'TEXTAREA' ||
+                            target.tagName === 'SELECT')
+                        ) {
+                          return;
+                        }
+                        if (e.key === 'ArrowLeft') {
                           e.preventDefault();
-                          e.stopPropagation();
-                          setDragOverModelId(model.id);
-                        }}
-                        onDrop={(e) => {
-                          if (!isEditMode || dragModelId === null) return;
+                          stepCarouselBy(-1);
+                        } else if (e.key === 'ArrowRight') {
                           e.preventDefault();
-                          e.stopPropagation();
-                          reorderModelCards(dragModelId, model.id);
-                          setDragModelId(null);
-                          setDragOverModelId(null);
-                        }}
-                        className={`moto-card-animated-border relative flex w-[285px] shrink-0 snap-start flex-col overflow-hidden rounded-2xl shadow-[0_2px_10px_rgba(17,24,39,0.05)] transition-all duration-200 sm:w-[318px] md:w-[336px] ${
-                          isEditMode && dragOverModelId === model.id
-                            ? 'ring-2 ring-brand'
-                            : isHighlighted
-                              ? 'ring-2 ring-brand/60 shadow-lg'
-                              : 'hover:-translate-y-0.5'
-                        } ${isVisuallyHidden ? 'opacity-45 grayscale' : ''}`}
-                      >
-                        {isEditMode && (
-                          <div
-                            data-html2canvas-ignore="true"
-                            className="flex items-center justify-between gap-1 border-b border-border bg-brand-soft px-3 py-1.5 text-[11px] text-ink"
-                          >
-                            <span className="inline-flex cursor-grab items-center gap-1 font-bold active:cursor-grabbing">
-                              <GripVertical className="h-3.5 w-3.5 text-brand-text" />
-                              Arrastar card
-                            </span>
-                            <div className="flex items-center gap-1">
-                              <button
-                                type="button"
-                                onClick={() => moveModelCard(model.id, -1)}
-                                title="Mover para esquerda"
-                                className="rounded bg-card p-1 hover:bg-surface"
-                              >
-                                <ArrowLeft className="h-3 w-3" />
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() => moveModelCard(model.id, 1)}
-                                title="Mover para direita"
-                                className="rounded bg-card p-1 hover:bg-surface"
-                              >
-                                <ArrowRight className="h-3 w-3" />
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() => toggleModelCardHidden(model.id)}
-                                title={isVisuallyHidden ? 'Exibir card' : 'Ocultar card'}
-                                className="rounded bg-card p-1 hover:bg-surface"
-                              >
-                                {isVisuallyHidden ? (
-                                  <EyeOff className="h-3 w-3 text-brand-text" />
-                                ) : (
-                                  <Eye className="h-3 w-3" />
-                                )}
-                              </button>
-                            </div>
-                          </div>
-                        )}
+                          stepCarouselBy(1);
+                        }
+                      }}
+                      className="no-scrollbar flex flex-row items-stretch overflow-x-auto snap-x snap-mandatory scroll-smooth focus:outline-none"
+                    >
+                      {visibleModels.map(({ model, summary, isVisuallyHidden }) => {
+                        const categoryLabel = segmentNameMap[model.segment_slug] || 'Street';
+                        const revTitleUpper = `${dict.totalOfPrefix} ${revisionLabel.toUpperCase()}`;
+                        const includeOptionals = true;
+                        const activeTotal = summary.totalWithOptionals;
+                        const isHighlighted = highlightedModelId === model.id;
+                        const failedUrl = failedModelImageIds[model.id];
+                        const useFallbackImg = Boolean(failedUrl && failedUrl === model.image_url);
+                        const imgSources = getOptimizedMotoImageSources(
+                          model.image_url,
+                          useFallbackImg ? model.segment_slug : undefined
+                        );
 
-                        {/* Foto compacta da moto (fundo branco, centralizada) */}
-                        <div className="group/img relative flex h-40 w-full items-center justify-center overflow-hidden border-b border-border bg-white p-3.5 sm:h-44">
-                          {imgSources.fallbackSrc ? (
-                            <picture className="flex h-full w-full items-center justify-center">
-                              {imgSources.webpSrc && (
-                                <source srcSet={imgSources.webpSrc} type="image/webp" />
-                              )}
-                              <img
-                                src={imgSources.fallbackSrc}
-                                alt={`Honda ${model.name}`}
-                                width={440}
-                                height={330}
-                                loading={modelIdx < 4 ? 'eager' : 'lazy'}
-                                decoding="async"
-                                referrerPolicy="no-referrer"
-                                onError={() => {
-                                  if (!useFallbackImg && model.image_url) {
-                                    setFailedModelImageIds((prev) => ({
-                                      ...prev,
-                                      [model.id]: model.image_url,
-                                    }));
-                                  }
-                                }}
-                                className="h-full w-full object-contain"
-                              />
-                            </picture>
-                          ) : (
-                            <div className="flex h-full w-full items-center justify-center rounded-xl bg-surface-neutral text-xs font-semibold text-ink-muted">
-                              Honda {model.name}
-                            </div>
-                          )}
-                          {isEditMode && (
-                            <button
-                              type="button"
-                              data-html2canvas-ignore="true"
-                              onClick={() =>
-                                setImageModal({
-                                  kind: 'model',
-                                  modelId: model.id,
-                                  title: `Foto de ${model.name}`,
-                                  currentUrl: model.image_url,
-                                })
-                              }
-                              className="absolute inset-x-0 bottom-2 mx-auto inline-flex w-fit items-center gap-1.5 rounded-full bg-ink/85 px-3.5 py-1.5 text-xs font-bold text-on-ink opacity-95 shadow-lg backdrop-blur transition-all hover:bg-brand hover:text-on-brand group-hover/img:opacity-100"
-                            >
-                              <ImageIcon className="h-3.5 w-3.5" />
-                              Trocar Imagem
-                            </button>
-                          )}
-                        </div>
-
-                        {/* Cabeçalho do card */}
-                        <div className="flex items-start justify-between gap-2.5 px-4 pt-3">
-                          <div className="min-w-0">
-                            <EditableText
-                              as="h2"
-                              textKey={`model_name_${model.id}`}
-                              defaultText={model.name}
-                              entry={vbConfig.siteContent[`model_name_${model.id}`]}
-                              isEditMode={isEditMode}
-                              onCommit={handleCommitText}
-                              className="truncate font-display text-base font-bold tracking-tight text-ink sm:text-lg"
-                            />
-                            <EditableText
-                              as="p"
-                              textKey={`model_cat_${model.id}`}
-                              defaultText={categoryLabel}
-                              entry={vbConfig.siteContent[`model_cat_${model.id}`]}
-                              isEditMode={isEditMode}
-                              onCommit={handleCommitText}
-                              className="block text-xs font-medium text-ink-muted"
-                            />
-                          </div>
-                          <span className="shrink-0 text-xs font-semibold text-ink-muted tabular-nums">
-                            {summary.items.length}{' '}
-                            {summary.items.length === 1 ? dict.itemSingular : dict.itemPlural}
-                          </span>
-                        </div>
-
-                        {/* Badges informativos transparentes (Atendimento, Mão de obra e Opcionais) */}
-                        <div className="mt-2 flex flex-wrap items-center gap-1 px-4">
-                          <span className="inline-flex items-center gap-1 rounded-md bg-surface-neutral px-2 py-0.5 text-[10px] font-semibold text-ink-muted">
-                            <Clock className="h-3 w-3 shrink-0" />
-                            {isFreeLabor ? dict.walkInBadge : dict.appointmentBadge}
-                          </span>
-
-                          <span
-                            className={`inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-[10px] font-semibold leading-tight ${
-                              isFreeLabor
-                                ? 'bg-brand-soft text-brand-text'
-                                : 'bg-surface-neutral text-ink-muted'
-                            }`}
-                          >
-                            <Wrench className="h-3 w-3 shrink-0 text-brand-text" />
-                            <span>{laborBadgeText}</span>
-                          </span>
-                          {summary.tmoHours !== null && summary.tmoHours > 0 && (
-                            <span className="inline-flex items-center gap-1 rounded-md bg-surface-neutral px-2 py-0.5 text-[10px] font-semibold text-ink tabular-nums">
-                              <Clock className="h-3 w-3 shrink-0 text-brand-text" />
-                              TMO: {formatTmoHours(summary.tmoHours)}
-                            </span>
-                          )}
-                        </div>
-
-                        {(vbConfig.htmlOverrides?.[`model_html_${model.id}`]?.trim() ||
-                          activeHtmlEditMode) && (
-                          <div className="mt-2 px-4">
-                            {vbConfig.htmlOverrides?.[`model_html_${model.id}`]?.trim() && (
-                              <SafeHtml
-                                html={vbConfig.htmlOverrides[`model_html_${model.id}`]}
-                                onClick={
-                                  activeHtmlEditMode
-                                    ? (e) => {
-                                        e.stopPropagation();
-                                        openHtmlModalForKey(
-                                          `model_html_${model.id}`,
-                                          buildModelDefaultHtml(model)
-                                        );
-                                      }
-                                    : undefined
-                                }
-                                className={`text-[11px] leading-snug text-ink [&_a]:text-brand-text [&_a]:underline ${
-                                  activeHtmlEditMode
-                                    ? 'cursor-pointer rounded-lg outline-2 outline-dashed outline-brand/50 hover:outline-brand'
+                        return (
+                          <div key={model.id} className="w-full shrink-0 snap-center px-0.5 py-1">
+                            <article
+                              id={`model-card-${model.id}`}
+                              draggable={isEditMode}
+                              onDragStart={(e) => {
+                                if (!isEditMode) return;
+                                e.stopPropagation();
+                                setDragModelId(model.id);
+                              }}
+                              onDragOver={(e) => {
+                                if (!isEditMode || dragModelId === null) return;
+                                e.preventDefault();
+                                e.stopPropagation();
+                                setDragOverModelId(model.id);
+                              }}
+                              onDrop={(e) => {
+                                if (!isEditMode || dragModelId === null) return;
+                                e.preventDefault();
+                                e.stopPropagation();
+                                reorderModelCards(dragModelId, model.id);
+                                setDragModelId(null);
+                                setDragOverModelId(null);
+                              }}
+                              className={`moto-card-animated-border relative flex flex-col overflow-hidden rounded-2xl shadow-[0_2px_12px_rgba(17,24,39,0.06)] transition-shadow duration-200 lg:min-h-[430px] lg:flex-row ${
+                                isEditMode && dragOverModelId === model.id
+                                  ? 'ring-2 ring-brand'
+                                  : isHighlighted
+                                    ? 'ring-2 ring-brand/60 shadow-lg'
                                     : ''
-                                }`}
-                              />
-                            )}
-                            {activeHtmlEditMode && (
-                              <button
-                                type="button"
-                                data-html2canvas-ignore="true"
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  openHtmlModalForKey(
-                                    `model_html_${model.id}`,
-                                    buildModelDefaultHtml(model)
-                                  );
-                                }}
-                                className="mt-1.5 inline-flex items-center gap-1 rounded-lg border border-brand/40 bg-brand-soft px-2.5 py-1 text-[10px] font-bold text-brand-text hover:bg-brand hover:text-on-brand"
-                              >
-                                <Code2 className="h-3 w-3" />
-                                Editar HTML ({model.name})
-                              </button>
-                            )}
-                          </div>
-                        )}
-
-                        {/* Lista compacta de peças da revisão (altura alinhada no carrossel) */}
-                        <div
-                          data-capture-scroll-list="true"
-                          className="mt-2.5 h-[196px] flex-1 overflow-y-auto divide-y divide-border px-4"
-                        >
-                          {summary.items.length === 0 && (isFreeLabor || summary.laborCost <= 0) ? (
-                            <p className="py-6 text-center text-xs text-ink-muted">
-                              {dict.noPartsLinked}
-                            </p>
-                          ) : (
-                            <>
-                              {summary.items.map(({ revisionPart, part, lineTotal, oilMeta }) => {
-                                const dimmedOptional = part.is_optional && !includeOptionals;
-                                const translatedDesc = translatePartDescription(
-                                  part.description,
-                                  language
-                                );
-                                const oilCodeSubtext = oilMeta?.isEngineOil
-                                  ? oilMeta.saleMode === 'closed_bottle_1l'
-                                    ? oilMeta.surplusMl > 0
-                                      ? `${dict.codePrefix} ${part.code} • ${oilMeta.bottles} ${oilMeta.bottles === 1 ? 'frasco' : 'frascos'} de 1L (${formatLitersPT(oilMeta.oilLiters)}L no motor + ${oilMeta.surplusMl}ml de sobra entregue ao cliente)`
-                                      : `${dict.codePrefix} ${part.code} • ${oilMeta.bottles} ${oilMeta.bottles === 1 ? 'frasco' : 'frascos'} de 1L (${formatLitersPT(oilMeta.oilLiters)}L)`
-                                    : `${dict.codePrefix} ${part.code} · ${formatExactOilQuantity(oilMeta.oilLiters)}`
-                                  : `${dict.codePrefix} ${part.code}${
-                                      part.unit === 'ML' || revisionPart.quantity > 1
-                                        ? ` · ${formatPartQuantity(part, revisionPart.quantity)}`
-                                        : ''
-                                    }`;
-                                return (
+                              } ${isVisuallyHidden ? 'opacity-45 grayscale' : ''}`}
+                            >
+                              {/* Esquerda (38% desktop): Foto em destaque da motocicleta */}
+                              <div className="group/img relative flex w-full shrink-0 flex-col items-center justify-center border-b border-border bg-white p-5 sm:p-6 lg:w-[38%] xl:w-[40%] lg:border-r lg:border-b-0">
+                                {isEditMode && (
                                   <div
-                                    key={`${revisionPart.id}-${part.code}`}
-                                    className={`flex items-start justify-between gap-2.5 py-2 transition-opacity ${
-                                      dimmedOptional ? 'opacity-45' : ''
-                                    }`}
+                                    data-html2canvas-ignore="true"
+                                    className="mb-3 flex w-full items-center justify-between gap-1 rounded-lg border border-border bg-brand-soft px-3 py-1.5 text-[11px] text-ink"
                                   >
-                                    <div className="min-w-0">
-                                      <p
-                                        className={`text-xs font-medium leading-snug text-ink ${
-                                          dimmedOptional ? 'line-through' : ''
-                                        }`}
+                                    <span className="inline-flex cursor-grab items-center gap-1 font-bold active:cursor-grabbing">
+                                      <GripVertical className="h-3.5 w-3.5 text-brand-text" />
+                                      Arrastar card
+                                    </span>
+                                    <div className="flex items-center gap-1">
+                                      <button
+                                        type="button"
+                                        onClick={() => moveModelCard(model.id, -1)}
+                                        title="Mover para esquerda"
+                                        className="rounded bg-card p-1 hover:bg-surface"
                                       >
-                                        {translatedDesc}
-                                        {part.is_optional &&
-                                        !translatedDesc.includes('[Opcional]') &&
-                                        !translatedDesc.includes('[Optional]') ? (
-                                          <span className="ml-1 text-ink-muted">
-                                            {dict.optionalTag}
-                                          </span>
-                                        ) : null}
+                                        <ArrowLeft className="h-3 w-3" />
+                                      </button>
+                                      <button
+                                        type="button"
+                                        onClick={() => moveModelCard(model.id, 1)}
+                                        title="Mover para direita"
+                                        className="rounded bg-card p-1 hover:bg-surface"
+                                      >
+                                        <ArrowRight className="h-3 w-3" />
+                                      </button>
+                                      <button
+                                        type="button"
+                                        onClick={() => toggleModelCardHidden(model.id)}
+                                        title={isVisuallyHidden ? 'Exibir card' : 'Ocultar card'}
+                                        className="rounded bg-card p-1 hover:bg-surface"
+                                      >
+                                        {isVisuallyHidden ? (
+                                          <EyeOff className="h-3 w-3 text-brand-text" />
+                                        ) : (
+                                          <Eye className="h-3 w-3" />
+                                        )}
+                                      </button>
+                                    </div>
+                                  </div>
+                                )}
+
+                                {imgSources.fallbackSrc ? (
+                                  <picture className="flex h-48 w-full items-center justify-center sm:h-60 lg:h-[320px]">
+                                    {imgSources.webpSrc && (
+                                      <source srcSet={imgSources.webpSrc} type="image/webp" />
+                                    )}
+                                    <img
+                                      src={imgSources.fallbackSrc}
+                                      alt={`Honda ${model.name}`}
+                                      width={560}
+                                      height={420}
+                                      loading="lazy"
+                                      decoding="async"
+                                      referrerPolicy="no-referrer"
+                                      onError={() => {
+                                        if (!useFallbackImg && model.image_url) {
+                                          setFailedModelImageIds((prev) => ({
+                                            ...prev,
+                                            [model.id]: model.image_url,
+                                          }));
+                                        }
+                                      }}
+                                      className="h-full w-full object-contain"
+                                    />
+                                  </picture>
+                                ) : (
+                                  <div className="flex h-48 w-full items-center justify-center rounded-xl bg-surface-neutral text-sm font-semibold text-ink-muted sm:h-60 lg:h-[320px]">
+                                    Honda {model.name}
+                                  </div>
+                                )}
+
+                                {isEditMode && (
+                                  <button
+                                    type="button"
+                                    data-html2canvas-ignore="true"
+                                    onClick={() =>
+                                      setImageModal({
+                                        kind: 'model',
+                                        modelId: model.id,
+                                        title: `Foto de ${model.name}`,
+                                        currentUrl: model.image_url,
+                                      })
+                                    }
+                                    className="mt-3 inline-flex items-center gap-1.5 rounded-full bg-ink/85 px-3.5 py-1.5 text-xs font-bold text-on-ink shadow-lg backdrop-blur transition-all hover:bg-brand hover:text-on-brand"
+                                  >
+                                    <ImageIcon className="h-3.5 w-3.5" />
+                                    Trocar Imagem
+                                  </button>
+                                )}
+                              </div>
+
+                              {/* Direita: Dados do modelo, badges, peças, total e botão WhatsApp */}
+                              <div className="flex min-w-0 flex-1 flex-col justify-between">
+                                <div className="border-b border-border/70 px-5 pt-4 pb-3">
+                                  <div className="flex items-start justify-between gap-3">
+                                    <div className="min-w-0">
+                                      <EditableText
+                                        as="h2"
+                                        textKey={`model_name_${model.id}`}
+                                        defaultText={model.name}
+                                        entry={vbConfig.siteContent[`model_name_${model.id}`]}
+                                        isEditMode={isEditMode}
+                                        onCommit={handleCommitText}
+                                        className="truncate font-display text-lg font-extrabold tracking-tight text-ink sm:text-2xl"
+                                      />
+                                      <EditableText
+                                        as="p"
+                                        textKey={`model_cat_${model.id}`}
+                                        defaultText={categoryLabel}
+                                        entry={vbConfig.siteContent[`model_cat_${model.id}`]}
+                                        isEditMode={isEditMode}
+                                        onCommit={handleCommitText}
+                                        className="block text-xs font-medium text-ink-muted"
+                                      />
+                                    </div>
+                                    <div className="shrink-0 text-right">
+                                      <p className="font-display text-xl font-extrabold text-brand-text tabular-nums sm:text-2xl">
+                                        {formatBRL(activeTotal)}
                                       </p>
-                                      <p className="mt-0.5 font-mono text-[10px] leading-snug text-ink-muted">
-                                        {oilCodeSubtext}
+                                      <p className="text-[11px] font-semibold text-ink/75 tabular-nums">
+                                        {summary.items.length}{' '}
+                                        {summary.items.length === 1
+                                          ? dict.itemSingular
+                                          : dict.itemPlural}
                                       </p>
                                     </div>
+                                  </div>
+
+                                  <div className="mt-2.5 flex flex-wrap items-center gap-1.5">
+                                    <span className="inline-flex items-center gap-1 rounded-md bg-surface-neutral px-2.5 py-0.5 text-[11px] font-semibold text-ink/80">
+                                      <Clock className="h-3 w-3 shrink-0" />
+                                      {isFreeLabor ? dict.walkInBadge : dict.appointmentBadge}
+                                    </span>
+
                                     <span
-                                      className={`shrink-0 text-xs font-bold text-ink tabular-nums ${
-                                        dimmedOptional ? 'line-through' : ''
+                                      className={`inline-flex items-center gap-1 rounded-md px-2.5 py-0.5 text-[11px] font-semibold leading-tight ${
+                                        isFreeLabor
+                                          ? 'bg-brand-soft text-brand-text'
+                                          : 'bg-surface-neutral text-ink/80'
                                       }`}
                                     >
-                                      {formatBRL(lineTotal)}
+                                      <Wrench className="h-3 w-3 shrink-0 text-brand-text" />
+                                      <span>{laborBadgeText}</span>
                                     </span>
+
+                                    {summary.tmoHours !== null && summary.tmoHours > 0 && (
+                                      <span className="inline-flex items-center gap-1 rounded-md bg-surface-neutral px-2.5 py-0.5 text-[11px] font-semibold text-ink tabular-nums">
+                                        <Clock className="h-3 w-3 shrink-0 text-brand-text" />
+                                        TMO: {formatTmoHours(summary.tmoHours)}
+                                      </span>
+                                    )}
+
+                                    {summary.items.length > 0 && (
+                                      <button
+                                        type="button"
+                                        data-html2canvas-ignore="true"
+                                        onClick={() => toggleCardDetails(model.id)}
+                                        className="inline-flex items-center gap-0.5 rounded-md border border-border bg-card px-2 py-0.5 text-[11px] font-semibold text-brand-text transition-colors hover:bg-brand-soft md:hidden"
+                                      >
+                                        {expandedCardDetailsIds[model.id]
+                                          ? dict.hideDetails
+                                          : dict.viewDetails}
+                                      </button>
+                                    )}
                                   </div>
-                                );
-                              })}
-                              {!isFreeLabor && summary.laborCost > 0 && (
-                                <div className="flex items-center justify-between gap-2.5 py-2">
-                                  <div className="min-w-0">
-                                    <p className="text-xs font-semibold leading-snug text-ink">
-                                      {laborTexts.laborShortLabel}
-                                    </p>
-                                  </div>
-                                  <span className="shrink-0 text-xs font-bold text-ink tabular-nums">
-                                    {formatBRL(summary.laborCost)}
-                                  </span>
+
+                                  {(vbConfig.htmlOverrides?.[`model_html_${model.id}`]?.trim() ||
+                                    activeHtmlEditMode) && (
+                                    <div className="mt-2.5">
+                                      {vbConfig.htmlOverrides?.[`model_html_${model.id}`]?.trim() && (
+                                        <SafeHtml
+                                          html={vbConfig.htmlOverrides[`model_html_${model.id}`]}
+                                          onClick={
+                                            activeHtmlEditMode
+                                              ? (e) => {
+                                                  e.stopPropagation();
+                                                  openHtmlModalForKey(
+                                                    `model_html_${model.id}`,
+                                                    buildModelDefaultHtml(model)
+                                                  );
+                                                }
+                                              : undefined
+                                          }
+                                          className={`text-xs leading-snug text-ink [&_a]:text-brand-text [&_a]:underline ${
+                                            activeHtmlEditMode
+                                              ? 'cursor-pointer rounded-lg outline-2 outline-dashed outline-brand/50 hover:outline-brand'
+                                              : ''
+                                          }`}
+                                        />
+                                      )}
+                                      {activeHtmlEditMode && (
+                                        <button
+                                          type="button"
+                                          data-html2canvas-ignore="true"
+                                          onClick={(e) => {
+                                            e.stopPropagation();
+                                            openHtmlModalForKey(
+                                              `model_html_${model.id}`,
+                                              buildModelDefaultHtml(model)
+                                            );
+                                          }}
+                                          className="mt-1.5 inline-flex items-center gap-1 rounded-lg border border-brand/40 bg-brand-soft px-2.5 py-1 text-[10px] font-bold text-brand-text hover:bg-brand hover:text-on-brand"
+                                        >
+                                          <Code2 className="h-3 w-3" />
+                                          Editar HTML ({model.name})
+                                        </button>
+                                      )}
+                                    </div>
+                                  )}
                                 </div>
-                              )}
-                            </>
-                          )}
-                        </div>
 
-                        {summary.oilSurplusNotice && summary.oilSurplusNotice.surplusMl > 0 && (
-                          <p className="border-t border-border bg-surface/75 px-4 py-2 text-[10px] leading-snug text-ink-muted">
-                            Óleo comercializado apenas em frascos fechados de 1L. O excedente (
-                            {summary.oilSurplusNotice.surplusMl}ml) é entregue ao cliente para
-                            reposição.
-                          </p>
-                        )}
-
-                        {/* Rodapé vermelho de destaque */}
-                        <div
-                          data-capture-footer-gradient="true"
-                          className={`${
-                            summary.oilSurplusNotice && summary.oilSurplusNotice.surplusMl > 0
-                              ? ''
-                              : 'mt-2.5'
-                          } bg-gradient-to-r from-brand to-brand-hover px-4 py-3 text-on-brand`}
-                        >
-                          <div className="flex items-center justify-between gap-2">
-                            <div>
-                              <p className="text-[10px] font-bold uppercase tracking-wider text-on-brand">
-                                {revTitleUpper}
-                              </p>
-                              <p className="text-[10px] text-on-brand/90 tabular-nums">
-                                {dict.withoutOptionals}: {formatBRL(summary.totalWithoutOptionals)}
-                              </p>
-                            </div>
-                            <p className="font-display text-lg font-extrabold tracking-tight tabular-nums sm:text-xl">
-                              {formatBRL(activeTotal)}
-                            </p>
-                          </div>
-                        </div>
-
-                        {/* Botão de agendamento direto via modal WhatsApp */}
-                        <button
-                          type="button"
-                          onClick={() => {
-                            if (isEditMode) return;
-                            trackAllPixelsLeadContact(
-                              data.seo,
-                              {
-                                content_name: model.name,
-                                content_category: revisionLabel,
-                              },
-                              data.tracking_config
-                            );
-                            setScheduleTarget({
-                              model,
-                              summary,
-                              includeOptionals,
-                            });
-                          }}
-                          className="flex items-center justify-center gap-2 border-t border-border bg-card px-4 py-2.5 text-xs font-bold text-ink transition-colors hover:bg-surface"
-                        >
-                          <span className="inline-flex h-5 w-5 items-center justify-center rounded-full bg-whatsapp text-on-brand">
-                            <WhatsAppIcon className="h-3 w-3" />
-                          </span>
-                          {language === 'pt' ? (
-                            <EditableText
-                              textKey={`model_cta_${model.id}`}
-                              defaultText={dict.bookModelWhatsApp}
-                              entry={vbConfig.siteContent[`model_cta_${model.id}`]}
-                              isEditMode={isEditMode}
-                              onCommit={handleCommitText}
-                            />
-                          ) : (
-                            <span>{dict.bookModelWhatsApp}</span>
-                          )}
-                        </button>
-                      </article>
-                    );
-                  })}
-                </div>
-
-                <button
-                  type="button"
-                  onClick={() => scrollRailBy(1)}
-                  disabled={!canScrollRight}
-                  aria-label={dict.scrollModelsRight}
-                  className="hidden sm:flex absolute right-1 top-1/2 z-20 h-10 w-10 -translate-y-1/2 items-center justify-center rounded-full border border-border bg-card/95 text-ink shadow-md backdrop-blur transition-all hover:border-brand hover:text-brand-text disabled:pointer-events-none disabled:opacity-0"
-                >
-                  <ChevronRight className="h-5 w-5" />
-                </button>
-              </div>
-            ) : (
-              /* List View */
-              <div className="mt-7 space-y-4">
-                {visibleModels.map(({ model, summary, isVisuallyHidden }, modelIdx) => {
-                  const categoryLabel = segmentNameMap[model.segment_slug] || 'Street';
-                  const includeOptionals = true;
-                  const activeTotal = summary.totalWithOptionals;
-                  const isHighlighted = highlightedModelId === model.id;
-                  const failedUrl = failedModelImageIds[model.id];
-                  const useFallbackImg = Boolean(failedUrl && failedUrl === model.image_url);
-                  const imgSources = getOptimizedMotoImageSources(
-                    model.image_url,
-                    useFallbackImg ? model.segment_slug : undefined
-                  );
-
-                  return (
-                    <article
-                      id={`model-card-${model.id}`}
-                      key={model.id}
-                      className={`moto-card-animated-border flex flex-col overflow-hidden rounded-2xl shadow-[0_2px_10px_rgba(17,24,39,0.05)] transition-all duration-200 md:flex-row ${
-                        isHighlighted
-                          ? 'ring-2 ring-brand/60 shadow-lg'
-                          : 'hover:-translate-y-0.5'
-                      } ${isVisuallyHidden ? 'opacity-45 grayscale' : ''}`}
-                    >
-                      <div className="relative flex w-full shrink-0 items-center justify-center bg-white p-5 md:w-60 md:border-r md:border-border">
-                        {imgSources.fallbackSrc ? (
-                          <picture className="flex h-40 w-full items-center justify-center">
-                            {imgSources.webpSrc && (
-                              <source srcSet={imgSources.webpSrc} type="image/webp" />
-                            )}
-                            <img
-                              src={imgSources.fallbackSrc}
-                              alt={`Honda ${model.name}`}
-                              width={440}
-                              height={330}
-                              loading={modelIdx < 4 ? 'eager' : 'lazy'}
-                              decoding="async"
-                              referrerPolicy="no-referrer"
-                              onError={() => {
-                                if (!useFallbackImg && model.image_url) {
-                                  setFailedModelImageIds((prev) => ({
-                                    ...prev,
-                                    [model.id]: model.image_url,
-                                  }));
-                                }
-                              }}
-                              className="h-40 w-full object-contain"
-                            />
-                          </picture>
-                        ) : (
-                          <div className="flex h-40 w-full items-center justify-center rounded-xl bg-surface-neutral text-xs font-semibold text-ink-muted">
-                            Honda {model.name}
-                          </div>
-                        )}
-                        {isEditMode && (
-                          <button
-                            type="button"
-                            data-html2canvas-ignore="true"
-                            onClick={() =>
-                              setImageModal({
-                                kind: 'model',
-                                modelId: model.id,
-                                title: `Foto de ${model.name}`,
-                                currentUrl: model.image_url,
-                              })
-                            }
-                            className="absolute bottom-2 inline-flex items-center gap-1 rounded-full bg-ink/85 px-3 py-1 text-[11px] font-bold text-on-ink shadow hover:bg-brand hover:text-on-brand"
-                          >
-                            <ImageIcon className="h-3 w-3" />
-                            Trocar Imagem
-                          </button>
-                        )}
-                      </div>
-                      <div className="flex flex-1 flex-col justify-between p-5">
-                        <div>
-                          <div className="flex flex-wrap items-baseline justify-between gap-2">
-                            <div className="flex items-baseline gap-3">
-                              <h2 className="font-display text-lg font-bold text-ink">
-                                {model.name}
-                              </h2>
-                              <span className="text-xs font-medium text-ink-muted">
-                                {categoryLabel}
-                              </span>
-                            </div>
-                            <span className="text-xs font-semibold text-ink-muted tabular-nums">
-                              {summary.items.length}{' '}
-                              {summary.items.length === 1 ? dict.itemSingular : dict.itemPlural}
-                            </span>
-                          </div>
-
-                          <div className="mt-2 flex flex-wrap items-center gap-1.5">
-                            <span className="inline-flex items-center gap-1 rounded-md bg-surface-neutral px-2 py-0.5 text-[11px] font-semibold text-ink-muted">
-                              <Clock className="h-3 w-3 shrink-0" />
-                              {isFreeLabor ? dict.walkInBadge : dict.appointmentBadge}
-                            </span>
-                            <span
-                              className={`inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-[11px] font-semibold ${
-                                isFreeLabor
-                                  ? 'bg-brand-soft text-brand-text'
-                                  : 'bg-surface-neutral text-ink-muted'
-                              }`}
-                            >
-                              <Wrench className="h-3 w-3 shrink-0 text-brand-text" />
-                              <span>{laborBadgeText}</span>
-                            </span>
-                            {summary.tmoHours !== null && summary.tmoHours > 0 && (
-                              <span className="inline-flex items-center gap-1 rounded-md bg-surface-neutral px-2 py-0.5 text-[11px] font-semibold text-ink tabular-nums">
-                                <Clock className="h-3 w-3 shrink-0 text-brand-text" />
-                                TMO: {formatTmoHours(summary.tmoHours)}
-                              </span>
-                            )}
-                          </div>
-
-                          {(vbConfig.htmlOverrides?.[`model_html_${model.id}`]?.trim() ||
-                            activeHtmlEditMode) && (
-                            <div className="mt-2.5">
-                              {vbConfig.htmlOverrides?.[`model_html_${model.id}`]?.trim() && (
-                                <SafeHtml
-                                  html={vbConfig.htmlOverrides[`model_html_${model.id}`]}
-                                  onClick={
-                                    activeHtmlEditMode
-                                      ? (e) => {
-                                          e.stopPropagation();
-                                          openHtmlModalForKey(
-                                            `model_html_${model.id}`,
-                                            buildModelDefaultHtml(model)
+                                {/* Lista de peças e valores */}
+                                <div
+                                  data-capture-scroll-list="true"
+                                  className="max-h-[250px] flex-1 overflow-y-auto divide-y divide-border px-5"
+                                >
+                                  {summary.items.length === 0 &&
+                                  (isFreeLabor || summary.laborCost <= 0) ? (
+                                    <p className="py-8 text-center text-xs text-ink-muted">
+                                      {dict.noPartsLinked}
+                                    </p>
+                                  ) : (
+                                    <>
+                                      {summary.items.map(
+                                        ({ revisionPart, part, lineTotal, oilMeta }) => {
+                                          const dimmedOptional =
+                                            part.is_optional && !includeOptionals;
+                                          const translatedDesc = translatePartDescription(
+                                            part.description,
+                                            language
+                                          );
+                                          const oilCodeSubtext = oilMeta?.isEngineOil
+                                            ? oilMeta.saleMode === 'closed_bottle_1l'
+                                              ? oilMeta.surplusMl > 0
+                                                ? `${dict.codePrefix} ${part.code} • ${oilMeta.bottles} ${oilMeta.bottles === 1 ? 'frasco' : 'frascos'} de 1L (${formatLitersPT(oilMeta.oilLiters)}L no motor + ${oilMeta.surplusMl}ml de sobra entregue ao cliente)`
+                                                : `${dict.codePrefix} ${part.code} • ${oilMeta.bottles} ${oilMeta.bottles === 1 ? 'frasco' : 'frascos'} de 1L (${formatLitersPT(oilMeta.oilLiters)}L)`
+                                              : `${dict.codePrefix} ${part.code} · ${formatExactOilQuantity(oilMeta.oilLiters)}`
+                                            : `${dict.codePrefix} ${part.code}${
+                                                part.unit === 'ML' || revisionPart.quantity > 1
+                                                  ? ` · ${formatPartQuantity(part, revisionPart.quantity)}`
+                                                  : ''
+                                              }`;
+                                          return (
+                                            <div
+                                              key={`${revisionPart.id}-${part.code}`}
+                                              className={`flex items-start justify-between gap-3 py-2 transition-opacity ${
+                                                dimmedOptional ? 'opacity-45' : ''
+                                              }`}
+                                            >
+                                              <div className="min-w-0">
+                                                <p
+                                                  className={`text-xs font-medium leading-snug text-ink sm:text-[13px] ${
+                                                    dimmedOptional ? 'line-through' : ''
+                                                  }`}
+                                                >
+                                                  {translatedDesc}
+                                                  {part.is_optional &&
+                                                  !translatedDesc.includes('[Opcional]') &&
+                                                  !translatedDesc.includes('[Optional]') ? (
+                                                    <span className="ml-1 text-ink-muted">
+                                                      {dict.optionalTag}
+                                                    </span>
+                                                  ) : null}
+                                                </p>
+                                                <p
+                                                  className={`mt-0.5 font-mono text-[11px] leading-snug text-ink/75 ${
+                                                    expandedCardDetailsIds[model.id]
+                                                      ? 'block'
+                                                      : 'hidden md:block'
+                                                  }`}
+                                                >
+                                                  {oilCodeSubtext}
+                                                </p>
+                                              </div>
+                                              <span
+                                                className={`shrink-0 text-xs font-bold text-ink tabular-nums sm:text-[13px] ${
+                                                  dimmedOptional ? 'line-through' : ''
+                                                }`}
+                                              >
+                                                {formatBRL(lineTotal)}
+                                              </span>
+                                            </div>
                                           );
                                         }
-                                      : undefined
-                                  }
-                                  className={`text-xs leading-snug text-ink [&_a]:text-brand-text [&_a]:underline ${
-                                    activeHtmlEditMode
-                                      ? 'cursor-pointer rounded-lg outline-2 outline-dashed outline-brand/50 hover:outline-brand'
-                                      : ''
-                                  }`}
-                                />
-                              )}
-                              {activeHtmlEditMode && (
-                                <button
-                                  type="button"
-                                  data-html2canvas-ignore="true"
-                                  onClick={(e) => {
-                                    e.stopPropagation();
-                                    openHtmlModalForKey(
-                                      `model_html_${model.id}`,
-                                      buildModelDefaultHtml(model)
-                                    );
-                                  }}
-                                  className="mt-1.5 inline-flex items-center gap-1 rounded-lg border border-brand/40 bg-brand-soft px-2.5 py-1 text-[10px] font-bold text-brand-text hover:bg-brand hover:text-on-brand"
-                                >
-                                  <Code2 className="h-3 w-3" />
-                                  Editar HTML ({model.name})
-                                </button>
-                              )}
-                            </div>
-                          )}
+                                      )}
+                                      {!isFreeLabor && summary.laborCost > 0 && (
+                                        <div className="flex items-center justify-between gap-3 py-2">
+                                          <p className="text-xs font-semibold leading-snug text-ink sm:text-[13px]">
+                                            {laborTexts.laborShortLabel}
+                                          </p>
+                                          <span className="shrink-0 text-xs font-bold text-ink tabular-nums sm:text-[13px]">
+                                            {formatBRL(summary.laborCost)}
+                                          </span>
+                                        </div>
+                                      )}
+                                    </>
+                                  )}
+                                </div>
 
-                          <div className="mt-3 grid grid-cols-1 gap-x-8 gap-y-1.5 sm:grid-cols-2">
-                            {summary.items.map(({ revisionPart, part, lineTotal, oilMeta }) => {
-                              const dimmedOptional = part.is_optional && !includeOptionals;
-                              const translatedDesc = translatePartDescription(
-                                part.description,
-                                language
-                              );
-                              const oilSubtext = oilMeta?.isEngineOil
-                                ? oilMeta.saleMode === 'closed_bottle_1l'
-                                  ? oilMeta.surplusMl > 0
-                                    ? `${dict.codePrefix} ${part.code} • ${oilMeta.bottles} ${oilMeta.bottles === 1 ? 'frasco' : 'frascos'} de 1L (${formatLitersPT(oilMeta.oilLiters)}L no motor + ${oilMeta.surplusMl}ml de sobra entregue ao cliente)`
-                                    : `${dict.codePrefix} ${part.code} • ${oilMeta.bottles} ${oilMeta.bottles === 1 ? 'frasco' : 'frascos'} de 1L (${formatLitersPT(oilMeta.oilLiters)}L)`
-                                  : `${dict.codePrefix} ${part.code} · ${formatExactOilQuantity(oilMeta.oilLiters)}`
-                                : `(${part.code})`;
-                              return (
-                                <div
-                                  key={`${revisionPart.id}-${part.code}`}
-                                  className={`flex items-start justify-between gap-3 border-b border-border py-1.5 text-xs ${
-                                    dimmedOptional ? 'opacity-45 line-through' : ''
-                                  }`}
-                                >
-                                  <div className="min-w-0 pr-2 text-ink">
-                                    <p className="truncate">
-                                      {translatedDesc}
-                                      {part.is_optional &&
-                                      !translatedDesc.includes('[Opcional]') &&
-                                      !translatedDesc.includes('[Optional]')
-                                        ? ` ${dict.optionalTag}`
-                                        : ''}
+                                {summary.oilSurplusNotice &&
+                                  summary.oilSurplusNotice.surplusMl > 0 && (
+                                    <p className="border-t border-border bg-surface/75 px-5 py-2 text-[11px] leading-snug text-ink/80">
+                                      Óleo comercializado apenas em frascos fechados de 1L. O
+                                      excedente ({summary.oilSurplusNotice.surplusMl}ml) é entregue
+                                      ao cliente para reposição.
                                     </p>
-                                    <p className="font-mono text-[10px] leading-snug text-ink-muted">
-                                      {oilSubtext}
+                                  )}
+
+                                {/* Rodapé do card: Barra vermelha de total + CTA verde Agendar no WhatsApp */}
+                                <div className="flex flex-col sm:flex-row sm:items-stretch">
+                                  <div
+                                    data-capture-footer-gradient="true"
+                                    className="flex flex-1 items-center justify-between gap-3 bg-gradient-to-r from-brand to-brand-hover px-5 py-3 text-on-brand"
+                                  >
+                                    <div>
+                                      <p className="text-[11px] font-bold uppercase tracking-wider text-on-brand">
+                                        {revTitleUpper}
+                                      </p>
+                                      <p className="text-[11px] text-on-brand/90 tabular-nums">
+                                        {dict.withoutOptionals}:{' '}
+                                        {formatBRL(summary.totalWithoutOptionals)}
+                                      </p>
+                                    </div>
+                                    <p className="font-display text-lg font-extrabold tracking-tight tabular-nums sm:text-xl">
+                                      {formatBRL(activeTotal)}
                                     </p>
                                   </div>
-                                  <span className="shrink-0 font-semibold text-ink tabular-nums">
-                                    {formatBRL(lineTotal)}
-                                  </span>
+
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      if (isEditMode) return;
+                                      trackAllPixelsLeadContact(
+                                        data.seo,
+                                        {
+                                          content_name: model.name,
+                                          content_category: revisionLabel,
+                                        },
+                                        data.tracking_config
+                                      );
+                                      setScheduleTarget({
+                                        model,
+                                        summary,
+                                        includeOptionals,
+                                      });
+                                    }}
+                                    className="flex shrink-0 cursor-pointer items-center justify-center gap-2 bg-whatsapp px-5 py-3.5 text-sm font-bold text-on-whatsapp transition-colors hover:bg-whatsapp-hover sm:min-w-[235px]"
+                                  >
+                                    <span className="inline-flex h-6 w-6 items-center justify-center rounded-full bg-on-whatsapp/10">
+                                      <WhatsAppIcon className="h-4 w-4" />
+                                    </span>
+                                    {language === 'pt' ? (
+                                      <EditableText
+                                        textKey={`model_cta_${model.id}`}
+                                        defaultText={dict.bookModelWhatsApp}
+                                        entry={vbConfig.siteContent[`model_cta_${model.id}`]}
+                                        isEditMode={isEditMode}
+                                        onCommit={handleCommitText}
+                                      />
+                                    ) : (
+                                      <span>{dict.bookModelWhatsApp}</span>
+                                    )}
+                                  </button>
                                 </div>
-                              );
-                            })}
-                            {!isFreeLabor && summary.laborCost > 0 && (
-                              <div className="flex items-center justify-between border-b border-border py-1.5 text-xs">
-                                <span className="truncate pr-2 font-semibold text-ink">
-                                  {laborTexts.laborShortLabel}
-                                </span>
-                                <span className="shrink-0 font-semibold text-ink tabular-nums">
-                                  {formatBRL(summary.laborCost)}
-                                </span>
                               </div>
-                            )}
+                            </article>
                           </div>
+                        );
+                      })}
+                    </div>
 
-                          {summary.oilSurplusNotice && summary.oilSurplusNotice.surplusMl > 0 && (
-                            <p className="mt-3 rounded-lg border border-border bg-surface/75 px-3 py-2 text-[11px] leading-snug text-ink-muted">
-                              Óleo comercializado apenas em frascos fechados de 1L. O excedente (
-                              {summary.oilSurplusNotice.surplusMl}ml) é entregue ao cliente para
-                              reposição.
-                            </p>
-                          )}
-                        </div>
+                    {/* Seta lateral direita (desktop) */}
+                    <button
+                      type="button"
+                      onClick={() => stepCarouselBy(1)}
+                      disabled={!canNextModel}
+                      aria-label={dict.nextModel}
+                      title={dict.nextModel}
+                      className="hidden md:flex absolute right-0 top-1/2 z-20 h-11 w-11 -translate-y-1/2 cursor-pointer items-center justify-center rounded-full border border-border bg-card text-ink shadow-md transition-all hover:border-brand hover:text-brand-text disabled:cursor-not-allowed disabled:opacity-30"
+                    >
+                      <ChevronRight className="h-5 w-5" />
+                    </button>
+                  </div>
 
-                        <div
-                          data-capture-footer-gradient="true"
-                          className="mt-4 flex flex-wrap items-center justify-between gap-3 rounded-xl bg-gradient-to-r from-brand to-brand-hover px-4 py-3 text-on-brand"
-                        >
-                          <div>
-                            <span className="text-xs font-bold uppercase tracking-wider">
-                              {dict.totalOfPrefix} {revisionLabel.toUpperCase()}
-                            </span>
-                            <span className="ml-3 text-xs text-on-brand/90 tabular-nums">
-                              {dict.withoutOptionals}: {formatBRL(summary.totalWithoutOptionals)}
-                            </span>
-                          </div>
-                          <div className="flex items-center gap-3">
-                            <span className="font-display text-lg font-extrabold tabular-nums">
-                              {formatBRL(activeTotal)}
-                            </span>
-                            <button
-                              type="button"
-                              onClick={() => {
-                                if (isEditMode) return;
-                                trackAllPixelsLeadContact(
-                                  data.seo,
-                                  {
-                                    content_name: model.name,
-                                    content_category: revisionLabel,
-                                  },
-                                  data.tracking_config
-                                );
-                                setScheduleTarget({
-                                  model,
-                                  summary,
-                                  includeOptionals,
-                                });
-                              }}
-                              className="inline-flex items-center gap-1.5 rounded-lg bg-card px-3 py-1.5 text-xs font-bold text-ink transition-colors hover:bg-surface"
-                            >
-                              <span className="inline-flex h-4 w-4 items-center justify-center rounded-full bg-whatsapp text-on-brand">
-                                <WhatsAppIcon className="h-2.5 w-2.5" />
-                              </span>
-                              {dict.bookWhatsAppShort}
-                            </button>
-                          </div>
+                  {/* Paginação discreta abaixo do carrossel (funcional no desktop e mobile) */}
+                  {totalModels > 1 && (
+                    <div className="mt-3 flex items-center justify-between gap-3 md:px-14">
+                      <button
+                        type="button"
+                        onClick={() => stepCarouselBy(-1)}
+                        disabled={!canPrevModel}
+                        className="inline-flex cursor-pointer items-center gap-1 rounded-xl border border-border bg-card px-3 py-1.5 text-xs font-semibold text-ink transition-colors hover:border-brand hover:text-brand-text disabled:cursor-not-allowed disabled:opacity-35"
+                      >
+                        <ChevronLeft className="h-3.5 w-3.5" />
+                        <span>{dict.previousLabel}</span>
+                      </button>
+
+                      <div className="flex items-center gap-2.5">
+                        <div className="hidden items-center gap-1.5 sm:flex" aria-hidden="true">
+                          {dotIndices.map((dotIdx) => {
+                            const isCurrent = dotIdx === safeCarouselIndex;
+                            return (
+                              <button
+                                key={dotIdx}
+                                type="button"
+                                tabIndex={-1}
+                                onClick={() => scrollCarouselToIndex(dotIdx, 'smooth')}
+                                className={`h-2 cursor-pointer rounded-full transition-all duration-150 ${
+                                  isCurrent
+                                    ? 'w-5 bg-brand'
+                                    : 'w-2 bg-border hover:bg-ink-muted/60'
+                                }`}
+                              />
+                            );
+                          })}
                         </div>
+                        <span className="text-xs font-semibold text-ink-muted tabular-nums">
+                          {dict.carouselPosition(safeCarouselIndex + 1, totalModels)}
+                        </span>
                       </div>
-                    </article>
-                  );
-                })}
-              </div>
-            )}
+
+                      <button
+                        type="button"
+                        onClick={() => stepCarouselBy(1)}
+                        disabled={!canNextModel}
+                        className="inline-flex cursor-pointer items-center gap-1 rounded-xl border border-border bg-card px-3 py-1.5 text-xs font-semibold text-ink transition-colors hover:border-brand hover:text-brand-text disabled:cursor-not-allowed disabled:opacity-35"
+                      >
+                        <span>{dict.nextLabel}</span>
+                        <ChevronRight className="h-3.5 w-3.5" />
+                      </button>
+                    </div>
+                  )}
+                </div>
+              )}
             </main>
           </section>
         );
@@ -2966,68 +3000,88 @@ export function PublicPage({
       case 'revision_calculator': {
         if (heroTab === 'faq' && !isEditMode) return null;
         const normalizedCalcSettings = normalizeCalculatorSettings(data.calculator_settings);
+        const noticeOil = getLocalizedContent('notice_oil_condition');
         return (
-          <RevisionCalculatorSection
-            models={quickJumpModels}
-            segments={data.segments || []}
-            revisionTabs={data.revision_tabs || []}
-            partsMap={partsMap}
-            revisionParts={data.revision_parts || []}
-            revisionTmo={data.revision_tmo || []}
-            units={data.seo?.units || []}
-            language={language}
-            calculatorSettings={normalizedCalcSettings}
-            logoUrl={effectiveLogoUrl}
-            logoAlt={data.seo.logo_alt || 'RODALEVE'}
-            onOpenScheduleModal={(model, revNum, summary, calculatorContext) => {
-              const matched = (data.revision_tabs || []).find((t) => t.revision_number === revNum);
-              const revLab = translateRevisionLabel(
-                revNum,
-                matched?.label || `${revNum}ª Revisão`,
-                language
-              );
-              const fallbackSub = `${formatKmPT(
-                getTargetKmForRevision(revNum, normalizedCalcSettings)
-              )} km ou ${getTargetMonthsForRevision(revNum, normalizedCalcSettings)} meses`;
-              const revSub = translateRevisionSubtitle(
-                calculatorContext?.revisionSubtitle || matched?.subtitle || fallbackSub,
-                language
-              );
-              setScheduleTarget({
-                model,
-                summary,
-                includeOptionals: true,
-                revisionNumber: revNum,
-                revisionLabel: revLab,
-                revisionSubtitle: revSub,
-                calculatorContext,
-              });
-            }}
-            onViewModelInTable={(modelId, revNum) => {
-              if ((data.revision_tabs || []).some((t) => t.revision_number === revNum)) {
-                setSelectedRevision(revNum);
+          <>
+            <div className="w-full border-t border-border/60 bg-surface pt-4 pb-1">
+              <div className="mx-auto w-full max-w-7xl px-4 sm:px-6 lg:px-8">
+                <div className="flex items-start gap-2.5 rounded-xl border border-border bg-card/90 px-4 py-2.5 text-xs leading-relaxed text-ink-muted sm:items-center">
+                  <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-brand-text sm:mt-0" />
+                  <EditableText
+                    as="p"
+                    textKey="notice_oil_condition"
+                    defaultText={noticeOil.defaultText}
+                    entry={noticeOil.entry}
+                    isEditMode={isEditMode}
+                    onCommit={handleCommitText}
+                    className="flex-1"
+                  />
+                </div>
+              </div>
+            </div>
+            <RevisionCalculatorSection
+              models={quickJumpModels}
+              segments={data.segments || []}
+              revisionTabs={visibleRevisionTabs}
+              partsMap={partsMap}
+              revisionParts={data.revision_parts || []}
+              revisionTmo={data.revision_tmo || []}
+              units={data.seo?.units || []}
+              language={language}
+              calculatorSettings={normalizedCalcSettings}
+              logoUrl={effectiveLogoUrl}
+              logoAlt={data.seo.logo_alt || 'RODALEVE'}
+              onOpenScheduleModal={(model, revNum, summary, calculatorContext) => {
+                const matched = (data.revision_tabs || []).find(
+                  (t) => t.revision_number === revNum
+                );
+                const revLab = translateRevisionLabel(
+                  revNum,
+                  matched?.label || `${revNum}ª Revisão`,
+                  language
+                );
+                const fallbackSub = `${formatKmPT(
+                  getTargetKmForRevision(revNum, normalizedCalcSettings)
+                )} km ou ${getTargetMonthsForRevision(revNum, normalizedCalcSettings)} meses`;
+                const revSub = translateRevisionSubtitle(
+                  calculatorContext?.revisionSubtitle || matched?.subtitle || fallbackSub,
+                  language
+                );
+                setScheduleTarget({
+                  model,
+                  summary,
+                  includeOptionals: true,
+                  revisionNumber: revNum,
+                  revisionLabel: revLab,
+                  revisionSubtitle: revSub,
+                  calculatorContext,
+                });
+              }}
+              onViewModelInTable={(modelId, revNum) => {
+                if (visibleRevisionTabs.some((t) => t.revision_number === revNum)) {
+                  setSelectedRevision(revNum);
+                }
+                handleQuickSelectModel(String(modelId));
+              }}
+              onTrackLead={(name, cat) =>
+                trackAllPixelsLeadContact(
+                  data.seo,
+                  {
+                    content_name: name,
+                    content_category: cat || 'Calculadora de Revisões',
+                  },
+                  data.tracking_config
+                )
               }
-              handleQuickSelectModel(String(modelId));
-            }}
-            onTrackLead={(name, cat) =>
-              trackAllPixelsLeadContact(
-                data.seo,
-                {
-                  content_name: name,
-                  content_category: cat || 'Calculadora de Revisões',
-                },
-                data.tracking_config
-              )
-            }
-          />
+            />
+          </>
         );
       }
 
       case 'faq_section': {
         const faqTitleContent = getLocalizedContent('faq_title');
         const faqSubtitleContent = getLocalizedContent('faq_subtitle');
-        const faqItems =
-          data.faqs && data.faqs.length > 0 ? data.faqs : FALLBACK_EDITORIAL_FAQS;
+        const faqItems = orderedDisplayFaqs;
         const normalizeFaqText = (value: string) =>
           (value || '')
             .toLowerCase()
@@ -3070,7 +3124,7 @@ export function PublicPage({
                 searchTokens.every((token) => item.searchHaystack.includes(token))
               )
             : indexedFaqs;
-        const FAQ_INITIAL_LIMIT = 7;
+        const FAQ_INITIAL_LIMIT = 10;
         const hasMoreThanLimit = !trimmedFaqSearch && !isEditMode && filteredFaqs.length > FAQ_INITIAL_LIMIT;
         const visibleFaqs =
           hasMoreThanLimit && !showAllFaqs
@@ -3398,9 +3452,13 @@ export function PublicPage({
         const footerDisclaimer = getLocalizedContent('footer_disclaimer');
         const footerSlogan = getLocalizedContent('footer_slogan');
         const footerCredits = getLocalizedContent('footer_credits');
+        const unitCnpjsText = (data.seo?.units || [])
+          .filter((u) => u.cnpj && u.cnpj.trim())
+          .map((u) => `${u.city || u.name}: CNPJ ${u.cnpj.trim()}`)
+          .join(' · ');
         return (
           <footer className="w-full border-t border-border bg-surface text-ink-muted">
-            <div className="mx-auto w-full max-w-7xl px-4 py-12 sm:px-6 lg:px-8">
+            <div className="mx-auto w-full max-w-7xl px-4 pt-12 pb-24 sm:px-6 sm:pb-20 lg:px-8">
               <div className="grid grid-cols-1 gap-8 md:grid-cols-3">
                 {/* Coluna 1: Logo + Redes + Tema escuro */}
                 <div>
@@ -3634,6 +3692,11 @@ export function PublicPage({
                     onCommit={handleCommitText}
                     className="mt-3 block text-xs leading-relaxed text-ink-muted"
                   />
+                  {unitCnpjsText && (
+                    <p className="mt-2 font-mono text-[11px] leading-relaxed text-ink-muted/80">
+                      {unitCnpjsText}
+                    </p>
+                  )}
                 </div>
               </div>
 
@@ -4380,7 +4443,7 @@ export function PublicPage({
 
       {/* Botão flutuante discreto visível EXCLUSIVAMENTE para o administrador autenticado */}
       {isAdminLoggedIn && !isEditMode && !activeHtmlEditMode && (
-        <div className="fixed bottom-5 right-5 z-40 flex flex-wrap items-center justify-end gap-2">
+        <div className="fixed bottom-24 right-5 z-40 flex flex-wrap items-center justify-end gap-2">
           <a
             href="/box"
             onClick={(e) => {

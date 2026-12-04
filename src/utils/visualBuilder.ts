@@ -26,7 +26,7 @@ export function normalizeHeroImagePosition(raw: unknown): Required<HeroImagePosi
   };
 }
 
-export const CURRENT_SECTIONS_VERSION = 3;
+export const CURRENT_SECTIONS_VERSION = 4;
 
 export const DEFAULT_SECTIONS: PageSectionBlock[] = [
   { id: 'hero', type: 'hero', label: 'Hero / Banner Principal', visible: true },
@@ -69,16 +69,18 @@ export const DEFAULT_SITE_CONTENT: Record<string, string> = {
   hero_eyebrow: 'CONCESSIONÁRIA AUTORIZADA HONDA',
   hero_title: 'Tabela de Manutenção e Revisões',
   hero_subtitle:
-    'Consulte peças genuínas e valores estimados por modelo de cada revisão programada.',
+    'Revisão com peças originais Honda. Na 1ª e 2ª revisão, mão de obra gratuita.',
   hero_tab_table: 'Tabela por Modelo',
   hero_tab_calculator: 'Calculadora de Revisões',
   hero_tab_faq: 'Perguntas Frequentes',
   revisions_prompt_above: 'Escolha a revisão desejada',
   revisions_prompt_below: 'Escolha o modelo da sua motocicleta Honda',
   notice_line_1:
-    '1ª e 2ª revisão: a mão de obra é gratuita. É cobrado somente o valor das peças utilizadas.',
+    '1ª e 2ª revisão: mão de obra gratuita. Cobramos só as peças utilizadas.',
   notice_line_2:
-    '3ª a 6ª revisão: a mão de obra e o valor das peças utilizadas são cobrados conforme tabela vigente. A troca de óleo da revisão é gratuita, desde que a revisão seja realizada na nossa concessionária e que a moto tenha sido comprada conosco e esteja dentro do prazo estipulado pela montadora, conforme o manual do proprietário.',
+    '3ª a 6ª revisão: peças e mão de obra conforme tabela vigente.',
+  notice_oil_condition:
+    'A troca de óleo da revisão é gratuita, desde que a revisão seja realizada na nossa concessionária e que a moto tenha sido comprada conosco e esteja dentro do prazo estipulado pela montadora, conforme o manual do proprietário.',
   filter_all_label: 'Todos os modelos',
   faq_title: 'Dúvidas Frequentes sobre Revisões Honda',
   faq_subtitle:
@@ -171,6 +173,18 @@ export function mergeWithDefaultVisualConfig(
     }
   }
 
+  // Upgrade v3 -> v4: garantir calculadora posicionada logo após filters_catalog
+  if (!saved.sectionsVersion || saved.sectionsVersion < 4) {
+    const filtersIdx = mergedSections.findIndex((s) => s.id === 'filters_catalog');
+    const calcIdx = mergedSections.findIndex((s) => s.id === 'revision_calculator');
+    if (filtersIdx !== -1 && calcIdx !== -1 && calcIdx > filtersIdx + 1) {
+      const copy = [...mergedSections];
+      const [calcBlock] = copy.splice(calcIdx, 1);
+      copy.splice(filtersIdx + 1, 0, calcBlock);
+      mergedSections = copy;
+    }
+  }
+
   // Keep saved model order, append any newly added models
   const rawOrder = Array.isArray(saved.modelOrder) ? saved.modelOrder : [];
   const savedOrder = rawOrder.filter((id) => safeModelIds.includes(id));
@@ -188,6 +202,33 @@ export function mergeWithDefaultVisualConfig(
     rawSiteContent.footer_slogan = {
       ...rawSiteContent.footer_slogan,
       text: DEFAULT_SITE_CONTENT.footer_slogan,
+    };
+  }
+  if (
+    rawSiteContent.hero_subtitle?.text?.trim() ===
+    'Consulte peças genuínas e valores estimados por modelo de cada revisão programada.'
+  ) {
+    rawSiteContent.hero_subtitle = {
+      ...rawSiteContent.hero_subtitle,
+      text: DEFAULT_SITE_CONTENT.hero_subtitle,
+    };
+  }
+  if (
+    rawSiteContent.notice_line_1?.text?.trim() ===
+    '1ª e 2ª revisão: a mão de obra é gratuita. É cobrado somente o valor das peças utilizadas.'
+  ) {
+    rawSiteContent.notice_line_1 = {
+      ...rawSiteContent.notice_line_1,
+      text: DEFAULT_SITE_CONTENT.notice_line_1,
+    };
+  }
+  if (
+    rawSiteContent.notice_line_2?.text?.trim() ===
+    '3ª a 6ª revisão: a mão de obra e o valor das peças utilizadas são cobrados conforme tabela vigente. A troca de óleo da revisão é gratuita, desde que a revisão seja realizada na nossa concessionária e que a moto tenha sido comprada conosco e esteja dentro do prazo estipulado pela montadora, conforme o manual do proprietário.'
+  ) {
+    rawSiteContent.notice_line_2 = {
+      ...rawSiteContent.notice_line_2,
+      text: DEFAULT_SITE_CONTENT.notice_line_2,
     };
   }
   const siteContent = rawSiteContent;

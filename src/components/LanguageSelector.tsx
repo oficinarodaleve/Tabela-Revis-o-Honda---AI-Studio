@@ -107,12 +107,12 @@ export function LanguageSelector({ language, onChange }: LanguageSelectorProps) 
         aria-haspopup="listbox"
         aria-expanded={open}
         aria-label={dict.languageSelectorLabel}
-        className="inline-flex h-9 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-full border border-border bg-card/95 px-2.5 text-xs font-bold text-ink shadow-xs transition-colors hover:bg-surface focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-brand sm:h-10 sm:gap-2 sm:px-3"
+        className="inline-flex h-8 shrink-0 items-center gap-1 whitespace-nowrap rounded-full border border-border/75 bg-transparent px-2 text-[11px] font-medium text-ink-muted transition-colors hover:bg-surface hover:text-ink focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-brand sm:h-8.5 sm:gap-1.5 sm:px-2.5"
       >
-        <FlagSvg lang={language} className="h-[18px] w-[18px]" />
+        <FlagSvg lang={language} className="h-3.5 w-3.5" />
         <span className="tracking-wide">{activeOption.code}</span>
         <ChevronDown
-          className={`h-3.5 w-3.5 text-ink-muted transition-transform duration-150 ${
+          className={`h-3 w-3 text-ink-muted transition-transform duration-150 ${
             open ? 'rotate-180' : ''
           }`}
         />

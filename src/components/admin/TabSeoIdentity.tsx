@@ -166,6 +166,78 @@ function normalizeSeoImageInput(raw: string): string {
   return trimmed;
 }
 
+function CoordinateInput({
+  label,
+  value,
+  min,
+  max,
+  placeholder,
+  onChangeValue,
+}: {
+  label: string;
+  value: number;
+  min: number;
+  max: number;
+  placeholder: string;
+  onChangeValue: (next: number) => void;
+}) {
+  const [rawText, setRawText] = useState<string>(() =>
+    Number.isFinite(value) ? String(value) : ''
+  );
+  const [isFocused, setIsFocused] = useState(false);
+
+  useEffect(() => {
+    if (!isFocused) {
+      setRawText(Number.isFinite(value) ? String(value) : '');
+    }
+  }, [value, isFocused]);
+
+  const parseCoord = (text: string): number | null => {
+    const normalized = text.trim().replace(/,/g, '.');
+    if (!normalized || normalized === '-' || normalized === '.' || normalized === '-.') {
+      return null;
+    }
+    const parsed = Number(normalized);
+    if (!Number.isFinite(parsed) || parsed < min || parsed > max) {
+      return null;
+    }
+    return parsed;
+  };
+
+  return (
+    <label className="block">
+      <span className="mb-1 block text-[11px] font-semibold text-ink-muted">{label}</span>
+      <input
+        type="text"
+        inputMode="decimal"
+        value={rawText}
+        placeholder={placeholder}
+        onFocus={() => setIsFocused(true)}
+        onChange={(e) => {
+          const sanitized = e.target.value.replace(/[^\d.,-]/g, '');
+          setRawText(sanitized);
+          const parsed = parseCoord(sanitized);
+          if (parsed !== null) {
+            onChangeValue(parsed);
+          }
+        }}
+        onBlur={() => {
+          setIsFocused(false);
+          const parsed = parseCoord(rawText);
+          if (parsed !== null) {
+            const rounded = Number(parsed.toFixed(6));
+            onChangeValue(rounded);
+            setRawText(String(rounded));
+          } else {
+            setRawText(Number.isFinite(value) ? String(value) : '');
+          }
+        }}
+        className="w-full rounded-lg border border-border bg-card px-2.5 py-1.5 font-mono text-xs text-ink focus:border-brand focus:outline-none"
+      />
+    </label>
+  );
+}
+
 export function TabSeoIdentity({
   seo,
   faqs = [],
@@ -1273,6 +1345,27 @@ export function TabSeoIdentity({
                         className="rounded-lg border border-border bg-card px-2.5 py-1.5 font-mono text-xs text-ink focus:border-brand focus:outline-none"
                       />
                     </div>
+                    <div className="grid grid-cols-1 gap-2 sm:col-span-3 sm:grid-cols-2">
+                      <CoordinateInput
+                        label="Latitude (ex.: -14.8655)"
+                        value={unit.lat}
+                        min={-90}
+                        max={90}
+                        placeholder="-14.8655"
+                        onChangeValue={(lat) => handleUpdateUnit(idx, { lat })}
+                      />
+                      <CoordinateInput
+                        label="Longitude (ex.: -40.8385)"
+                        value={unit.lng}
+                        min={-180}
+                        max={180}
+                        placeholder="-40.8385"
+                        onChangeValue={(lng) => handleUpdateUnit(idx, { lng })}
+                      />
+                      <p className="text-[11px] text-ink-muted sm:col-span-2">
+                        Dica: no Google Maps, clique com o botão direito sobre o local da loja para copiar Latitude e Longitude (ex.: -14.8655, -40.8385).
+                      </p>
+                    </div>
                     <div className="flex flex-wrap items-center gap-2 sm:col-span-3">
                       <input
                         type="url"
@@ -1281,6 +1374,23 @@ export function TabSeoIdentity({
                         placeholder="Link do Google Maps / Google Meu Negócio"
                         className="min-w-[200px] flex-1 rounded-lg border border-border bg-card px-2.5 py-1.5 text-xs text-ink focus:border-brand focus:outline-none"
                       />
+                      <button
+                        type="button"
+                        onClick={() => {
+                          if (
+                            Number.isFinite(unit.lat) &&
+                            Number.isFinite(unit.lng) &&
+                            (unit.lat !== 0 || unit.lng !== 0)
+                          ) {
+                            handleUpdateUnit(idx, {
+                              gmb_url: `https://www.google.com/maps/search/?api=1&query=${unit.lat},${unit.lng}`,
+                            });
+                          }
+                        }}
+                        className="whitespace-nowrap rounded-lg border border-border bg-card px-2.5 py-1.5 text-[11px] font-semibold text-ink hover:border-brand hover:text-brand-text"
+                      >
+                        Atualizar link pelas coordenadas
+                      </button>
                       <button
                         type="button"
                         onClick={() => {

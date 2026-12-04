@@ -141,6 +141,8 @@ export function buildWhatsAppScheduleMessage({
 
   if (estimatedTotal > 0) {
     lines.push(`*Valor total estimado:* ${formatBRL(estimatedTotal)}`);
+  } else {
+    lines.push(`*Valor total estimado:* Sob consulta`);
   }
   lines.push(
     isFreeLabor
