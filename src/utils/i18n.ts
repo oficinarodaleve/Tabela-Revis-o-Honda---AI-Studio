@@ -231,8 +231,16 @@ export interface UiDictionary {
   darkTheme: string;
   privacyPolicy: string;
   termsOfUse: string;
+  manageCookies: string;
+  cookieBannerText: string;
+  cookieDeclineNonEssential: string;
+  cookieAcceptAll: string;
+  model3dBadge: string;
+  model3dResetCamera: string;
+  model3dLoading: string;
   privacyParagraph1: string;
   privacyParagraph2: string;
+  privacyParagraph3: string;
   termsParagraph1: string;
   termsParagraph2: string;
   gestorLink: string;
@@ -334,10 +342,20 @@ export const UI_TRANSLATIONS: Record<SiteLanguage, UiDictionary> = {
     darkTheme: 'Tema escuro',
     privacyPolicy: 'Política de Privacidade',
     termsOfUse: 'Termos de Uso',
+    manageCookies: 'Gerenciar cookies',
+    cookieBannerText:
+      'Usamos cookies essenciais para o funcionamento do site e cookies analíticos para melhorar sua experiência. Veja nossa',
+    cookieDeclineNonEssential: 'Recusar não essenciais',
+    cookieAcceptAll: 'Aceitar todos',
+    model3dBadge: '360° • Arraste para girar',
+    model3dResetCamera: 'Resetar câmera 3D',
+    model3dLoading: 'Carregando modelo 3D...',
     privacyParagraph1:
       'A Rodaleve Honda respeita a sua privacidade. Este portal de consulta de revisões não armazena dados pessoais sensíveis no navegador. Caso você utilize o recurso de geolocalização para traçar rotas até nossas unidades, sua localização é processada apenas em tempo real para o cálculo do trajeto.',
     privacyParagraph2:
       'Ao clicar em "Agendar revisão", você será direcionado ao atendimento oficial da Rodaleve via WhatsApp (77) 2888-0003, em conformidade com a Lei Geral de Proteção de Dados (LGPD).',
+    privacyParagraph3:
+      'Utilizamos cookies essenciais para o funcionamento técnico da página e, mediante o seu consentimento, cookies analíticos e de medição para aprimorar nossos serviços. Você pode alterar sua preferência a qualquer momento em "Gerenciar cookies" no rodapé.',
     termsParagraph1:
       'As informações e preços exibidos nesta Tabela de Manutenção e Revisões têm caráter informativo e estimativo para peças genuínas Honda e insumos recomendados.',
     termsParagraph2:
@@ -436,10 +454,20 @@ export const UI_TRANSLATIONS: Record<SiteLanguage, UiDictionary> = {
     darkTheme: 'Dark theme',
     privacyPolicy: 'Privacy Policy',
     termsOfUse: 'Terms of Use',
+    manageCookies: 'Manage cookies',
+    cookieBannerText:
+      'We use essential cookies for site functionality and analytics cookies to improve your experience. See our',
+    cookieDeclineNonEssential: 'Decline non-essential',
+    cookieAcceptAll: 'Accept all',
+    model3dBadge: '360° • Drag to rotate',
+    model3dResetCamera: 'Reset 3D camera',
+    model3dLoading: 'Loading 3D model...',
     privacyParagraph1:
       'Rodaleve Honda respects your privacy. This service inquiry portal does not store sensitive personal data in your browser. If you use the geolocation feature to plan routes to our branches, your location is processed solely in real time to calculate the route.',
     privacyParagraph2:
       'When clicking "Book service", you will be directed to official Rodaleve support via WhatsApp (77) 2888-0003, in compliance with data protection regulations (LGPD).',
+    privacyParagraph3:
+      'We use essential cookies for core technical functionality and, with your consent, analytics and measurement cookies to improve our services. You can change your preference at any time via "Manage cookies" in the footer.',
     termsParagraph1:
       'The information and prices displayed in this Maintenance & Service Table are for informational and estimation purposes regarding genuine Honda parts and recommended supplies.',
     termsParagraph2:
@@ -538,10 +566,20 @@ export const UI_TRANSLATIONS: Record<SiteLanguage, UiDictionary> = {
     darkTheme: 'Tema oscuro',
     privacyPolicy: 'Política de Privacidad',
     termsOfUse: 'Términos de Uso',
+    manageCookies: 'Administrar cookies',
+    cookieBannerText:
+      'Usamos cookies esenciales para el funcionamiento del sitio y cookies analíticas para mejorar tu experiencia. Consulta nuestra',
+    cookieDeclineNonEssential: 'Rechazar no esenciales',
+    cookieAcceptAll: 'Aceptar todas',
+    model3dBadge: '360° • Arrastra para girar',
+    model3dResetCamera: 'Restablecer cámara 3D',
+    model3dLoading: 'Cargando modelo 3D...',
     privacyParagraph1:
       'Rodaleve Honda respeta tu privacidad. Este portal de consulta de revisiones no almacena datos personales sensibles en el navegador. Si utilizas la función de geolocalización para trazar rutas hasta nuestras sucursales, tu ubicación se procesa únicamente en tiempo real para calcular el trayecto.',
     privacyParagraph2:
       'Al hacer clic en "Agendar revisión", serás redirigido a la atención oficial de Rodaleve por WhatsApp (77) 2888-0003, conforme a la normativa de protección de datos (LGPD).',
+    privacyParagraph3:
+      'Utilizamos cookies esenciales para el funcionamiento técnico del sitio y, con tu consentimiento, cookies analíticas y de medición para mejorar nuestros servicios. Puedes cambiar tu preferencia en cualquier momento en "Administrar cookies" al pie de página.',
     termsParagraph1:
       'La información y los precios mostrados en esta Tabla de Mantenimiento y Revisiones tienen carácter informativo y estimativo para piezas genuinas Honda e insumos recomendados.',
     termsParagraph2:

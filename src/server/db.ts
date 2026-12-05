@@ -62,6 +62,7 @@ export function initDatabase() {
       name TEXT NOT NULL,
       segment_slug TEXT NOT NULL,
       image_url TEXT NOT NULL DEFAULT '',
+      modelo_3d_url TEXT NOT NULL DEFAULT '',
       hidden INTEGER NOT NULL DEFAULT 0,
       sort_order INTEGER NOT NULL DEFAULT 0
     );

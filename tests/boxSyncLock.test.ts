@@ -1099,7 +1099,328 @@ test('20) Enquadramento da imagem do hero: normalizeHeroImagePosition e persist�
   assert.deepEqual(merged.heroImagePosition, { x: 50, y: 38, zoom: 115 });
 });
 
+test('21) Cooldown global de HTTP 409 bloqueia chamadas seguintes e resolveContingencyFallbackUpdate aproveita microworkPrice', async () => {
+  const {
+    MICROWORK_PRICE_SYNC_GAP_MS,
+    enqueueMicroWorkSessionCall,
+    executeQueuedMicroWorkRequest,
+    isPriceSyncRunning,
+    resolveContingencyFallbackUpdate,
+  } = await import('../src/server/microwork.ts');
 
+  assert.equal(MICROWORK_PRICE_SYNC_GAP_MS, 700);
+  assert.equal(typeof isPriceSyncRunning(), 'boolean');
 
+  let active = 0;
+  let maxActive = 0;
+  const callTimestamps: number[] = [];
 
+  const firstPromise = executeQueuedMicroWorkRequest({
+    url: 'https://microworkcloud.com.br/api/mercadoria/cooldown-1',
+    method: 'GET',
+    minGapMs: 0,
+    backoffDelaysMs: [90],
+    buildHeaders: () => ({ Authorization: 'Bearer token-cooldown' }),
+    fetchImpl: (async () => {
+      active += 1;
+      maxActive = Math.max(maxActive, active);
+      callTimestamps.push(Date.now());
+      try {
+        if (callTimestamps.length === 1) {
+          return new Response('Token locked due to concurrent access', { status: 409 });
+        }
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      } finally {
+        active -= 1;
+      }
+    }) as typeof fetch,
+  });
 
+  // Chamada concorrente na fila deve respeitar o cooldown de 90ms disparado pelo 409
+  const secondPromise = enqueueMicroWorkSessionCall(
+    async () => {
+      active += 1;
+      maxActive = Math.max(maxActive, active);
+      callTimestamps.push(Date.now());
+      active -= 1;
+      return 'queued-after-409';
+    },
+    { minGapMs: 0 }
+  );
+
+  const [firstRes, secondRes] = await Promise.all([firstPromise, secondPromise]);
+  assert.equal(firstRes.resp.status, 200);
+  assert.equal(secondRes, 'queued-after-409');
+  assert.equal(maxActive, 1);
+  assert.equal(callTimestamps.length, 3);
+  assert.ok(callTimestamps[1] - callTimestamps[0] >= 75);
+
+  const fromMicrowork = resolveContingencyFallbackUpdate(
+    {
+      code: '17211KWGB00',
+      price: 0,
+      mode: 'auto',
+      microworkPrice: 54.8,
+      manualFallbackPrice: null,
+      updatedAt: '2026-12-03T10:00:00.000Z',
+    },
+    'HTTP 409',
+    '2026-12-04T12:00:00.000Z'
+  );
+  assert.equal(fromMicrowork.usedContingency, true);
+  assert.equal(fromMicrowork.price, 54.8);
+  assert.equal(fromMicrowork.manualFallbackPrice, 54.8);
+  assert.equal(fromMicrowork.manualFallbackUpdatedAt, '2026-12-03T10:00:00.000Z');
+});
+
+test('22) Endpoint obtermercadoria/{idMercadoria}: extração de idMercadoria, URL gerencial e leitura de ValorBaseVenda em objeto de detalhe', async () => {
+  const {
+    buildObterMercadoriaUrl,
+    extractValorBaseVendaForCompany,
+    findExactMercadoriaMatch,
+  } = await import('../src/server/microwork.ts');
+
+  const matchWithIdMercadoria = findExactMercadoriaMatch(
+    [{ IdMercadoria: 98765, IdMercadoriaBase: 4412, Codigo: '90401KRMR20' }],
+    '90401-KRM-R20'
+  );
+  assert.ok(matchWithIdMercadoria);
+  assert.equal(matchWithIdMercadoria!.idMercadoria, '98765');
+  assert.equal(matchWithIdMercadoria!.idMercadoriaBase, '4412');
+
+  assert.equal(
+    buildObterMercadoriaUrl('https://microworkcloud.com.br/', '98765'),
+    'https://microworkcloud.com.br/api/mercadoria/consultagerencial/obtermercadoria/98765'
+  );
+  assert.equal(
+    buildObterMercadoriaUrl('https://microworkcloud.com.br/', '98765', 'direct'),
+    'https://microworkcloud.com.br/api/mercadoria/obtermercadoria/98765'
+  );
+
+  // 1. Objeto direto retornado por obtermercadoria/{idMercadoria}
+  const directObj = extractValorBaseVendaForCompany(
+    { IdMercadoria: 98765, Codigo: '90401KRMR20', ValorBaseVenda: '12,45' },
+    '3'
+  );
+  assert.equal(directObj.companyMatched, true);
+  assert.equal(directObj.salePrice, 12.45);
+
+  // 2. Envelope { sucesso: true, data: { ... } } com Valores.ValorBaseVenda
+  const wrappedObj = extractValorBaseVendaForCompany(
+    { sucesso: true, data: { IdMercadoria: 98765, IdEmpresa: 3, Valores: { ValorBaseVenda: 68.9 } } },
+    '3'
+  );
+  assert.equal(wrappedObj.companyMatched, true);
+  assert.equal(wrappedObj.salePrice, 68.9);
+
+  // 3. Array aninhado Saldos dentro do detalhe (priorizando empresa 3)
+  const nestedSaldos = extractValorBaseVendaForCompany(
+    {
+      IdMercadoria: 98765,
+      Saldos: [
+        { IdEmpresa: 1, ValorBaseVenda: 99.0 },
+        { IdEmpresa: 3, ValorBaseVenda: 54.3 },
+      ],
+    },
+    '3'
+  );
+  assert.equal(nestedSaldos.companyMatched, true);
+  assert.equal(nestedSaldos.salePrice, 54.3);
+
+  // 4. ValorBaseVenda explícito igual a 0 não cai em aliases
+  const zeroBase = extractValorBaseVendaForCompany(
+    { IdMercadoria: 98765, IdEmpresa: 3, ValorBaseVenda: 0, ValorVenda: 25.0 },
+    '3'
+  );
+  assert.equal(zeroBase.companyMatched, true);
+  assert.equal(zeroBase.salePrice, null);
+});
+
+test('23) Impede execuções simultâneas entre teste de conexão e sincronização (HTTP 409 preventivo)', async () => {
+  const {
+    acquireBoxSyncLock,
+    isMicroWorkTestRunning,
+    releaseBoxSyncLock,
+    resetBoxSyncLockOnStartup,
+    testMicroWorkConnection,
+  } = await import('../src/server/microwork.ts');
+
+  assert.equal(isMicroWorkTestRunning(), false);
+  resetBoxSyncLockOnStartup();
+
+  // 1. Durante lock do BOX, testMicroWorkConnection é barrado imediatamente com status 409 sem disparar HTTP
+  const lockAttempt = acquireBoxSyncLock('manual');
+  assert.equal(lockAttempt.acquired, true);
+  let blockedByBox;
+  try {
+    blockedByBox = await testMicroWorkConnection({
+      baseUrl: 'https://microworkcloud.com.br',
+      schema: 'org000485',
+      companyId: '3',
+      token: 'fake-token-for-concurrency-test',
+    });
+  } finally {
+    if (lockAttempt.acquired) {
+      releaseBoxSyncLock(lockAttempt.lockId);
+    }
+  }
+  assert.equal(blockedByBox.ok, false);
+  assert.equal(blockedByBox.status, 409);
+
+  // 2. Dois testes de conexão simultâneos: o segundo é barrado imediatamente com status 409
+  const origFetch = globalThis.fetch;
+  let releaseFirstTest!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    releaseFirstTest = resolve;
+  });
+  let fetchCalls = 0;
+  globalThis.fetch = (async () => {
+    fetchCalls += 1;
+    await gate;
+    return new Response(JSON.stringify([{ IdMercadoria: 101, Codigo: '90401' }]), {
+      status: 200,
+      headers: { 'Content-Type': 'application/json' },
+    });
+  }) as typeof fetch;
+
+  try {
+    const firstTestPromise = testMicroWorkConnection({
+      baseUrl: 'https://microworkcloud.com.br',
+      schema: 'org000485',
+      companyId: '3',
+      token: 'fake-token-for-concurrency-test',
+    });
+
+    // Aguarda microtask para inFlightConnectionTestPromise estar ativo
+    await Promise.resolve();
+    assert.equal(isMicroWorkTestRunning(), true);
+
+    const secondTestResult = await testMicroWorkConnection({
+      baseUrl: 'https://microworkcloud.com.br',
+      schema: 'org000485',
+      companyId: '3',
+      token: 'fake-token-for-concurrency-test',
+    });
+    assert.equal(secondTestResult.ok, false);
+    assert.equal(secondTestResult.status, 409);
+
+    releaseFirstTest();
+    const firstTestResult = await firstTestPromise;
+    assert.equal(firstTestResult.ok, true);
+    assert.equal(fetchCalls, 1);
+    assert.equal(isMicroWorkTestRunning(), false);
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+
+test('24) Bloqueio de peça duplicada na revisão e ignorar duplicadas em Copiar peças sem somar quantidades', async () => {
+  const {
+    DUPLICATE_REVISION_PART_MESSAGE,
+    deduplicateRevisionItems,
+    findRevisionPartIndexByCode,
+    hasRevisionPartCode,
+    mergeCopiedRevisionParts,
+  } = await import('../src/utils/pricing.ts');
+
+  assert.equal(
+    DUPLICATE_REVISION_PART_MESSAGE,
+    'Esta peça já foi adicionada nesta revisão. Caso precise de mais unidades, altere a quantidade na linha já existente.'
+  );
+
+  const existing = [
+    { part_code: '90401KRMR20', quantity: 1 },
+    { part_code: '12365-K1M-T00', quantity: 2 },
+  ];
+
+  // Reconhece código idêntico ou equivalente (com/sem hífen/espaço/maiúscula)
+  assert.equal(hasRevisionPartCode(existing, '90401KRMR20'), true);
+  assert.equal(hasRevisionPartCode(existing, ' 90401-krm-r20 '), true);
+  assert.equal(findRevisionPartIndexByCode(existing, '12365K1MT00'), 1);
+  assert.equal(hasRevisionPartCode(existing, '31916KRM841'), false);
+
+  // Copiar peças mantém quantidades existentes intactas (não soma) e ignora códigos já presentes
+  const copyResult = mergeCopiedRevisionParts(existing, [
+    { part_code: '90401-KRM-R20', quantity: 5 },
+    { part_code: '31916KRM841', quantity: 1 },
+    { part_code: '12365-K1M-T00', quantity: 3 },
+    { part_code: '17211KWGB00', quantity: 1 },
+  ]);
+
+  assert.equal(copyResult.addedCount, 2);
+  assert.deepEqual(copyResult.skippedCodes, ['90401-KRM-R20', '12365-K1M-T00']);
+  assert.deepEqual(copyResult.merged, [
+    { part_code: '90401KRMR20', quantity: 1 },
+    { part_code: '12365-K1M-T00', quantity: 2 },
+    { part_code: '31916KRM841', quantity: 1 },
+    { part_code: '17211KWGB00', quantity: 1 },
+  ]);
+
+  // Deduplicação defensiva mantém primeira ocorrência sem somar
+  assert.deepEqual(
+    deduplicateRevisionItems([
+      { part_code: '90401KRMR20', quantity: 2 },
+      { part_code: '90401-KRM-R20', quantity: 4 },
+      { part_code: '31916KRM841', quantity: 1 },
+    ]),
+    [
+      { part_code: '90401KRMR20', quantity: 2 },
+      { part_code: '31916KRM841', quantity: 1 },
+    ]
+  );
+});
+
+test('25) Validação e classificação segura de modelo_3d_url (GLB/GLTF, iframe embed, bloqueio XSS) e bootstrap', async () => {
+  const { classifyModel3dSource, isValidModel3dInput, normalizeModel3dInput } = await import(
+    '../src/utils/model3d.ts'
+  );
+  const { normalizePublicBootstrapData } = await import('../src/utils/bootstrapNormalize.ts');
+
+  // GLB / GLTF com e sem query string
+  assert.deepEqual(classifyModel3dSource('https://cdn.exemplo.com/motos/cg160.glb?v=2'), {
+    kind: 'gltf',
+    src: 'https://cdn.exemplo.com/motos/cg160.glb?v=2',
+  });
+  assert.deepEqual(classifyModel3dSource('/uploads/biz125.gltf'), {
+    kind: 'gltf',
+    src: '/uploads/biz125.gltf',
+  });
+
+  // Extração de iframe embed + conversão de link Sketchfab
+  assert.deepEqual(
+    classifyModel3dSource('<iframe src="https://viewer.exemplo.com/embed/hornet"></iframe>'),
+    {
+      kind: 'embed',
+      src: 'https://viewer.exemplo.com/embed/hornet',
+    }
+  );
+  const sf = classifyModel3dSource(
+    'https://sketchfab.com/3d-models/honda-cb-500-abcdef1234567890abcdef1234567890'
+  );
+  assert.ok(sf);
+  assert.equal(sf!.kind, 'embed');
+  assert.match(sf!.src, /^https:\/\/sketchfab\.com\/models\/abcdef1234567890abcdef1234567890\/embed/);
+
+  // Bloqueio estrito de esquemas perigosos
+  assert.equal(isValidModel3dInput(''), true);
+  assert.equal(isValidModel3dInput('javascript:alert(1)'), false);
+  assert.equal(isValidModel3dInput('data:text/html,<script>alert(1)</script>'), false);
+  assert.equal(isValidModel3dInput('//protocol-relative.example/model.glb'), false);
+  assert.equal(normalizeModel3dInput('javascript:alert(1)'), '');
+
+  // Preservação em normalizePublicBootstrapData
+  const normalized = normalizePublicBootstrapData({
+    models: [
+      {
+        id: 7,
+        name: 'SAHARA 300',
+        segment_slug: 'street_trail',
+        image_url: '/uploads/sahara.png',
+        modelo_3d_url: 'https://cdn.exemplo.com/sahara.glb',
+        hidden: false,
+        sort_order: 7,
+      },
+    ],
+  });
+  assert.equal(normalized.models[0].modelo_3d_url, 'https://cdn.exemplo.com/sahara.glb');
+});

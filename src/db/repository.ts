@@ -226,17 +226,17 @@ async function backfillPartsContingencyFallbackIfNeeded(): Promise<void> {
   const settingsRows = await db
     .select()
     .from(siteSettings)
-    .where(eq(siteSettings.key, 'parts_contingency_backfilled_v1'));
+    .where(eq(siteSettings.key, 'parts_contingency_backfilled_v2'));
   if (settingsRows[0]?.value === '1') return;
 
   const nowIso = new Date().toISOString();
-  // Garante compatibilidade imediata em bancos existentes populando o preço de contingência com o último preço salvo válido
+  // Garante compatibilidade imediata em bancos existentes populando o preço de contingência com ValorBaseVenda/último preço salvo válido
   await db.execute(
-    sql`UPDATE parts SET manual_fallback_price = price, manual_fallback_updated_at = COALESCE(NULLIF(updated_at, ''), ${nowIso}) WHERE manual_fallback_price IS NULL AND price > 0`
+    sql`UPDATE parts SET manual_fallback_price = COALESCE(NULLIF(microwork_price, 0), NULLIF(price, 0)), manual_fallback_updated_at = COALESCE(NULLIF(updated_at, ''), ${nowIso}) WHERE (manual_fallback_price IS NULL OR manual_fallback_price <= 0) AND (price > 0 OR (microwork_price IS NOT NULL AND microwork_price > 0))`
   );
   await db
     .insert(siteSettings)
-    .values({ key: 'parts_contingency_backfilled_v1', value: '1' })
+    .values({ key: 'parts_contingency_backfilled_v2', value: '1' })
     .onConflictDoUpdate({
       target: siteSettings.key,
       set: { value: '1' },

@@ -1,4 +1,4 @@
-import { OilSaleMode, Part, RevisionPart } from '../types';
+import type { OilSaleMode, Part, RevisionPart } from '../types.ts';
 
 export function formatBRL(value: number): string {
   const safeValue = Number.isFinite(Number(value)) ? Number(value) : 0;
@@ -254,6 +254,73 @@ export function getLaborBadgeText(
 
 export function comparePartNamesPT(a: string, b: string): number {
   return (a || '').localeCompare(b || '', 'pt-BR', { sensitivity: 'base' });
+}
+
+export function comparePartCodes(a: string, b: string): number {
+  return (a || '').trim().localeCompare((b || '').trim(), 'pt-BR', { sensitivity: 'base' });
+}
+
+export const DUPLICATE_REVISION_PART_MESSAGE =
+  'Esta peça já foi adicionada nesta revisão. Caso precise de mais unidades, altere a quantidade na linha já existente.';
+
+export function normalizeRevisionPartCodeKey(code: string): string {
+  const trimmed = String(code || '').trim().toUpperCase();
+  const compact = trimmed.replace(/[\s-]+/g, '');
+  return compact || trimmed;
+}
+
+export function findRevisionPartIndexByCode<T extends { part_code: string }>(
+  items: T[],
+  candidateCode: string
+): number {
+  const targetKey = normalizeRevisionPartCodeKey(candidateCode);
+  if (!targetKey) return -1;
+  return items.findIndex((item) => normalizeRevisionPartCodeKey(item.part_code) === targetKey);
+}
+
+export function hasRevisionPartCode<T extends { part_code: string }>(
+  items: T[],
+  candidateCode: string
+): boolean {
+  return findRevisionPartIndexByCode(items, candidateCode) >= 0;
+}
+
+export function deduplicateRevisionItems<T extends { part_code: string; quantity: number }>(
+  items: T[]
+): T[] {
+  const seen = new Set<string>();
+  const result: T[] = [];
+  for (const item of items) {
+    const key = normalizeRevisionPartCodeKey(item.part_code);
+    if (!key || seen.has(key)) continue;
+    seen.add(key);
+    result.push(item);
+  }
+  return result;
+}
+
+export function mergeCopiedRevisionParts<T extends { part_code: string; quantity: number }>(
+  existingItems: T[],
+  sourceItems: T[]
+): { merged: T[]; addedCount: number; skippedCodes: string[] } {
+  const merged = deduplicateRevisionItems(existingItems);
+  const seen = new Set(merged.map((item) => normalizeRevisionPartCodeKey(item.part_code)));
+  const skippedCodes: string[] = [];
+  let addedCount = 0;
+
+  for (const src of sourceItems) {
+    const key = normalizeRevisionPartCodeKey(src.part_code);
+    if (!key) continue;
+    if (seen.has(key)) {
+      skippedCodes.push(src.part_code);
+      continue;
+    }
+    seen.add(key);
+    merged.push(src);
+    addedCount += 1;
+  }
+
+  return { merged, addedCount, skippedCodes };
 }
 
 export interface ComputedRevisionSummary {

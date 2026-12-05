@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   ChevronDown,
@@ -12,12 +12,18 @@ import {
 import { MotoModel, Part, RevisionPart, RevisionTab, RevisionTmo } from '../../types';
 import { adminFetch } from '../../utils/adminAuth';
 import {
+  DUPLICATE_REVISION_PART_MESSAGE,
   calculateOilItemLine,
+  comparePartCodes,
   comparePartNamesPT,
   computeModelRevision,
+  deduplicateRevisionItems,
+  findRevisionPartIndexByCode,
   formatBRL,
   formatLitersPT,
   formatTmoHours,
+  mergeCopiedRevisionParts,
+  normalizeRevisionPartCodeKey,
   normalizeTmoHours,
 } from '../../utils/pricing';
 import { saveGestorDraftCache } from '../../utils/gestorBackup';
@@ -98,6 +104,57 @@ export function TabRevisions({
   const [confirmClearAllOpen, setConfirmClearAllOpen] = useState(false);
   const [clearingAllModels, setClearingAllModels] = useState(false);
 
+  // Validação de duplicidade: aviso contextual + foco/destaque no input de quantidade
+  const qtyInputRefs = useRef<Record<string, HTMLInputElement | null>>({});
+  const highlightTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const [duplicateNotice, setDuplicateNotice] = useState<{
+    modelId: number;
+    partKey: string | null;
+    message: string;
+    isError: boolean;
+  } | null>(null);
+  const [highlightedPart, setHighlightedPart] = useState<{
+    modelId: number;
+    partKey: string;
+  } | null>(null);
+
+  useEffect(() => {
+    setDuplicateNotice(null);
+    setHighlightedPart(null);
+  }, [selectedRev]);
+
+  useEffect(() => {
+    return () => {
+      if (highlightTimerRef.current) {
+        clearTimeout(highlightTimerRef.current);
+      }
+    };
+  }, []);
+
+  const focusExistingPartQuantity = (modelId: number, partCode: string) => {
+    const partKey = normalizeRevisionPartCodeKey(partCode);
+    if (!partKey) return;
+    if (highlightTimerRef.current) {
+      clearTimeout(highlightTimerRef.current);
+    }
+    setHighlightedPart({ modelId, partKey });
+    requestAnimationFrame(() => {
+      setTimeout(() => {
+        const input = qtyInputRefs.current[`${modelId}:${partKey}`];
+        if (input) {
+          input.scrollIntoView({ behavior: 'smooth', block: 'center' });
+          input.focus();
+          input.select();
+        }
+      }, 20);
+    });
+    highlightTimerRef.current = setTimeout(() => {
+      setHighlightedPart((curr) =>
+        curr && curr.modelId === modelId && curr.partKey === partKey ? null : curr
+      );
+    }, 5000);
+  };
+
   const partsMap = useMemo(() => {
     const map: Record<string, Part> = {};
     for (const p of parts) map[p.code] = p;
@@ -115,8 +172,8 @@ export function TabRevisions({
   const sortedParts = useMemo(
     () =>
       [...parts].sort((a, b) => {
-        const byName = comparePartNamesPT(a.description, b.description);
-        return byName !== 0 ? byName : comparePartNamesPT(a.code, b.code);
+        const byCode = comparePartCodes(a.code, b.code);
+        return byCode !== 0 ? byCode : comparePartNamesPT(a.description, b.description);
       }),
     [parts]
   );
@@ -211,7 +268,9 @@ export function TabRevisions({
       });
       try {
         for (const modelId of validDirty) {
-          const items = sortDraftItemsList(draftItemsByModel[modelId] || []);
+          const items = sortDraftItemsList(
+            deduplicateRevisionItems(draftItemsByModel[modelId] || [])
+          );
           const parsedTmo = parseTmoDraft(draftTmoByModel[modelId] ?? '');
           const res = await adminFetch(`/api/admin/revisions/${modelId}/${selectedRev}`, {
             method: 'PUT',
@@ -288,20 +347,69 @@ export function TabRevisions({
       .map((rp) => ({ part_code: rp.part_code, quantity: rp.quantity }));
     const sourceTmo = tmoMap[`${modelId}_${sourceRev}`];
 
+    if (sourceItems.length === 0) {
+      onToast(
+        'error',
+        `Nenhuma peça cadastrada na ${sourceRev}ª revisão para ${modelName}.`
+      );
+      return;
+    }
+
+    const currentItems = draftItemsByModel[modelId] || [];
+    const { merged, addedCount, skippedCodes } = mergeCopiedRevisionParts(
+      currentItems,
+      sourceItems
+    );
+
+    if (addedCount === 0) {
+      const msg = `Todas as ${skippedCodes.length} ${
+        skippedCodes.length === 1 ? 'peça da' : 'peças da'
+      } ${sourceRev}ª revisão já estão presentes nesta revisão; códigos duplicados foram ignorados.`;
+      setDuplicateNotice({
+        modelId,
+        partKey: null,
+        message: msg,
+        isError: true,
+      });
+      onToast('error', msg);
+      return;
+    }
+
     setDraftItemsByModel((prev) => ({
       ...prev,
-      [modelId]: sourceItems,
+      [modelId]: sortDraftItemsList(merged),
     }));
-    if (sourceTmo !== undefined) {
+    if (sourceTmo !== undefined && !(draftTmoByModel[modelId] || '').trim()) {
       setDraftTmoByModel((prev) => ({
         ...prev,
         [modelId]: formatTmoInput(sourceTmo),
       }));
     }
-    onToast(
-      'success',
-      `${sourceItems.length} ${sourceItems.length === 1 ? 'item copiado' : 'itens copiados'} (e TMO) da ${sourceRev}ª revisão para ${modelName}.`
-    );
+
+    if (skippedCodes.length > 0) {
+      const msg = `${addedCount} ${
+        addedCount === 1 ? 'peça copiada' : 'peças copiadas'
+      } da ${sourceRev}ª revisão para ${modelName} (${skippedCodes.length} ${
+        skippedCodes.length === 1
+          ? 'código já presente ignorado'
+          : 'códigos já presentes ignorados'
+      }).`;
+      setDuplicateNotice({
+        modelId,
+        partKey: null,
+        message: msg,
+        isError: false,
+      });
+      onToast('success', msg);
+    } else {
+      setDuplicateNotice((curr) => (curr?.modelId === modelId ? null : curr));
+      onToast(
+        'success',
+        `${addedCount} ${
+          addedCount === 1 ? 'peça copiada' : 'peças copiadas'
+        } da ${sourceRev}ª revisão para ${modelName}.`
+      );
+    }
   };
 
   const handleConfirmClearSingleModel = async () => {
@@ -363,27 +471,67 @@ export function TabRevisions({
   };
 
   const handleQuantityChange = (modelId: number, idx: number, qty: number) => {
+    const targetCode = draftItemsByModel[modelId]?.[idx]?.part_code;
+    const targetKey = targetCode ? normalizeRevisionPartCodeKey(targetCode) : '';
     setDraftItemsByModel((prev) => {
       const list = [...(prev[modelId] || [])];
+      if (!list[idx]) return prev;
       list[idx] = { ...list[idx], quantity: Math.max(0, qty) };
       return { ...prev, [modelId]: list };
     });
+    if (targetKey) {
+      setHighlightedPart((curr) =>
+        curr && curr.modelId === modelId && curr.partKey === targetKey ? null : curr
+      );
+      setDuplicateNotice((curr) =>
+        curr && curr.modelId === modelId && curr.partKey === targetKey ? null : curr
+      );
+    }
   };
 
   const handleRemoveItem = (modelId: number, idx: number) => {
+    const targetCode = draftItemsByModel[modelId]?.[idx]?.part_code;
+    const targetKey = targetCode ? normalizeRevisionPartCodeKey(targetCode) : '';
     setDraftItemsByModel((prev) => {
       const list = [...(prev[modelId] || [])];
       list.splice(idx, 1);
       return { ...prev, [modelId]: list };
     });
+    if (targetKey) {
+      setHighlightedPart((curr) =>
+        curr && curr.modelId === modelId && curr.partKey === targetKey ? null : curr
+      );
+      setDuplicateNotice((curr) =>
+        curr && curr.modelId === modelId && curr.partKey === targetKey ? null : curr
+      );
+    }
   };
 
   const handleAddItem = (modelId: number) => {
     const chosenCode = addPartCodeByModel[modelId] || sortedParts[0]?.code;
     if (!chosenCode) return;
+
+    const currentItems = draftItemsByModel[modelId] || [];
+    const existingIdx = findRevisionPartIndexByCode(currentItems, chosenCode);
+    if (existingIdx >= 0) {
+      const existingItem = currentItems[existingIdx];
+      const partKey = normalizeRevisionPartCodeKey(existingItem.part_code);
+      setDuplicateNotice({
+        modelId,
+        partKey,
+        message: DUPLICATE_REVISION_PART_MESSAGE,
+        isError: true,
+      });
+      focusExistingPartQuantity(modelId, existingItem.part_code);
+      onToast('error', DUPLICATE_REVISION_PART_MESSAGE);
+      return;
+    }
+
     const partObj = partsMap[chosenCode];
     const defaultQty = partObj?.default_qty ?? (partObj?.unit === 'ML' ? 1000 : 1);
 
+    setDuplicateNotice((curr) => (curr?.modelId === modelId ? null : curr));
+    setHighlightedPart((curr) => (curr?.modelId === modelId ? null : curr));
     setDraftItemsByModel((prev) => {
       const list = [...(prev[modelId] || [])];
       list.push({ part_code: chosenCode, quantity: defaultQty });
@@ -400,7 +548,9 @@ export function TabRevisions({
 
     setSavingModelId(modelId);
     try {
-      const items = sortDraftItemsList(draftItemsByModel[modelId] || []);
+      const items = sortDraftItemsList(
+        deduplicateRevisionItems(draftItemsByModel[modelId] || [])
+      );
       const res = await adminFetch(`/api/admin/revisions/${modelId}/${selectedRev}`, {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
@@ -679,6 +829,10 @@ export function TabRevisions({
                         })
                         .map(({ item, origIdx }) => {
                           const part = partsMap[item.part_code];
+                          const itemKey = normalizeRevisionPartCodeKey(item.part_code);
+                          const isHighlighted =
+                            highlightedPart?.modelId === model.id &&
+                            highlightedPart.partKey === itemKey;
                           const { lineTotal, oilMeta } = part
                             ? calculateOilItemLine(
                                 part,
@@ -691,7 +845,11 @@ export function TabRevisions({
                           return (
                             <div
                               key={`${item.part_code}-${origIdx}`}
-                              className="flex flex-wrap items-center justify-between gap-3 px-4 py-2.5"
+                              className={`flex flex-wrap items-center justify-between gap-3 px-4 py-2.5 transition-colors ${
+                                isHighlighted
+                                  ? 'bg-brand-soft/80 ring-1 ring-inset ring-brand/45'
+                                  : ''
+                              }`}
                             >
                               <div className="min-w-0 flex-1">
                                 <p className="text-xs font-semibold text-ink">
@@ -716,6 +874,9 @@ export function TabRevisions({
                               <div className="flex items-center gap-3">
                                 <div className="flex items-center gap-1.5">
                                   <input
+                                    ref={(el) => {
+                                      qtyInputRefs.current[`${model.id}:${itemKey}`] = el;
+                                    }}
                                     type="number"
                                     min={1}
                                     step={part?.unit === 'ML' ? 100 : 1}
@@ -723,7 +884,12 @@ export function TabRevisions({
                                     onChange={(e) =>
                                       handleQuantityChange(model.id, origIdx, Number(e.target.value))
                                     }
-                                    className="w-20 rounded-lg border border-border bg-card px-2.5 py-1.5 text-right text-xs font-semibold text-ink tabular-nums focus:border-brand focus:outline-none"
+                                    aria-label={`Quantidade de ${part?.description || item.part_code}`}
+                                    className={`w-20 rounded-lg border px-2.5 py-1.5 text-right text-xs font-semibold text-ink tabular-nums focus:outline-none ${
+                                      isHighlighted
+                                        ? 'border-brand bg-brand-soft ring-2 ring-brand/45'
+                                        : 'border-border bg-card focus:border-brand'
+                                    }`}
                                   />
                                   <span className="min-w-[28px] text-[11px] font-semibold text-ink-muted">
                                     {part?.unit || 'UN'}
@@ -749,6 +915,32 @@ export function TabRevisions({
                     </div>
                   )}
 
+                  {duplicateNotice?.modelId === model.id && (
+                    <div
+                      role="alert"
+                      className={`mt-3 flex items-start justify-between gap-2.5 rounded-xl border px-3.5 py-2.5 text-xs ${
+                        duplicateNotice.isError
+                          ? 'border-brand/45 bg-brand-soft text-brand-text'
+                          : 'border-border bg-card text-ink'
+                      }`}
+                    >
+                      <div className="flex items-start gap-2">
+                        <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-brand-text" />
+                        <span className="font-semibold leading-snug">
+                          {duplicateNotice.message}
+                        </span>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => setDuplicateNotice(null)}
+                        aria-label="Fechar aviso"
+                        className="rounded p-0.5 text-ink-muted transition-colors hover:bg-surface-neutral hover:text-ink"
+                      >
+                        <X className="h-3.5 w-3.5" />
+                      </button>
+                    </div>
+                  )}
+
                   {/* Add Part Row + Save */}
                   <div className="mt-4 flex flex-col justify-between gap-3 sm:flex-row sm:items-center">
                     <div className="flex flex-1 items-center gap-2">
@@ -764,7 +956,7 @@ export function TabRevisions({
                       >
                         {sortedParts.map((p) => (
                           <option key={p.code} value={p.code}>
-                            {p.description} — {p.code} ({formatBRL(p.price)}
+                            {p.code} — {p.description} ({formatBRL(p.price)}
                             {p.unit === 'ML' ? '/100ml' : `/${p.unit}`})
                           </option>
                         ))}

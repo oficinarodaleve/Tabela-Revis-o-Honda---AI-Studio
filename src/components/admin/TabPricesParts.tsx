@@ -2,7 +2,7 @@ import React, { useEffect, useMemo, useState } from 'react';
 import { AlertTriangle, CheckCircle2, ChevronDown, ChevronUp, RefreshCw, Search, Trash2 } from 'lucide-react';
 import { Part, PriceMode, PriceSyncLogResult, STANDARD_PART_UNITS } from '../../types';
 import { adminFetch } from '../../utils/adminAuth';
-import { formatBRL, formatDateTimeBR } from '../../utils/pricing';
+import { comparePartCodes, comparePartNamesPT, formatBRL, formatDateTimeBR } from '../../utils/pricing';
 
 import { saveGestorDraftCache } from '../../utils/gestorBackup';
 
@@ -164,12 +164,19 @@ export function TabPricesParts({
 
   const filteredRows = useMemo(() => {
     const q = search.trim().toLowerCase();
-    if (!q) return rows;
-    return rows.filter(
-      (r) =>
-        r.code.toLowerCase().includes(q) ||
-        r.description.toLowerCase().includes(q)
-    );
+    const matched = !q
+      ? rows
+      : rows.filter(
+          (r) =>
+            r.code.toLowerCase().includes(q) ||
+            r.description.toLowerCase().includes(q)
+        );
+    return [...matched].sort((a, b) => {
+      const codeA = a.original_code || a.code;
+      const codeB = b.original_code || b.code;
+      const byCode = comparePartCodes(codeA, codeB);
+      return byCode !== 0 ? byCode : comparePartNamesPT(a.description, b.description);
+    });
   }, [rows, search]);
 
   const updateRow = (originalCode: string, patch: Partial<EditablePart>) => {
@@ -859,8 +866,10 @@ export function TabPricesParts({
                           )}
                         </div>
                         <span className="text-[10px] text-ink-muted tabular-nums whitespace-nowrap">
-                          {row.manual_fallback_updated_at
-                            ? `Salvo: ${formatDateTimeBR(row.manual_fallback_updated_at)}`
+                          {hasValidFallback
+                            ? row.manual_fallback_updated_at
+                              ? `Salvo: ${formatDateTimeBR(row.manual_fallback_updated_at)}`
+                              : 'Contingência salva'
                             : 'Sem fallback'}
                         </span>
                       </div>

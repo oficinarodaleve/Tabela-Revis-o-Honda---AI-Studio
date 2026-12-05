@@ -1042,6 +1042,7 @@ export interface UpcomingModelTemplate {
   name: string;
   segment_slug: string;
   image_url: string;
+  modelo_3d_url?: string;
   oil_liters: number;
   oil_sale_mode: 'FRACIONADO' | 'LITRO';
   tmo_by_revision: number[];

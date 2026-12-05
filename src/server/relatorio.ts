@@ -951,7 +951,7 @@ export async function fetchMicroWorkRelatorio(params?: {
 
       const envToken = normalizeBearerToken(process.env.MICROWORK_TOKEN || '');
       const dbToken = normalizeBearerToken(row?.secretValue || '');
-      const baseToken = envToken || dbToken;
+      const baseToken = dbToken || envToken;
       const token = getEffectiveMicroWorkToken(row?.secretValue);
       const cookie = sanitizeMicroWorkCookie(process.env.MICROWORK_COOKIE);
       const dedicatedRelatorioRaw = process.env.MICROWORK_RELATORIO_API_URL?.trim() || '';

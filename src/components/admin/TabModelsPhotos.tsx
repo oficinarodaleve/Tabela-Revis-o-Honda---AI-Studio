@@ -1,8 +1,9 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { Droplets, Image as ImageIcon, Plus, Trash2 } from 'lucide-react';
+import { Box, Droplets, Image as ImageIcon, Plus, Trash2 } from 'lucide-react';
 import { MotoModel, OilSaleMode, Segment, UpcomingModelTemplate } from '../../types';
 import { adminFetch, uploadAdminImageFile } from '../../utils/adminAuth';
 import { saveGestorDraftCache } from '../../utils/gestorBackup';
+import { isValidModel3dInput } from '../../utils/model3d';
 import { formatLitersPT } from '../../utils/pricing';
 
 interface TabModelsPhotosProps {
@@ -43,6 +44,7 @@ export function TabModelsPhotos({
   const [newOilSaleMode, setNewOilSaleMode] = useState<OilSaleMode>('exact');
   const [newTemplateKey, setNewTemplateKey] = useState<string>('');
   const [newTemplateImageUrl, setNewTemplateImageUrl] = useState<string>('');
+  const [newModel3dUrl, setNewModel3dUrl] = useState<string>('');
   const [adding, setAdding] = useState(false);
 
   const availableTemplates = useMemo(() => {
@@ -58,6 +60,7 @@ export function TabModelsPhotos({
     for (const m of models) {
       map[m.id] = {
         ...m,
+        modelo_3d_url: m.modelo_3d_url || '',
         oil_liters: m.oil_liters ?? null,
         oil_sale_mode: m.oil_sale_mode === 'closed_bottle_1l' ? 'closed_bottle_1l' : 'exact',
       };
@@ -81,6 +84,7 @@ export function TabModelsPhotos({
         d.name !== m.name ||
         d.segment_slug !== m.segment_slug ||
         d.image_url !== m.image_url ||
+        (d.modelo_3d_url || '') !== (m.modelo_3d_url || '') ||
         Boolean(d.hidden) !== Boolean(m.hidden) ||
         draftLiters !== origLiters ||
         draftMode !== origMode
@@ -107,6 +111,7 @@ export function TabModelsPhotos({
         for (const id of dirtyModelIds) {
           const draft = drafts[id];
           if (!draft?.name?.trim()) continue;
+          if (!isValidModel3dInput(draft.modelo_3d_url)) continue;
           const res = await adminFetch(`/api/admin/models/${id}`, {
             method: 'PUT',
             headers: { 'Content-Type': 'application/json' },
@@ -159,6 +164,10 @@ export function TabModelsPhotos({
   const handleSaveModel = async (id: number) => {
     const draft = drafts[id];
     if (!draft) return;
+    if (!isValidModel3dInput(draft.modelo_3d_url)) {
+      onToast('error', 'Link do modelo 3D inválido. Use URL http(s) ou iframe embed.');
+      return;
+    }
     setSavingId(id);
     try {
       const res = await adminFetch(`/api/admin/models/${id}`, {
@@ -235,6 +244,10 @@ export function TabModelsPhotos({
       onToast('error', 'Informe o nome do novo modelo.');
       return;
     }
+    if (!isValidModel3dInput(newModel3dUrl)) {
+      onToast('error', 'Link do modelo 3D inválido. Use URL http(s) ou iframe embed.');
+      return;
+    }
     const parsedOil = Number(newOilLiters.replace(',', '.').trim());
     const validOilLiters =
       newOilLiters.trim() && Number.isFinite(parsedOil) && parsedOil > 0
@@ -250,6 +263,7 @@ export function TabModelsPhotos({
           name: newName.trim(),
           segment_slug: newSegment,
           image_url: newTemplateImageUrl,
+          modelo_3d_url: newModel3dUrl.trim(),
           hidden: false,
           oil_liters: validOilLiters,
           oil_sale_mode: newOilSaleMode,
@@ -262,6 +276,7 @@ export function TabModelsPhotos({
       setNewOilSaleMode('exact');
       setNewTemplateKey('');
       setNewTemplateImageUrl('');
+      setNewModel3dUrl('');
       await onSaved();
       onToast('success', 'Novo modelo cadastrado.');
     } catch (e) {
@@ -308,7 +323,7 @@ export function TabModelsPhotos({
             >
               <div className="flex flex-wrap items-center justify-between gap-3">
                 <div className="flex flex-1 flex-wrap items-center gap-3">
-                  <div className="flex h-14 w-20 shrink-0 items-center justify-center overflow-hidden rounded-xl border border-border bg-white p-1">
+                  <div className="relative flex h-14 w-20 shrink-0 items-center justify-center overflow-hidden rounded-xl border border-border bg-white p-1">
                     {draft.image_url ? (
                       <img
                         src={draft.image_url}
@@ -318,6 +333,11 @@ export function TabModelsPhotos({
                       />
                     ) : (
                       <ImageIcon className="h-5 w-5 text-ink-muted" />
+                    )}
+                    {Boolean(draft.modelo_3d_url?.trim()) && (
+                      <span className="absolute right-1 top-1 rounded bg-brand px-1 py-0.5 text-[9px] font-bold leading-none text-on-brand">
+                        3D
+                      </span>
                     )}
                   </div>
 
@@ -396,6 +416,51 @@ export function TabModelsPhotos({
                   >
                     <Trash2 className="h-4 w-4" />
                   </button>
+                </div>
+              </div>
+
+              {/* Imagem estática (URL) + Link do Modelo 3D (URL ou Embed) */}
+              <div className="grid gap-2.5 rounded-xl border border-border/80 bg-surface/50 px-3 py-2.5 sm:grid-cols-2">
+                <label className="block space-y-1">
+                  <span className="flex items-center gap-1.5 text-[11px] font-bold text-ink">
+                    <ImageIcon className="h-3.5 w-3.5 text-ink-muted" />
+                    <span>Foto estática (URL)</span>
+                  </span>
+                  <input
+                    type="text"
+                    value={draft.image_url}
+                    onChange={(e) => updateDraft(m.id, { image_url: e.target.value })}
+                    placeholder="https://.../moto.png ou /uploads/..."
+                    className="w-full rounded-lg border border-border bg-card px-2.5 py-1.5 text-xs text-ink focus:border-brand focus:outline-none"
+                  />
+                </label>
+
+                <div className="space-y-1">
+                  <label className="block space-y-1">
+                    <span className="flex items-center gap-1.5 text-[11px] font-bold text-ink">
+                      <Box className="h-3.5 w-3.5 text-brand-text" />
+                      <span>Link do Modelo 3D (URL ou Embed)</span>
+                    </span>
+                    <input
+                      type="text"
+                      value={draft.modelo_3d_url || ''}
+                      onChange={(e) => updateDraft(m.id, { modelo_3d_url: e.target.value })}
+                      placeholder="https://.../moto.glb ou link/iframe embed 3D"
+                      className={`w-full rounded-lg border bg-card px-2.5 py-1.5 text-xs text-ink focus:outline-none ${
+                        isValidModel3dInput(draft.modelo_3d_url)
+                          ? 'border-border focus:border-brand'
+                          : 'border-brand ring-1 ring-brand/40'
+                      }`}
+                    />
+                  </label>
+                  <p className="text-[11px] leading-snug text-ink-muted">
+                    Opcional. Se preenchido, substitui a foto estática pelo visualizador 3D interativo na vitrine.
+                  </p>
+                  {!isValidModel3dInput(draft.modelo_3d_url) && (
+                    <p className="text-[11px] font-semibold text-brand-text">
+                      Informe uma URL http(s), caminho /uploads/... ou tag &lt;iframe src="..."&gt; válida.
+                    </p>
+                  )}
                 </div>
               </div>
 
@@ -539,6 +604,45 @@ export function TabModelsPhotos({
             <Plus className="h-3.5 w-3.5" />
             {adding ? 'Adicionando...' : 'Adicionar'}
           </button>
+        </div>
+
+        <div className="mt-3 grid gap-3 sm:grid-cols-2">
+          <label className="block space-y-1">
+            <span className="flex items-center gap-1.5 text-[11px] font-bold text-ink">
+              <ImageIcon className="h-3.5 w-3.5 text-ink-muted" />
+              <span>Foto estática (URL)</span>
+            </span>
+            <input
+              type="text"
+              value={newTemplateImageUrl}
+              onChange={(e) => setNewTemplateImageUrl(e.target.value)}
+              placeholder="Opcional — https://.../moto.png"
+              className="w-full rounded-xl border border-border bg-card px-3 py-2 text-xs text-ink focus:border-brand focus:outline-none"
+            />
+          </label>
+
+          <div className="space-y-1">
+            <label className="block space-y-1">
+              <span className="flex items-center gap-1.5 text-[11px] font-bold text-ink">
+                <Box className="h-3.5 w-3.5 text-brand-text" />
+                <span>Link do Modelo 3D (URL ou Embed)</span>
+              </span>
+              <input
+                type="text"
+                value={newModel3dUrl}
+                onChange={(e) => setNewModel3dUrl(e.target.value)}
+                placeholder="https://.../moto.glb ou link/iframe embed 3D"
+                className={`w-full rounded-xl border bg-card px-3 py-2 text-xs text-ink focus:outline-none ${
+                  isValidModel3dInput(newModel3dUrl)
+                    ? 'border-border focus:border-brand'
+                    : 'border-brand ring-1 ring-brand/40'
+                }`}
+              />
+            </label>
+            <p className="text-[11px] leading-snug text-ink-muted">
+              Opcional. Se preenchido, substitui a foto estática pelo visualizador 3D interativo na vitrine.
+            </p>
+          </div>
         </div>
       </form>
     </div>

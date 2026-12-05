@@ -86,6 +86,8 @@ import {
   trackAllPixelsLeadContact,
   trackAllPixelsViewContent,
 } from '../utils/metaPixel';
+import { classifyModel3dSource } from '../utils/model3d';
+import { CookieConsentBanner, triggerOpenCookieBanner } from './CookieConsentBanner';
 import { ErrorBoundary } from './ErrorBoundary';
 import { FloatingWhatsApp } from './FloatingWhatsApp';
 import { LanguageSelector } from './LanguageSelector';
@@ -100,6 +102,9 @@ import { EditableText, HtmlEditorProvider } from './editor/EditableText';
 import type { HtmlModalTarget } from './editor/HtmlEditorModal';
 import { DropPosition, SectionEditorWrapper } from './editor/SectionEditorWrapper';
 
+const Moto3DViewer = lazy(() =>
+  import('./Moto3DViewer').then((m) => ({ default: m.Moto3DViewer }))
+);
 const UnitsMapSection = lazy(() =>
   import('./UnitsMapSection').then((m) => ({ default: m.UnitsMapSection }))
 );
@@ -130,6 +135,7 @@ import {
 
 interface PublicPageProps {
   data: PublicBootstrapData;
+  currentPath?: string;
   language: SiteLanguage;
   onChangeLanguage: (lang: SiteLanguage) => void;
   darkMode: boolean;
@@ -296,6 +302,7 @@ function getFaqDisplayPriority(question: string): number {
 
 export function PublicPage({
   data,
+  currentPath = '/',
   language,
   onChangeLanguage,
   darkMode,
@@ -355,7 +362,9 @@ export function PublicPage({
   const [faqSearchQuery, setFaqSearchQuery] = useState('');
   const [showAllFaqs, setShowAllFaqs] = useState(false);
   const faqButtonRefs = useRef<Array<HTMLButtonElement | null>>([]);
-  const [legalModal, setLegalModal] = useState<'privacy' | 'terms' | null>(null);
+  const [legalModal, setLegalModal] = useState<'privacy' | 'terms' | null>(() =>
+    currentPath.replace(/\/+$/, '') === '/privacidade' ? 'privacy' : null
+  );
   const [isScrolled, setIsScrolled] = useState(false);
   const railRef = useRef<HTMLDivElement | null>(null);
   const railRafRef = useRef<number | null>(null);
@@ -365,6 +374,27 @@ export function PublicPage({
   const [shouldMountUnits, setShouldMountUnits] = useState(isEditMode);
   const [logoLoadFailed, setLogoLoadFailed] = useState(false);
   const [failedModelImageIds, setFailedModelImageIds] = useState<Record<number, string>>({});
+  const [failedModel3dIds, setFailedModel3dIds] = useState<Record<number, string>>({});
+
+  useEffect(() => {
+    if (currentPath.replace(/\/+$/, '') === '/privacidade') {
+      setLegalModal('privacy');
+    }
+  }, [currentPath]);
+
+  const openPrivacyPolicyModal = useCallback(() => {
+    setLegalModal('privacy');
+    if (currentPath.replace(/\/+$/, '') !== '/privacidade') {
+      onNavigate('/privacidade');
+    }
+  }, [currentPath, onNavigate]);
+
+  const closeLegalModal = useCallback(() => {
+    setLegalModal(null);
+    if (currentPath.replace(/\/+$/, '') === '/privacidade') {
+      onNavigate('/');
+    }
+  }, [currentPath, onNavigate]);
 
   useEffect(() => {
     if (isEditMode) {
@@ -2510,7 +2540,7 @@ export function PublicPage({
                       }}
                       className="no-scrollbar flex flex-row items-stretch overflow-x-auto snap-x snap-mandatory scroll-smooth focus:outline-none"
                     >
-                      {visibleModels.map(({ model, summary, isVisuallyHidden }) => {
+                      {visibleModels.map(({ model, summary, isVisuallyHidden }, slideIdx) => {
                         const categoryLabel = segmentNameMap[model.segment_slug] || 'Street';
                         const revTitleUpper = `${dict.totalOfPrefix} ${revisionLabel.toUpperCase()}`;
                         const includeOptionals = true;
@@ -2521,6 +2551,51 @@ export function PublicPage({
                         const imgSources = getOptimizedMotoImageSources(
                           model.image_url,
                           useFallbackImg ? model.segment_slug : undefined
+                        );
+                        const rawModel3dUrl = (model.modelo_3d_url || '').trim();
+                        const failed3dUrl = failedModel3dIds[model.id];
+                        const is3dFailed = Boolean(failed3dUrl && failed3dUrl === rawModel3dUrl);
+                        const model3dSource = !is3dFailed
+                          ? classifyModel3dSource(rawModel3dUrl)
+                          : null;
+                        const isNearActiveSlide = Math.abs(slideIdx - safeCarouselIndex) <= 1;
+                        const has3dActive = Boolean(model3dSource);
+                        const mount3dViewer = Boolean(model3dSource && isNearActiveSlide);
+
+                        const staticPhotoStage = imgSources.fallbackSrc ? (
+                          <picture
+                            className={`flex w-full items-center justify-center ${
+                              has3dActive
+                                ? 'h-[260px] p-5 sm:h-[310px] sm:p-6 lg:h-[430px]'
+                                : 'h-48 sm:h-60 lg:h-[320px]'
+                            }`}
+                          >
+                            {imgSources.webpSrc && (
+                              <source srcSet={imgSources.webpSrc} type="image/webp" />
+                            )}
+                            <img
+                              src={imgSources.fallbackSrc}
+                              alt={`Honda ${model.name}`}
+                              width={560}
+                              height={420}
+                              loading="lazy"
+                              decoding="async"
+                              referrerPolicy="no-referrer"
+                              onError={() => {
+                                if (!useFallbackImg && model.image_url) {
+                                  setFailedModelImageIds((prev) => ({
+                                    ...prev,
+                                    [model.id]: model.image_url,
+                                  }));
+                                }
+                              }}
+                              className="h-full w-full object-contain"
+                            />
+                          </picture>
+                        ) : (
+                          <div className="flex h-48 w-full items-center justify-center rounded-xl bg-surface-neutral text-sm font-semibold text-ink-muted sm:h-60 lg:h-[320px]">
+                            Honda {model.name}
+                          </div>
                         );
 
                         return (
@@ -2555,12 +2630,18 @@ export function PublicPage({
                                     : ''
                               } ${isVisuallyHidden ? 'opacity-45 grayscale' : ''}`}
                             >
-                              {/* Esquerda (38% desktop): Foto em destaque da motocicleta */}
-                              <div className="group/img relative flex w-full shrink-0 flex-col items-center justify-center border-b border-border bg-white p-5 sm:p-6 lg:w-[38%] xl:w-[40%] lg:border-r lg:border-b-0">
+                              {/* Esquerda (38% desktop): Visualizador 3D interativo (100% da área) ou foto em destaque */}
+                              <div
+                                className={`group/img relative flex w-full shrink-0 flex-col items-center justify-center border-b border-border bg-white lg:w-[38%] xl:w-[40%] lg:border-r lg:border-b-0 ${
+                                  has3dActive ? 'p-0' : 'p-5 sm:p-6'
+                                }`}
+                              >
                                 {isEditMode && (
                                   <div
                                     data-html2canvas-ignore="true"
-                                    className="mb-3 flex w-full items-center justify-between gap-1 rounded-lg border border-border bg-brand-soft px-3 py-1.5 text-[11px] text-ink"
+                                    className={`flex w-full items-center justify-between gap-1 rounded-lg border border-border bg-brand-soft px-3 py-1.5 text-[11px] text-ink ${
+                                      has3dActive ? 'm-3 mb-0 w-[calc(100%-1.5rem)]' : 'mb-3'
+                                    }`}
                                   >
                                     <span className="inline-flex cursor-grab items-center gap-1 font-bold active:cursor-grabbing">
                                       <GripVertical className="h-3.5 w-3.5 text-brand-text" />
@@ -2599,34 +2680,41 @@ export function PublicPage({
                                   </div>
                                 )}
 
-                                {imgSources.fallbackSrc ? (
-                                  <picture className="flex h-48 w-full items-center justify-center sm:h-60 lg:h-[320px]">
-                                    {imgSources.webpSrc && (
-                                      <source srcSet={imgSources.webpSrc} type="image/webp" />
-                                    )}
-                                    <img
-                                      src={imgSources.fallbackSrc}
-                                      alt={`Honda ${model.name}`}
-                                      width={560}
-                                      height={420}
-                                      loading="lazy"
-                                      decoding="async"
-                                      referrerPolicy="no-referrer"
+                                {mount3dViewer && model3dSource ? (
+                                  <div className="h-full w-full flex-1">
+                                    <ErrorBoundary
+                                      screenName={`3D ${model.name}`}
+                                      fallback={staticPhotoStage}
                                       onError={() => {
-                                        if (!useFallbackImg && model.image_url) {
-                                          setFailedModelImageIds((prev) => ({
+                                        if (rawModel3dUrl) {
+                                          setFailedModel3dIds((prev) => ({
                                             ...prev,
-                                            [model.id]: model.image_url,
+                                            [model.id]: rawModel3dUrl,
                                           }));
                                         }
                                       }}
-                                      className="h-full w-full object-contain"
-                                    />
-                                  </picture>
-                                ) : (
-                                  <div className="flex h-48 w-full items-center justify-center rounded-xl bg-surface-neutral text-sm font-semibold text-ink-muted sm:h-60 lg:h-[320px]">
-                                    Honda {model.name}
+                                    >
+                                      <Suspense fallback={staticPhotoStage}>
+                                        <Moto3DViewer
+                                          source={model3dSource}
+                                          modelName={model.name}
+                                          badgeText={dict.model3dBadge}
+                                          resetCameraLabel={dict.model3dResetCamera}
+                                          loadingText={dict.model3dLoading}
+                                          onError={() => {
+                                            if (rawModel3dUrl) {
+                                              setFailedModel3dIds((prev) => ({
+                                                ...prev,
+                                                [model.id]: rawModel3dUrl,
+                                              }));
+                                            }
+                                          }}
+                                        />
+                                      </Suspense>
+                                    </ErrorBoundary>
                                   </div>
+                                ) : (
+                                  staticPhotoStage
                                 )}
 
                                 {isEditMode && (
@@ -2641,7 +2729,9 @@ export function PublicPage({
                                         currentUrl: model.image_url,
                                       })
                                     }
-                                    className="mt-3 inline-flex items-center gap-1.5 rounded-full bg-ink/85 px-3.5 py-1.5 text-xs font-bold text-on-ink shadow-lg backdrop-blur transition-all hover:bg-brand hover:text-on-brand"
+                                    className={`inline-flex items-center gap-1.5 rounded-full bg-ink/85 px-3.5 py-1.5 text-xs font-bold text-on-ink shadow-lg backdrop-blur transition-all hover:bg-brand hover:text-on-brand ${
+                                      has3dActive ? 'my-3' : 'mt-3'
+                                    }`}
                                   >
                                     <ImageIcon className="h-3.5 w-3.5" />
                                     Trocar Imagem
@@ -3668,19 +3758,29 @@ export function PublicPage({
                     className="text-sm font-bold text-ink"
                   />
                   <div className="mt-3 flex flex-wrap gap-4 text-sm">
-                    <button
-                      type="button"
-                      onClick={() => setLegalModal('privacy')}
+                    <a
+                      href="/privacidade"
+                      onClick={(e) => {
+                        e.preventDefault();
+                        openPrivacyPolicyModal();
+                      }}
                       className="text-ink-muted underline-offset-4 hover:text-brand-text hover:underline"
                     >
                       {dict.privacyPolicy}
-                    </button>
+                    </a>
                     <button
                       type="button"
                       onClick={() => setLegalModal('terms')}
-                      className="text-ink-muted underline-offset-4 hover:text-brand-text hover:underline"
+                      className="cursor-pointer text-ink-muted underline-offset-4 hover:text-brand-text hover:underline"
                     >
                       {dict.termsOfUse}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={triggerOpenCookieBanner}
+                      className="cursor-pointer text-ink-muted underline-offset-4 hover:text-brand-text hover:underline"
+                    >
+                      {dict.manageCookies}
                     </button>
                   </div>
                   <EditableText
@@ -4578,8 +4678,9 @@ export function PublicPage({
               </h4>
               <button
                 type="button"
-                onClick={() => setLegalModal(null)}
-                className="rounded-lg p-1 text-ink-muted hover:bg-surface"
+                onClick={closeLegalModal}
+                aria-label={dict.modalCloseAria}
+                className="cursor-pointer rounded-lg p-1 text-ink-muted hover:bg-surface"
               >
                 <X className="h-5 w-5" />
               </button>
@@ -4589,6 +4690,7 @@ export function PublicPage({
                 <>
                   <p>{dict.privacyParagraph1}</p>
                   <p>{dict.privacyParagraph2}</p>
+                  <p>{dict.privacyParagraph3}</p>
                 </>
               ) : (
                 <>
@@ -4599,6 +4701,10 @@ export function PublicPage({
             </div>
           </div>
         </div>
+      )}
+
+      {!isEditMode && !activeHtmlEditMode && (
+        <CookieConsentBanner language={language} onOpenPrivacy={openPrivacyPolicyModal} />
       )}
     </div>
     </HtmlEditorProvider>

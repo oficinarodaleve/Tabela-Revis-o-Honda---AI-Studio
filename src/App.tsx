@@ -629,6 +629,7 @@ export default function App() {
         >
           <PublicPage
             data={publicData}
+            currentPath={route}
             language={language}
             onChangeLanguage={handleChangeLanguage}
             darkMode={darkMode}

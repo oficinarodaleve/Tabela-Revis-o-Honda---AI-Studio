@@ -40,6 +40,7 @@ export const models = pgTable('models', {
   name: text('name').notNull(),
   segmentSlug: text('segment_slug').notNull(),
   imageUrl: text('image_url').notNull().default(''),
+  modelo3dUrl: text('modelo_3d_url').notNull().default(''),
   hidden: integer('hidden').notNull().default(0),
   sortOrder: integer('sort_order').notNull().default(0),
   laborPrice: doublePrecision('labor_price'),

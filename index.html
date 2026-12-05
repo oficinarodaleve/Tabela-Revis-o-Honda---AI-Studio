@@ -61,6 +61,20 @@
       function gtag() {
         dataLayer.push(arguments);
       }
+      (function () {
+        var savedConsent = null;
+        try {
+          savedConsent = localStorage.getItem('site_cookie_consent');
+        } catch (e) {}
+        var defaultState = savedConsent === 'granted' ? 'granted' : 'denied';
+        gtag('consent', 'default', {
+          ad_storage: defaultState,
+          ad_user_data: defaultState,
+          ad_personalization: defaultState,
+          analytics_storage: defaultState,
+          wait_for_update: 500,
+        });
+      })();
       gtag('js', new Date());
       (function () {
         var loaded = false;

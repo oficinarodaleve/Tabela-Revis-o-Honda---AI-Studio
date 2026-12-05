@@ -31,6 +31,8 @@ import {
   maskSecret,
   upsertSettingValue,
 } from './src/db/repository.ts';
+import { isValidModel3dInput, normalizeModel3dInput } from './src/utils/model3d.ts';
+import { deduplicateRevisionItems } from './src/utils/pricing.ts';
 import { normalizeCalculatorSettings } from './src/utils/revisionCalculator.ts';
 import {
   faqs,
@@ -296,6 +298,7 @@ function formatModelRow(row: typeof models.$inferSelect) {
     name: row.name,
     segment_slug: row.segmentSlug,
     image_url: row.imageUrl || '',
+    modelo_3d_url: row.modelo3dUrl || '',
     hidden: Boolean(row.hidden),
     sort_order: row.sortOrder,
     labor_price:
@@ -1056,14 +1059,22 @@ app.put(
               eq(revisionParts.revisionNumber, revisionNumber)
             )
           );
-        const rows = items
-          .filter((item) => item.part_code && Number(item.quantity) > 0)
-          .map((item) => ({
-            modelId,
-            revisionNumber,
-            partCode: item.part_code,
-            quantity: Number(item.quantity),
-          }));
+        const rows = deduplicateRevisionItems(
+          items
+            .filter((item) => item.part_code && Number(item.quantity) > 0)
+            .map((item) => ({
+              modelId,
+              revisionNumber,
+              partCode: item.part_code,
+              part_code: item.part_code,
+              quantity: Number(item.quantity),
+            }))
+        ).map(({ modelId: mId, revisionNumber: revNum, partCode, quantity }) => ({
+          modelId: mId,
+          revisionNumber: revNum,
+          partCode,
+          quantity,
+        }));
         if (rows.length > 0) {
           await tx.insert(revisionParts).values(rows);
         }
@@ -1529,8 +1540,17 @@ app.put('/api/admin/parts/batch', requireAuth, async (req: AuthRequest, res: Res
             parsedFallback > 0
               ? parsedFallback
               : null;
-        } else if (nextFallback === null && requestedPrice > 0) {
-          nextFallback = requestedPrice;
+        }
+        if (nextFallback === null) {
+          if (requestedPrice > 0) {
+            nextFallback = requestedPrice;
+          } else if (
+            oldPart?.microworkPrice !== null &&
+            oldPart?.microworkPrice !== undefined &&
+            Number(oldPart.microworkPrice) > 0
+          ) {
+            nextFallback = Number(oldPart.microworkPrice);
+          }
         }
 
         const fallbackChanged = nextFallback !== oldFallback;
@@ -1666,6 +1686,7 @@ app.post('/api/admin/models', requireAuth, async (req: AuthRequest, res: Respons
     name,
     segment_slug,
     image_url,
+    modelo_3d_url,
     hidden,
     labor_price,
     oil_liters,
@@ -1676,6 +1697,7 @@ app.post('/api/admin/models', requireAuth, async (req: AuthRequest, res: Respons
     name?: string;
     segment_slug?: string;
     image_url?: string;
+    modelo_3d_url?: string;
     hidden?: boolean;
     labor_price?: number | null;
     oil_liters?: number | string | null;
@@ -1685,6 +1707,12 @@ app.post('/api/admin/models', requireAuth, async (req: AuthRequest, res: Respons
   };
   if (!name?.trim()) {
     res.status(400).json({ error: 'Nome do modelo é obrigatório.' });
+    return;
+  }
+  if (!isValidModel3dInput(modelo_3d_url)) {
+    res.status(400).json({
+      error: 'Link do modelo 3D inválido. Use uma URL http(s), embed iframe ou caminho relativo.',
+    });
     return;
   }
 
@@ -1699,6 +1727,9 @@ app.post('/api/admin/models', requireAuth, async (req: AuthRequest, res: Respons
       : undefined;
 
     const cleanName = name.trim();
+    const cleanModel3dUrl = normalizeModel3dInput(
+      modelo_3d_url !== undefined ? modelo_3d_url : matchedTemplate?.modelo_3d_url
+    );
     const resolvedTmos =
       Array.isArray(tmo_by_revision) && tmo_by_revision.length > 0
         ? tmo_by_revision
@@ -1711,6 +1742,7 @@ app.post('/api/admin/models', requireAuth, async (req: AuthRequest, res: Respons
           name: cleanName,
           segmentSlug: segment_slug || matchedTemplate?.segment_slug || 'cub_scooter',
           imageUrl: image_url || matchedTemplate?.image_url || '',
+          modelo3dUrl: cleanModel3dUrl,
           hidden: hidden ? 1 : 0,
           sortOrder: Number(maxSort ?? 0) + 1,
           laborPrice: parseOptionalLaborPrice(labor_price),
@@ -1756,11 +1788,12 @@ app.post('/api/admin/models', requireAuth, async (req: AuthRequest, res: Respons
 
 app.put('/api/admin/models/:id', requireAuth, async (req: AuthRequest, res: Response) => {
   const id = Number(req.params.id);
-  const { name, segment_slug, image_url, hidden, labor_price, oil_liters, oil_sale_mode } =
+  const { name, segment_slug, image_url, modelo_3d_url, hidden, labor_price, oil_liters, oil_sale_mode } =
     req.body as {
       name: string;
       segment_slug: string;
       image_url: string;
+      modelo_3d_url?: string;
       hidden: boolean;
       labor_price?: number | null;
       oil_liters?: number | string | null;
@@ -1768,6 +1801,12 @@ app.put('/api/admin/models/:id', requireAuth, async (req: AuthRequest, res: Resp
     };
   if (!name?.trim()) {
     res.status(400).json({ error: 'Nome do modelo é obrigatório.' });
+    return;
+  }
+  if (!isValidModel3dInput(modelo_3d_url)) {
+    res.status(400).json({
+      error: 'Link do modelo 3D inválido. Use uma URL http(s), embed iframe ou caminho relativo.',
+    });
     return;
   }
 
@@ -1779,6 +1818,9 @@ app.put('/api/admin/models/:id', requireAuth, async (req: AuthRequest, res: Resp
       imageUrl: image_url || '',
       hidden: hidden ? 1 : 0,
     };
+    if (modelo_3d_url !== undefined) {
+      updatePayload.modelo3dUrl = normalizeModel3dInput(modelo_3d_url);
+    }
     if (labor_price !== undefined) {
       updatePayload.laborPrice = parseOptionalLaborPrice(labor_price);
     }
@@ -2223,6 +2265,7 @@ app.post('/api/admin/backup/restore', requireAuth, async (req: AuthRequest, res:
             name: String(m.name).trim(),
             segmentSlug: String(m.segment_slug || 'cub_scooter'),
             imageUrl: normalizeRestoredMediaUrl(m.image_url),
+            modelo3dUrl: normalizeModel3dInput(m.modelo_3d_url),
             hidden: m.hidden ? 1 : 0,
             sortOrder: Number(m.sort_order ?? 0),
             laborPrice: parseOptionalLaborPrice(m.labor_price),

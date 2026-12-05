@@ -178,6 +178,7 @@ export function normalizePublicBootstrapData(raw: unknown): PublicBootstrapData 
       name: String(m.name || ''),
       segment_slug: String(m.segment_slug || ''),
       image_url: String(m.image_url || ''),
+      modelo_3d_url: String(m.modelo_3d_url || ''),
       hidden: Boolean(m.hidden),
       sort_order: Number(m.sort_order) || 0,
       labor_price:

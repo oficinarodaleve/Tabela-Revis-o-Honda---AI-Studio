@@ -86,6 +86,7 @@ export interface UpcomingModelTemplate {
   name: string;
   segment_slug: string;
   image_url: string;
+  modelo_3d_url?: string;
   oil_liters: number;
   oil_sale_mode: 'FRACIONADO' | 'LITRO';
   tmo_by_revision: number[];
@@ -99,6 +100,7 @@ export interface MotoModel {
   name: string;
   segment_slug: string;
   image_url: string;
+  modelo_3d_url?: string;
   hidden: boolean;
   sort_order: number;
   labor_price?: number | null;

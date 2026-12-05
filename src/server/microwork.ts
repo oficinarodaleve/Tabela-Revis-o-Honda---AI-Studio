@@ -68,7 +68,11 @@ function extractRenewedTokenFromHeaders(headers: Headers): string {
   return '';
 }
 
-export function captureMicroWorkNewToken(headers: Headers, sourceBase?: string): string {
+export function captureMicroWorkNewToken(
+  headers: Headers,
+  sourceBase?: string,
+  persistToDb = true
+): string {
   const cleaned = extractRenewedTokenFromHeaders(headers);
   if (cleaned) {
     const resolvedBase =
@@ -81,14 +85,17 @@ export function captureMicroWorkNewToken(headers: Headers, sourceBase?: string):
       sourceBase: resolvedBase,
       updatedAt: Date.now(),
     };
-    void persistRuntimeMicroWorkTokenToDb(cleaned);
+    const isTestRuntime = Boolean(process.env.NODE_TEST_CONTEXT) || process.env.NODE_ENV === 'test';
+    if (persistToDb && !isTestRuntime) {
+      void persistRuntimeMicroWorkTokenToDb(cleaned);
+    }
     return cleaned;
   }
   return '';
 }
 
 export function getEffectiveMicroWorkToken(dbToken?: string | null): string {
-  const baseToken = normalizeBearerToken(process.env.MICROWORK_TOKEN || dbToken || '');
+  const baseToken = normalizeBearerToken(dbToken || process.env.MICROWORK_TOKEN || '');
   if (runtimeMicroWorkTokenState?.token) {
     if (
       !baseToken ||
@@ -219,7 +226,9 @@ export async function attemptMicroWorkAuthRecovery(ctx: {
 // Fila/mutex global de sessão MicroWork para impedir chamadas paralelas no mesmo token/cookie (HTTP 409)
 let microWorkSessionTail: Promise<void> = Promise.resolve();
 let lastMicroWorkCallEndedAt = 0;
-export const MICROWORK_MIN_GAP_MS = 350;
+let microWorkConflictCooldownUntil = 0;
+export const MICROWORK_MIN_GAP_MS = 450;
+export const MICROWORK_PRICE_SYNC_GAP_MS = 700;
 export const MICROWORK_409_BACKOFF_DELAYS_MS = [2000, 4000, 8000] as const;
 
 export function enqueueMicroWorkSessionCall<T>(
@@ -232,9 +241,11 @@ export function enqueueMicroWorkSessionCall<T>(
       : MICROWORK_MIN_GAP_MS;
 
   const run = microWorkSessionTail.then(async () => {
-    const elapsed = Date.now() - lastMicroWorkCallEndedAt;
-    if (lastMicroWorkCallEndedAt > 0 && elapsed < gapMs) {
-      await new Promise((resolve) => setTimeout(resolve, gapMs - elapsed));
+    const now = Date.now();
+    const gapTarget = lastMicroWorkCallEndedAt > 0 ? lastMicroWorkCallEndedAt + gapMs : 0;
+    const waitUntil = Math.max(gapTarget, microWorkConflictCooldownUntil);
+    if (waitUntil > now) {
+      await new Promise((resolve) => setTimeout(resolve, waitUntil - now));
     }
     try {
       return await task();
@@ -285,7 +296,7 @@ export async function executeQueuedMicroWorkRequest(params: {
             ...(params.body !== undefined ? { body: params.body } : {}),
             signal: controller.signal,
           });
-          captureMicroWorkNewToken(r.headers, params.baseToken);
+          captureMicroWorkNewToken(r.headers, params.baseToken, !params.fetchImpl);
           const bodyText = await r.text();
           return { resp: r, rawText: bodyText };
         } finally {
@@ -298,11 +309,28 @@ export async function executeQueuedMicroWorkRequest(params: {
     lastResp = resp;
     lastRawText = rawText;
 
-    if (resp.status !== 409 || attempt >= delays.length) {
+    if (resp.status !== 409) {
+      return { resp, rawText, attempts: attempt + 1 };
+    }
+
+    if (attempt >= delays.length) {
+      const tailCooldown = Math.min(2000, delays[delays.length - 1] || 0);
+      if (tailCooldown > 0) {
+        microWorkConflictCooldownUntil = Math.max(
+          microWorkConflictCooldownUntil,
+          Date.now() + tailCooldown
+        );
+      }
       return { resp, rawText, attempts: attempt + 1 };
     }
 
     const waitMs = delays[attempt];
+    if (waitMs > 0) {
+      microWorkConflictCooldownUntil = Math.max(
+        microWorkConflictCooldownUntil,
+        Date.now() + waitMs
+      );
+    }
     console.warn(
       `[MICROWORK QUEUE] HTTP 409${params.logContext ? ` (${params.logContext})` : ''}; aguardando ${waitMs}ms antes da tentativa ${attempt + 2}/${maxAttempts}...`
     );
@@ -337,6 +365,7 @@ export interface PartContingencyInput {
   code: string;
   price: number;
   mode: string;
+  microworkPrice?: number | null;
   manualFallbackPrice?: number | null;
   manualFallbackUpdatedAt?: string | null;
   updatedAt?: string | null;
@@ -364,7 +393,15 @@ export function resolveContingencyFallbackUpdate(
   const currentValidPrice =
     Number.isFinite(Number(part.price)) && Number(part.price) > 0 ? Number(part.price) : null;
 
-  const effectiveFallback = storedFallback ?? currentValidPrice;
+  const validMicroworkPrice =
+    part.microworkPrice !== null &&
+    part.microworkPrice !== undefined &&
+    Number.isFinite(Number(part.microworkPrice)) &&
+    Number(part.microworkPrice) > 0
+      ? Number(part.microworkPrice)
+      : null;
+
+  const effectiveFallback = storedFallback ?? currentValidPrice ?? validMicroworkPrice;
   if (effectiveFallback !== null) {
     const cleanReason = reasonLabel.trim();
     return {
@@ -596,7 +633,7 @@ async function fetchMicroWorkJson(
   url: string,
   headersOrResolver: Record<string, string> | ((effectiveToken: string) => Record<string, string>),
   timeoutMs = 12000,
-  options?: { dbSecretValue?: string | null; baseToken?: string; logContext?: string }
+  options?: { dbSecretValue?: string | null; baseToken?: string; logContext?: string; minGapMs?: number }
 ): Promise<HttpJsonResult> {
   const buildHeaders =
     typeof headersOrResolver === 'function'
@@ -617,6 +654,7 @@ async function fetchMicroWorkJson(
       timeoutMs,
       dbSecretValue: options?.dbSecretValue,
       baseToken: options?.baseToken,
+      minGapMs: options?.minGapMs,
       logContext: options?.logContext,
     });
 
@@ -748,7 +786,7 @@ function parseMicroWorkNumber(val: unknown): number | null {
 export function findExactMercadoriaMatch(
   items: Record<string, unknown>[],
   partCode: string
-): { idMercadoriaBase: string; matchedCode: string } | null {
+): { idMercadoria: string; idMercadoriaBase: string; matchedCode: string } | null {
   const targetTrimmed = partCode.trim().toUpperCase();
   const targetCompact = partCode.replace(/\s+/g, '').trim().toUpperCase();
   const targetNormalized = normalizeCode(partCode);
@@ -764,15 +802,14 @@ export function findExactMercadoriaMatch(
     return value == null ? '' : String(value);
   };
 
-  const readIdBase = (item: Record<string, unknown>): string => {
-    const { value } = getPropertyCaseInsensitive(item, [
-      'IdMercadoriaBase',
-      'IdMercadoria',
-      'Id',
-    ]);
-    if (value === null || value === undefined) return '';
-    const str = String(value).trim();
-    return str && str !== '0' ? str : '';
+  const readFirstNonZeroId = (item: Record<string, unknown>, keys: string[]): string => {
+    for (const key of keys) {
+      const { value } = getPropertyCaseInsensitive(item, [key]);
+      if (value === null || value === undefined) continue;
+      const str = String(value).trim();
+      if (str && str !== '0') return str;
+    }
+    return '';
   };
 
   let matched = items.find((item) => readCode(item).trim().toUpperCase() === targetTrimmed);
@@ -786,47 +823,182 @@ export function findExactMercadoriaMatch(
   }
   if (!matched) return null;
 
-  const idMercadoriaBase = readIdBase(matched);
-  return idMercadoriaBase
-    ? { idMercadoriaBase, matchedCode: readCode(matched).trim() || targetTrimmed }
+  const idMercadoria = readFirstNonZeroId(matched, ['IdMercadoria', 'Id', 'IdMercadoriaBase']);
+  const idMercadoriaBase = readFirstNonZeroId(matched, ['IdMercadoriaBase', 'IdMercadoria', 'Id']);
+  const resolvedId = idMercadoria || idMercadoriaBase;
+  return resolvedId
+    ? {
+        idMercadoria: resolvedId,
+        idMercadoriaBase: idMercadoriaBase || resolvedId,
+        matchedCode: readCode(matched).trim() || targetTrimmed,
+      }
     : null;
+}
+
+function readRecordCompanyId(row: Record<string, unknown>): string {
+  const { value } = getPropertyCaseInsensitive(row, [
+    'IdEmpresa',
+    'EmpresaId',
+    'CodigoEmpresa',
+    'Empresa',
+  ]);
+  if (value === null || value === undefined) return '';
+  return String(value).trim();
+}
+
+function companyIdMatches(rowCompany: string, companyId: string): boolean {
+  if (!rowCompany) return false;
+  if (rowCompany === companyId) return true;
+  const targetCompanyNum = Number(companyId);
+  const rowCompanyNum = Number(rowCompany);
+  return (
+    Number.isFinite(targetCompanyNum) &&
+    Number.isFinite(rowCompanyNum) &&
+    rowCompanyNum === targetCompanyNum
+  );
+}
+
+function unwrapSingleDetailObject(payload: unknown): Record<string, unknown> | null {
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return null;
+  let current = payload as Record<string, unknown>;
+  const wrapperKeys = [
+    'data',
+    'Data',
+    'result',
+    'Result',
+    'resultado',
+    'Resultado',
+    'value',
+    'Mercadoria',
+    'mercadoria',
+    'Registro',
+    'registro',
+  ];
+  for (let depth = 0; depth < 3; depth += 1) {
+    const hasValorBaseVenda = getPropertyCaseInsensitive(current, ['ValorBaseVenda']).found;
+    if (hasValorBaseVenda) break;
+    let unwrapped: Record<string, unknown> | null = null;
+    for (const key of wrapperKeys) {
+      const candidate = current[key];
+      if (candidate && typeof candidate === 'object' && !Array.isArray(candidate)) {
+        unwrapped = candidate as Record<string, unknown>;
+        break;
+      }
+    }
+    if (!unwrapped) break;
+    current = unwrapped;
+  }
+  return current;
+}
+
+function readValorBaseVendaFromObjectTree(
+  obj: Record<string, unknown>
+): { foundBaseKey: boolean; salePrice: number | null } {
+  const baseVendaProp = getPropertyCaseInsensitive(obj, ['ValorBaseVenda']);
+  if (baseVendaProp.found) {
+    const parsed = parseMicroWorkNumber(baseVendaProp.value);
+    return {
+      foundBaseKey: true,
+      salePrice: parsed !== null && parsed > 0 ? Number(parsed.toFixed(2)) : null,
+    };
+  }
+
+  const nestedSectionKeys = [
+    'Valores',
+    'valores',
+    'Valor',
+    'valor',
+    'Preco',
+    'preco',
+    'Precos',
+    'precos',
+    'DadosGerenciais',
+    'dadosGerenciais',
+    'Financeiro',
+    'financeiro',
+    'Comercial',
+    'comercial',
+    'Detalhe',
+    'detalhe',
+    'Detalhes',
+    'detalhes',
+    'MercadoriaEmpresa',
+    'mercadoriaEmpresa',
+  ];
+  for (const key of nestedSectionKeys) {
+    const nested = obj[key];
+    if (nested && typeof nested === 'object' && !Array.isArray(nested)) {
+      const nestedBase = getPropertyCaseInsensitive(nested as Record<string, unknown>, [
+        'ValorBaseVenda',
+      ]);
+      if (nestedBase.found) {
+        const parsed = parseMicroWorkNumber(nestedBase.value);
+        return {
+          foundBaseKey: true,
+          salePrice: parsed !== null && parsed > 0 ? Number(parsed.toFixed(2)) : null,
+        };
+      }
+    }
+  }
+
+  return { foundBaseKey: false, salePrice: null };
 }
 
 export function extractValorBaseVendaForCompany(
   payload: unknown,
   companyId: string
 ): { salePrice: number | null; companyMatched: boolean } {
+  // 1. Se for objeto de detalhe gerencial (obtermercadoria/{idMercadoria}), inspeciona primeiro o registro principal e seus sub-blocos
+  const detailObj = unwrapSingleDetailObject(payload);
+  if (detailObj) {
+    const detailCompany = readRecordCompanyId(detailObj);
+    const detailCompanyOk = !detailCompany || companyIdMatches(detailCompany, companyId);
+
+    if (detailCompanyOk) {
+      const directBase = readValorBaseVendaFromObjectTree(detailObj);
+      if (directBase.foundBaseKey) {
+        return { salePrice: directBase.salePrice, companyMatched: true };
+      }
+    }
+
+    // Verifica arrays aninhados por empresa (ex.: GridSaldo, Saldos, Empresas, MercadoriaEmpresas, Precos)
+    const nestedCompanyArrayKeys = [
+      'GridSaldo',
+      'gridSaldo',
+      'Saldos',
+      'saldos',
+      'MercadoriaEmpresas',
+      'mercadoriaEmpresas',
+      'Empresas',
+      'empresas',
+      'Precos',
+      'precos',
+      'ListaPrecos',
+      'listaPrecos',
+    ];
+    for (const arrKey of nestedCompanyArrayKeys) {
+      if (Array.isArray(detailObj[arrKey])) {
+        const nestedRes = extractValorBaseVendaForCompany(detailObj[arrKey], companyId);
+        if (nestedRes.companyMatched) {
+          return nestedRes;
+        }
+      }
+    }
+
+    if (!detailCompanyOk) {
+      return { salePrice: null, companyMatched: false };
+    }
+  }
+
   const rows = unwrapArray(payload);
   if (rows.length === 0) {
     return { salePrice: null, companyMatched: false };
   }
 
-  const readCompanyId = (row: Record<string, unknown>): string => {
-    const { value } = getPropertyCaseInsensitive(row, [
-      'IdEmpresa',
-      'EmpresaId',
-      'CodigoEmpresa',
-      'Empresa',
-    ]);
-    if (value === null || value === undefined) return '';
-    return String(value).trim();
-  };
-
-  const targetCompanyNum = Number(companyId);
-  let targetRow = rows.find((row) => {
-    const rowCompany = readCompanyId(row);
-    if (!rowCompany) return false;
-    if (rowCompany === companyId) return true;
-    const rowCompanyNum = Number(rowCompany);
-    return (
-      Number.isFinite(targetCompanyNum) &&
-      Number.isFinite(rowCompanyNum) &&
-      rowCompanyNum === targetCompanyNum
-    );
-  });
+  let targetRow = rows.find((row) => companyIdMatches(readRecordCompanyId(row), companyId));
 
   if (!targetRow) {
-    const anyHasCompanyId = rows.some((row) => readCompanyId(row) !== '');
+    const anyHasCompanyId = rows.some((row) => readRecordCompanyId(row) !== '');
     if (!anyHasCompanyId) {
       targetRow = rows[0];
     }
@@ -837,13 +1009,9 @@ export function extractValorBaseVendaForCompany(
   }
 
   // Lê prioritariamente ValorBaseVenda (ou valorbasevenda); só recorre a aliases de venda se a chave não existir no registro
-  const baseVendaProp = getPropertyCaseInsensitive(targetRow, ['ValorBaseVenda']);
-  if (baseVendaProp.found) {
-    const parsed = parseMicroWorkNumber(baseVendaProp.value);
-    if (parsed !== null && parsed > 0) {
-      return { salePrice: Number(parsed.toFixed(2)), companyMatched: true };
-    }
-    return { salePrice: null, companyMatched: true };
+  const directBase = readValorBaseVendaFromObjectTree(targetRow);
+  if (directBase.foundBaseKey) {
+    return { salePrice: directBase.salePrice, companyMatched: true };
   }
 
   const fallbackProp = getPropertyCaseInsensitive(targetRow, [
@@ -861,12 +1029,54 @@ export function extractValorBaseVendaForCompany(
   return { salePrice: null, companyMatched: true };
 }
 
+export function buildObterMercadoriaUrl(
+  baseUrl: string,
+  idMercadoria: string,
+  variant: 'consultagerencial' | 'direct' = 'consultagerencial'
+): string {
+  const safeBase = baseUrl.replace(/\/+$/, '');
+  const encodedId = encodeURIComponent(idMercadoria);
+  return variant === 'direct'
+    ? `${safeBase}/api/mercadoria/obtermercadoria/${encodedId}`
+    : `${safeBase}/api/mercadoria/consultagerencial/obtermercadoria/${encodedId}`;
+}
+
+let inFlightConnectionTestPromise: Promise<MicroWorkConnectionTestResult> | null = null;
+
+export function isMicroWorkTestRunning(): boolean {
+  return inFlightConnectionTestPromise !== null;
+}
+
 export async function testMicroWorkConnection(params: {
   baseUrl?: string | null;
   schema?: string | null;
   companyId?: string | number | null;
   token?: string | null;
 }): Promise<MicroWorkConnectionTestResult> {
+  if (isPriceSyncRunning()) {
+    return {
+      ok: false,
+      status: 409,
+      message:
+        'Já existe uma sincronização de preços em andamento. Aguarde a conclusão antes de testar a conexão.',
+    };
+  }
+  if (isBoxSyncLocked()) {
+    return {
+      ok: false,
+      status: 409,
+      message:
+        'Já existe uma sincronização do BOX em andamento. Aguarde alguns segundos antes de testar a conexão.',
+    };
+  }
+  if (inFlightConnectionTestPromise) {
+    return {
+      ok: false,
+      status: 409,
+      message: 'Já existe um teste de conexão em andamento. Aguarde a conclusão.',
+    };
+  }
+
   let baseUrl: string;
   try {
     baseUrl = normalizeMicroWorkBaseUrl(params.baseUrl);
@@ -889,31 +1099,54 @@ export async function testMicroWorkConnection(params: {
     };
   }
 
+  const cookie = sanitizeMicroWorkCookie(process.env.MICROWORK_COOKIE);
   const testUrl = `${baseUrl}/api/mercadoria/obtermercadoriascomboboxsimples?texto=${encodeURIComponent(
     MICROWORK_TEST_PART_CODE
   )}&idEmpresa=${encodeURIComponent(companyId)}`;
 
-  const headers = buildMicroWorkHeaders(token, schema);
-  const result = await fetchMicroWorkJson(testUrl, headers, 12000);
+  const runPromise = (async (): Promise<MicroWorkConnectionTestResult> => {
+    const result = await fetchMicroWorkJson(
+      testUrl,
+      (effectiveToken: string) => {
+        const h = buildMicroWorkHeaders(effectiveToken || token, schema);
+        if (cookie) h.Cookie = cookie;
+        return h;
+      },
+      12000,
+      {
+        dbSecretValue: token,
+        baseToken: token,
+        minGapMs: MICROWORK_PRICE_SYNC_GAP_MS,
+        logContext: 'test-connection',
+      }
+    );
 
-  if (!result.ok) {
+    if (!result.ok) {
+      return {
+        ok: false,
+        status: result.status,
+        message: result.errorMessage || 'Falha ao consultar API MicroWork.',
+      };
+    }
+
+    const items = unwrapArray(result.data);
+    const matched = findExactMercadoriaMatch(items, MICROWORK_TEST_PART_CODE);
+
     return {
-      ok: false,
+      ok: true,
       status: result.status,
-      message: result.errorMessage || 'Falha ao consultar API MicroWork.',
+      message: matched
+        ? `Conexão OK (HTTP ${result.status}) · Schema "${schema}" · Empresa ${companyId} · Item teste ${MICROWORK_TEST_PART_CODE} localizado (IdMercadoria: ${matched.idMercadoria}, IdMercadoriaBase: ${matched.idMercadoriaBase}).`
+        : `Conexão OK (HTTP ${result.status}) · Schema "${schema}" · Empresa ${companyId} · ${items.length} registro(s) retornado(s) para texto=${MICROWORK_TEST_PART_CODE}.`,
     };
-  }
+  })().finally(() => {
+    if (inFlightConnectionTestPromise === runPromise) {
+      inFlightConnectionTestPromise = null;
+    }
+  });
 
-  const items = unwrapArray(result.data);
-  const matched = findExactMercadoriaMatch(items, MICROWORK_TEST_PART_CODE);
-
-  return {
-    ok: true,
-    status: result.status,
-    message: matched
-      ? `Conexão OK (HTTP ${result.status}) · Schema "${schema}" · Empresa ${companyId} · Item teste ${MICROWORK_TEST_PART_CODE} localizado (IdMercadoriaBase: ${matched.idMercadoriaBase}).`
-      : `Conexão OK (HTTP ${result.status}) · Schema "${schema}" · Empresa ${companyId} · ${items.length} registro(s) retornado(s) para texto=${MICROWORK_TEST_PART_CODE}.`,
-  };
+  inFlightConnectionTestPromise = runPromise;
+  return runPromise;
 }
 
 type PartLookupStatus =
@@ -931,11 +1164,40 @@ interface PartLookupOutcome {
   outcomeType: PartLookupStatus;
   salePrice: number | null;
   errorDetail?: string;
+  isConflict?: boolean;
   fatalError?: string;
   fatalStatus?: number;
 }
 
+let inFlightPriceSyncPromise: Promise<SyncResult> | null = null;
+
+export function isPriceSyncRunning(): boolean {
+  return inFlightPriceSyncPromise !== null;
+}
+
 export async function syncMicroWorkPrices(manualTrigger = false): Promise<SyncResult> {
+  if (inFlightPriceSyncPromise) {
+    console.log('[PRECOS SYNC] Reaproveitando sincronização de preços já em andamento.');
+    return inFlightPriceSyncPromise;
+  }
+
+  const runPromise = runSyncMicroWorkPricesInternal(manualTrigger).finally(() => {
+    if (inFlightPriceSyncPromise === runPromise) {
+      inFlightPriceSyncPromise = null;
+    }
+  });
+
+  inFlightPriceSyncPromise = runPromise;
+  return runPromise;
+}
+
+async function runSyncMicroWorkPricesInternal(manualTrigger = false): Promise<SyncResult> {
+  // Impede execução simultânea com sincronização do BOX ou teste de conexão em andamento
+  const concurrentWaitDeadline = Date.now() + 15_000;
+  while ((isBoxSyncLocked() || isMicroWorkTestRunning()) && Date.now() < concurrentWaitDeadline) {
+    await new Promise((resolve) => setTimeout(resolve, 500));
+  }
+
   const nowIso = new Date().toISOString();
   await ensureDatabaseSeeded();
 
@@ -970,6 +1232,7 @@ export async function syncMicroWorkPrices(manualTrigger = false): Promise<SyncRe
       code: parts.code,
       price: parts.price,
       mode: parts.mode,
+      microworkPrice: parts.microworkPrice,
       manualFallbackPrice: parts.manualFallbackPrice,
       manualFallbackUpdatedAt: parts.manualFallbackUpdatedAt,
       updatedAt: parts.updatedAt,
@@ -981,9 +1244,25 @@ export async function syncMicroWorkPrices(manualTrigger = false): Promise<SyncRe
     await db.transaction(async (tx) => {
       for (const part of allParts) {
         if (part.mode === 'manual') {
+          const manualFallback =
+            part.manualFallbackPrice !== null &&
+            part.manualFallbackPrice !== undefined &&
+            Number(part.manualFallbackPrice) > 0
+              ? Number(part.manualFallbackPrice)
+              : Number(part.price) > 0
+                ? Number(part.price)
+                : null;
           await tx
             .update(parts)
-            .set({ syncStatus: 'Manual (preservado)' })
+            .set({
+              syncStatus: 'Manual (preservado)',
+              ...(manualFallback !== null && (part.manualFallbackPrice === null || Number(part.manualFallbackPrice) <= 0)
+                ? {
+                    manualFallbackPrice: manualFallback,
+                    manualFallbackUpdatedAt: part.updatedAt || nowIso,
+                  }
+                : {}),
+            })
             .where(eq(parts.code, part.code));
           continue;
         }
@@ -1062,9 +1341,10 @@ export async function syncMicroWorkPrices(manualTrigger = false): Promise<SyncRe
 
   const fetchWithAuthRecovery = async (url: string, logContext: string): Promise<HttpJsonResult> => {
     const tokenBefore = getEffectiveMicroWorkToken(row?.secretValue);
-    let res = await fetchMicroWorkJson(url, buildPriceSyncHeaders, 12000, {
+    let res = await fetchMicroWorkJson(url, buildPriceSyncHeaders, 15000, {
       dbSecretValue: row?.secretValue,
       baseToken,
+      minGapMs: MICROWORK_PRICE_SYNC_GAP_MS,
       logContext,
     });
     if (!res.ok && (res.status === 401 || res.status === 403)) {
@@ -1087,10 +1367,11 @@ export async function syncMicroWorkPrices(manualTrigger = false): Promise<SyncRe
             if (cookie) h.Cookie = cookie;
             return h;
           },
-          12000,
+          15000,
           {
             dbSecretValue: row?.secretValue,
             baseToken,
+            minGapMs: MICROWORK_PRICE_SYNC_GAP_MS,
             logContext: `${logContext}-recovery`,
           }
         );
@@ -1101,6 +1382,7 @@ export async function syncMicroWorkPrices(manualTrigger = false): Promise<SyncRe
 
   const outcomes: PartLookupOutcome[] = [];
   let fatalAbort: { message: string; status?: number } | null = null;
+  let detailPathVariant: 'consultagerencial' | 'direct' = 'consultagerencial';
 
   const lookupSinglePart = async (part: {
     code: string;
@@ -1137,7 +1419,7 @@ export async function syncMicroWorkPrices(manualTrigger = false): Promise<SyncRe
       new Set([compactCode || cleanTrimmed, canonicalCode].filter(Boolean))
     );
 
-    let match: { idMercadoriaBase: string; matchedCode: string } | null = null;
+    let match: { idMercadoria: string; idMercadoriaBase: string; matchedCode: string } | null = null;
 
     for (const queryVariant of searchVariants) {
       const step1Url = `${baseUrl}/api/mercadoria/obtermercadoriascomboboxsimples?texto=${encodeURIComponent(
@@ -1162,6 +1444,7 @@ export async function syncMicroWorkPrices(manualTrigger = false): Promise<SyncRe
           currentPrice: part.price,
           outcomeType: 'request_error',
           salePrice: null,
+          isConflict: step1.status === 409,
           errorDetail: step1.errorMessage,
         };
       }
@@ -1181,11 +1464,29 @@ export async function syncMicroWorkPrices(manualTrigger = false): Promise<SyncRe
       };
     }
 
-    // Passo 2: Obter ValorBaseVenda em consultagerencial/obtergridsaldo/{IdMercadoriaBase}/{idEmpresa}/true/true/true
-    const step2Url = `${baseUrl}/api/mercadoria/consultagerencial/obtergridsaldo/${encodeURIComponent(
-      match.idMercadoriaBase
-    )}/${encodeURIComponent(companyId)}/true/true/true`;
-    const step2 = await fetchWithAuthRecovery(step2Url, `saldo:${part.code}`);
+    // Passo 2: Obter ValorBaseVenda no detalhe gerencial da mercadoria (obtermercadoria/{idMercadoria})
+    const step2Url = buildObterMercadoriaUrl(baseUrl, match.idMercadoria, detailPathVariant);
+    let step2 = await fetchWithAuthRecovery(step2Url, `mercadoria:${part.code}`);
+
+    // Fallback pontual caso o caminho da rota no tenant seja /api/mercadoria/obtermercadoria/{idMercadoria}
+    if (!step2.ok && (step2.status === 404 || step2.status === 405)) {
+      if (detailPathVariant === 'consultagerencial') {
+        const directUrl = buildObterMercadoriaUrl(baseUrl, match.idMercadoria, 'direct');
+        const directRes = await fetchWithAuthRecovery(directUrl, `mercadoria-direct:${part.code}`);
+        if (directRes.ok || (directRes.status !== 404 && directRes.status !== 405)) {
+          detailPathVariant = 'direct';
+          step2 = directRes;
+        }
+      }
+      if (!step2.ok && step2.status === 404 && match.idMercadoriaBase !== match.idMercadoria) {
+        const baseIdUrl = buildObterMercadoriaUrl(baseUrl, match.idMercadoriaBase, detailPathVariant);
+        const baseIdRes = await fetchWithAuthRecovery(baseIdUrl, `mercadoria-base:${part.code}`);
+        if (baseIdRes.ok || baseIdRes.status !== 404) {
+          step2 = baseIdRes;
+        }
+      }
+    }
+
     if (!step2.ok) {
       if (step2.status === 401 || step2.status === 403) {
         return {
@@ -1204,6 +1505,7 @@ export async function syncMicroWorkPrices(manualTrigger = false): Promise<SyncRe
         currentPrice: part.price,
         outcomeType: 'request_error',
         salePrice: null,
+        isConflict: step2.status === 409,
         errorDetail: step2.errorMessage,
       };
     }
@@ -1238,17 +1540,68 @@ export async function syncMicroWorkPrices(manualTrigger = false): Promise<SyncRe
     };
   };
 
-  // Execução estritamente sequencial (1 peça por vez na fila global) para evitar HTTP 409
-  for (const part of allParts) {
+  // Execução estritamente sequencial (1 peça por vez na fila global) com pausa progressiva em caso de HTTP 409
+  let consecutiveConflictParts = 0;
+  let abortedDueToConflict = false;
+  for (let i = 0; i < allParts.length; i += 1) {
+    const part = allParts[i];
     const outcome = await lookupSinglePart(part);
     outcomes.push(outcome);
     if (outcome.fatalError) {
       fatalAbort = { message: outcome.fatalError, status: outcome.fatalStatus };
+      // Preenche os itens restantes com o motivo da falha para que nenhum item atualizado até aqui seja descartado
+      const remainingReason =
+        outcome.fatalStatus === 401
+          ? 'HTTP 401 (token expirado/inválido)'
+          : 'HTTP 403 (sem permissão)';
+      for (let j = i + 1; j < allParts.length; j += 1) {
+        const rem = allParts[j];
+        outcomes.push({
+          code: rem.code,
+          mode: rem.mode,
+          currentPrice: rem.price,
+          outcomeType: rem.mode === 'manual' ? 'manual' : 'request_error',
+          salePrice: null,
+          errorDetail: remainingReason,
+        });
+      }
       break;
+    }
+
+    if (outcome.isConflict) {
+      consecutiveConflictParts += 1;
+      if (consecutiveConflictParts >= 3) {
+        abortedDueToConflict = true;
+        console.warn(
+          '[PRECOS SYNC] Interrompendo consultas restantes após 3 peças consecutivas com HTTP 409; aplicando contingência nos itens pendentes.'
+        );
+        for (let j = i + 1; j < allParts.length; j += 1) {
+          const rem = allParts[j];
+          outcomes.push({
+            code: rem.code,
+            mode: rem.mode,
+            currentPrice: rem.price,
+            outcomeType: rem.mode === 'manual' ? 'manual' : 'request_error',
+            salePrice: null,
+            isConflict: true,
+            errorDetail: 'HTTP 409 (token bloqueado por acesso simultâneo no MicroWork)',
+          });
+        }
+        break;
+      }
+      await new Promise((resolve) => setTimeout(resolve, consecutiveConflictParts * 3000));
+    } else if (outcome.outcomeType !== 'manual') {
+      consecutiveConflictParts = 0;
+      if (i < allParts.length - 1) {
+        await new Promise((resolve) => setTimeout(resolve, MICROWORK_PRICE_SYNC_GAP_MS));
+      }
     }
   }
 
-  if (fatalAbort) {
+  const hasPartialUpdatesBeforeAuthFailure =
+    Boolean(fatalAbort) && outcomes.some((o) => o.outcomeType === 'updated');
+
+  if (fatalAbort && !hasPartialUpdatesBeforeAuthFailure) {
     const reasonLabel =
       fatalAbort.status === 401
         ? 'HTTP 401 (token expirado/inválido)'
@@ -1288,6 +1641,7 @@ export async function syncMicroWorkPrices(manualTrigger = false): Promise<SyncRe
         code: outcome.code,
         price: outcome.currentPrice,
         mode: outcome.mode,
+        microworkPrice: null,
         manualFallbackPrice: null,
         manualFallbackUpdatedAt: null,
         updatedAt: nowIso,
@@ -1296,9 +1650,27 @@ export async function syncMicroWorkPrices(manualTrigger = false): Promise<SyncRe
       if (outcome.outcomeType === 'manual') {
         preservedCount += 1;
         manualCount += 1;
+        const manualFallback =
+          partRecord.manualFallbackPrice !== null &&
+          partRecord.manualFallbackPrice !== undefined &&
+          Number(partRecord.manualFallbackPrice) > 0
+            ? Number(partRecord.manualFallbackPrice)
+            : Number(partRecord.price) > 0
+              ? Number(partRecord.price)
+              : null;
         await tx
           .update(parts)
-          .set({ syncStatus: 'Manual (preservado)' })
+          .set({
+            syncStatus: 'Manual (preservado)',
+            ...(manualFallback !== null &&
+            (partRecord.manualFallbackPrice === null ||
+              Number(partRecord.manualFallbackPrice) <= 0)
+              ? {
+                  manualFallbackPrice: manualFallback,
+                  manualFallbackUpdatedAt: partRecord.updatedAt || nowIso,
+                }
+              : {}),
+          })
           .where(eq(parts.code, outcome.code));
         continue;
       }
@@ -1375,6 +1747,9 @@ export async function syncMicroWorkPrices(manualTrigger = false): Promise<SyncRe
   const formatList = (codes: string[]) => codes.join(', ');
 
   const reasons: string[] = [];
+  if (abortedDueToConflict) {
+    reasons.push('Concorrência HTTP 409 persistente após tentativas de espera');
+  }
   if (manualCount > 0) reasons.push(`Manual: ${manualCount}`);
   if (contingencyCount > 0) {
     reasons.push(`Contingência ativa (${contingencyCount}): ${formatList(contingencyCodes)}`);
@@ -1404,7 +1779,7 @@ export async function syncMicroWorkPrices(manualTrigger = false): Promise<SyncRe
   const message = `Sincronização concluída (${schema} · Empresa ${companyId}): ${updatedCount} atualizada(s), ${preservedCount} preservada(s).${reasonSummary}`;
 
   const syncResult: SyncResult = {
-    success: !allAutoErrored,
+    success: !allAutoErrored && !abortedDueToConflict,
     timestamp: nowIso,
     updatedCount,
     preservedCount,
