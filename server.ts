@@ -322,6 +322,7 @@ function formatPartRow(row: typeof parts.$inferSelect) {
     price: Number(row.price),
     mode: row.mode === 'manual' ? 'manual' : 'auto',
     is_optional: Boolean(row.isOptional),
+    descricao_recomendacao: row.descricaoRecomendacao || '',
     microwork_price:
       row.microworkPrice !== null && row.microworkPrice !== undefined
         ? Number(row.microworkPrice)
@@ -1408,6 +1409,7 @@ app.post('/api/admin/parts', requireAuth, async (req: AuthRequest, res: Response
     manual_fallback_price,
     mode,
     is_optional,
+    descricao_recomendacao,
   } = req.body as {
     code?: string;
     description?: string;
@@ -1417,6 +1419,7 @@ app.post('/api/admin/parts', requireAuth, async (req: AuthRequest, res: Response
     manual_fallback_price?: number | null;
     mode?: string;
     is_optional?: boolean;
+    descricao_recomendacao?: string;
   };
 
   if (!code?.trim() || !description?.trim()) {
@@ -1451,6 +1454,10 @@ app.post('/api/admin/parts', requireAuth, async (req: AuthRequest, res: Response
           ? 'Contingência inicial salva (aguardando sync)'
           : 'Aguardando sync';
     const cleanUnit = (unit || 'UN').trim().toUpperCase().slice(0, 16) || 'UN';
+    const cleanDescRecomendacao =
+      typeof descricao_recomendacao === 'string'
+        ? descricao_recomendacao.trim().slice(0, 600)
+        : '';
 
     const [created] = await db.transaction(async (tx) => {
       const inserted = await tx
@@ -1463,6 +1470,7 @@ app.post('/api/admin/parts', requireAuth, async (req: AuthRequest, res: Response
           price: numPrice,
           mode: partMode,
           isOptional: is_optional ? 1 : 0,
+          descricaoRecomendacao: cleanDescRecomendacao,
           microworkPrice: null,
           manualFallbackPrice: effectiveFallback,
           manualFallbackUpdatedAt: effectiveFallback !== null ? nowIso : null,
@@ -1500,6 +1508,7 @@ app.put('/api/admin/parts/batch', requireAuth, async (req: AuthRequest, res: Res
       apply_contingency?: boolean;
       mode: 'auto' | 'manual';
       is_optional: boolean;
+      descricao_recomendacao?: string;
     }>;
   };
 
@@ -1576,6 +1585,11 @@ app.put('/api/admin/parts/batch', requireAuth, async (req: AuthRequest, res: Res
           nextStatus = 'Atualizado no Gestor';
         }
 
+        const cleanDescRecomendacao =
+          c.descricao_recomendacao !== undefined
+            ? String(c.descricao_recomendacao || '').trim().slice(0, 600)
+            : oldPart?.descricaoRecomendacao || '';
+
         if (nextCode !== origCode) {
           const linkedRevParts = await tx
             .select()
@@ -1590,6 +1604,7 @@ app.put('/api/admin/parts/batch', requireAuth, async (req: AuthRequest, res: Res
               price: effectivePrice,
               mode: nextMode,
               isOptional: c.is_optional ? 1 : 0,
+              descricaoRecomendacao: cleanDescRecomendacao,
               microworkPrice: oldPart.microworkPrice,
               manualFallbackPrice: nextFallback,
               manualFallbackUpdatedAt: nextFallbackUpdatedAt,
@@ -1613,6 +1628,7 @@ app.put('/api/admin/parts/batch', requireAuth, async (req: AuthRequest, res: Res
               price: effectivePrice,
               mode: nextMode,
               isOptional: c.is_optional ? 1 : 0,
+              descricaoRecomendacao: cleanDescRecomendacao,
               manualFallbackPrice: nextFallback,
               manualFallbackUpdatedAt: nextFallbackUpdatedAt,
               syncStatus: nextStatus,
@@ -2226,6 +2242,10 @@ app.post('/api/admin/backup/restore', requireAuth, async (req: AuthRequest, res:
             price: rowPrice,
             mode: p.mode === 'manual' ? 'manual' : 'auto',
             isOptional: p.is_optional ? 1 : 0,
+            descricaoRecomendacao:
+              typeof p.descricao_recomendacao === 'string'
+                ? p.descricao_recomendacao.trim().slice(0, 600)
+                : '',
             microworkPrice: p.microwork_price != null ? Number(p.microwork_price) : null,
             manualFallbackPrice: restoredFallback,
             manualFallbackUpdatedAt: restoredFallbackUpdatedAt,
@@ -2244,6 +2264,7 @@ app.post('/api/admin/backup/restore', requireAuth, async (req: AuthRequest, res:
                 price: rowValues.price,
                 mode: rowValues.mode,
                 isOptional: rowValues.isOptional,
+                descricaoRecomendacao: rowValues.descricaoRecomendacao,
                 microworkPrice: rowValues.microworkPrice,
                 manualFallbackPrice: rowValues.manualFallbackPrice,
                 manualFallbackUpdatedAt: rowValues.manualFallbackUpdatedAt,

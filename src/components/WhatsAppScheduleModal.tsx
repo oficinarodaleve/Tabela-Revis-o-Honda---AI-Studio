@@ -6,11 +6,13 @@ import {
   ComputedRevisionSummary,
   LABOR_POLICY_TEXTS,
   comparePartNamesPT,
+  computeRevisionTotalWithSelectedOptionals,
   formatBRL,
   formatLitersPT,
   formatTmoHours,
   getLaborBadgeText,
   isFreeLaborRevision,
+  stripOptionalTag,
 } from '../utils/pricing';
 import { formatKmPT } from '../utils/revisionCalculator';
 import {
@@ -29,6 +31,7 @@ interface WhatsAppScheduleModalProps {
   revisionSubtitle?: string;
   summary: ComputedRevisionSummary;
   initialIncludeOptionals: boolean;
+  initialSelectedOptionalCodes?: string[];
   units: UnitLocation[];
   language?: SiteLanguage;
   darkMode?: boolean;
@@ -44,6 +47,7 @@ export function WhatsAppScheduleModal({
   revisionSubtitle,
   summary,
   initialIncludeOptionals,
+  initialSelectedOptionalCodes,
   units,
   language = 'pt',
   darkMode = false,
@@ -55,7 +59,21 @@ export function WhatsAppScheduleModal({
   const [selectedUnitId, setSelectedUnitId] = useState<string>(
     units[0]?.id || 'vitoria-da-conquista'
   );
-  const [includeOptionals, setIncludeOptionals] = useState<boolean>(initialIncludeOptionals);
+  const optionalItems = useMemo(
+    () => summary.items.filter(({ part }) => part.is_optional),
+    [summary.items]
+  );
+  const [selectedOptionalCodes, setSelectedOptionalCodes] = useState<Set<string>>(() => {
+    if (initialSelectedOptionalCodes !== undefined) {
+      return new Set(initialSelectedOptionalCodes);
+    }
+    if (initialIncludeOptionals) {
+      return new Set(
+        summary.items.filter(({ part }) => part.is_optional).map(({ part }) => part.code)
+      );
+    }
+    return new Set();
+  });
   const [sending, setSending] = useState<boolean>(false);
   const modalCaptureRef = useRef<HTMLDivElement | null>(null);
 
@@ -63,10 +81,28 @@ export function WhatsAppScheduleModal({
     preloadHtml2Canvas();
   }, []);
 
-  const hasOptionals = useMemo(
-    () => summary.items.some(({ part }) => part.is_optional),
-    [summary.items]
-  );
+  const hasOptionals = optionalItems.length > 0;
+  const allOptionalsSelected =
+    hasOptionals && optionalItems.every(({ part }) => selectedOptionalCodes.has(part.code));
+  const includeOptionals =
+    hasOptionals && optionalItems.some(({ part }) => selectedOptionalCodes.has(part.code));
+
+  const toggleAllOptionals = (checked: boolean) => {
+    if (checked) {
+      setSelectedOptionalCodes(new Set(optionalItems.map(({ part }) => part.code)));
+    } else {
+      setSelectedOptionalCodes(new Set());
+    }
+  };
+
+  const toggleSingleOptional = (code: string) => {
+    setSelectedOptionalCodes((prev) => {
+      const next = new Set(prev);
+      if (next.has(code)) next.delete(code);
+      else next.add(code);
+      return next;
+    });
+  };
 
   const selectedUnit = useMemo(
     () => units.find((u) => u.id === selectedUnitId) || units[0],
@@ -76,14 +112,15 @@ export function WhatsAppScheduleModal({
   const activeItems = useMemo(
     () =>
       summary.items
-        .filter(({ part }) => (includeOptionals ? true : !part.is_optional))
+        .filter(({ part }) => !part.is_optional || selectedOptionalCodes.has(part.code))
         .sort((a, b) => comparePartNamesPT(a.part.description, b.part.description)),
-    [summary.items, includeOptionals]
+    [summary.items, selectedOptionalCodes]
   );
 
-  const estimatedTotal = includeOptionals
-    ? summary.totalWithOptionals
-    : summary.totalWithoutOptionals;
+  const estimatedTotal = useMemo(
+    () => computeRevisionTotalWithSelectedOptionals(summary, selectedOptionalCodes),
+    [summary, selectedOptionalCodes]
+  );
 
   const isFreeLabor = isFreeLaborRevision(revisionNumber);
   const laborTexts = LABOR_POLICY_TEXTS[language] || LABOR_POLICY_TEXTS.pt;
@@ -110,6 +147,7 @@ export function WhatsAppScheduleModal({
         revisionSubtitle,
         summary,
         includeOptionals,
+        selectedOptionalCodes: Array.from(selectedOptionalCodes),
         unit: unitSnapshot,
         calculatorContext,
       });
@@ -121,6 +159,7 @@ export function WhatsAppScheduleModal({
         revisionSubtitle,
         summary,
         includeOptionals,
+        selectedOptionalCodes: Array.from(selectedOptionalCodes),
         unit: unitSnapshot,
         includeDownloadedImageNote: false,
         calculatorContext,
@@ -291,14 +330,50 @@ export function WhatsAppScheduleModal({
                   <input
                     type="checkbox"
                     disabled={sending}
-                    checked={includeOptionals}
-                    onChange={(e) => setIncludeOptionals(e.target.checked)}
+                    checked={allOptionalsSelected}
+                    onChange={(e) => toggleAllOptionals(e.target.checked)}
                     className="h-3.5 w-3.5 rounded accent-brand"
                   />
                   {dict.modalIncludeOptionals}
                 </label>
               )}
             </div>
+
+            {hasOptionals && (
+              <div
+                data-html2canvas-ignore="true"
+                className="mt-2.5 flex flex-wrap gap-1.5 border-b border-border/70 pb-2.5"
+              >
+                {optionalItems.map(({ part, lineTotal }) => {
+                  const isChecked = selectedOptionalCodes.has(part.code);
+                  const cleanDesc = stripOptionalTag(
+                    translatePartDescription(part.description, language)
+                  );
+                  return (
+                    <label
+                      key={`opt-toggle-${part.code}`}
+                      className={`inline-flex cursor-pointer items-center gap-1.5 rounded-lg border px-2 py-1 text-[11px] font-medium transition-colors ${
+                        isChecked
+                          ? 'border-brand/35 bg-brand-soft/60 text-ink'
+                          : 'border-border bg-card text-ink-muted'
+                      }`}
+                    >
+                      <input
+                        type="checkbox"
+                        disabled={sending}
+                        checked={isChecked}
+                        onChange={() => toggleSingleOptional(part.code)}
+                        className="h-3 w-3 rounded accent-brand"
+                      />
+                      <span>{cleanDesc}</span>
+                      <span className="font-mono text-[10px] opacity-80">
+                        ({formatBRL(lineTotal)})
+                      </span>
+                    </label>
+                  );
+                })}
+              </div>
+            )}
 
             {activeItems.length === 0 ? (
               <p className="mt-3 text-xs text-ink-muted">

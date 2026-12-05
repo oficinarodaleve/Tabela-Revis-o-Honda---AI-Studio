@@ -59,6 +59,7 @@ export function TabPricesParts({
   const [newPrice, setNewPrice] = useState('');
   const [newMode, setNewMode] = useState<PriceMode>('auto');
   const [newOptional, setNewOptional] = useState(false);
+  const [newRecommendationDesc, setNewRecommendationDesc] = useState('');
 
   useEffect(() => {
     setRows(parts.map((p) => ({ ...p, original_code: p.code })));
@@ -103,7 +104,8 @@ export function TabPricesParts({
         Number(r.price) !== Number(orig.price) ||
         rFallback !== oFallback ||
         r.mode !== orig.mode ||
-        Boolean(r.is_optional) !== Boolean(orig.is_optional)
+        Boolean(r.is_optional) !== Boolean(orig.is_optional) ||
+        (r.descricao_recomendacao || '') !== (orig.descricao_recomendacao || '')
       );
     });
   }, [rows, parts]);
@@ -139,6 +141,7 @@ export function TabPricesParts({
                   : null,
               mode: r.mode,
               is_optional: r.is_optional,
+              descricao_recomendacao: r.descricao_recomendacao || '',
             })),
           }),
         });
@@ -245,6 +248,7 @@ export function TabPricesParts({
           manual_fallback_price: initialPrice > 0 ? initialPrice : null,
           mode: newMode,
           is_optional: newOptional,
+          descricao_recomendacao: newOptional ? newRecommendationDesc.trim() : '',
         }),
       });
       const data = await res.json();
@@ -257,6 +261,7 @@ export function TabPricesParts({
       setNewPrice('');
       setNewMode('auto');
       setNewOptional(false);
+      setNewRecommendationDesc('');
       await onSaved();
       onToast('success', 'Nova peça / insumo adicionada ao catálogo.');
     } catch (err) {
@@ -296,6 +301,7 @@ export function TabPricesParts({
                 : null,
             mode: r.mode,
             is_optional: r.is_optional,
+            descricao_recomendacao: r.descricao_recomendacao || '',
           })),
         }),
       });
@@ -333,6 +339,7 @@ export function TabPricesParts({
               apply_contingency: true,
               mode: targetRow.mode,
               is_optional: targetRow.is_optional,
+              descricao_recomendacao: targetRow.descricao_recomendacao || '',
             },
           ],
         }),
@@ -609,38 +616,57 @@ export function TabPricesParts({
           </div>
         </div>
 
-        <div className="mt-4 flex flex-wrap items-center justify-between gap-4 border-t border-border/70 pt-4">
-          <div className="flex flex-wrap items-center gap-4">
-            <div className="flex items-center gap-2">
-              <span className="text-xs font-semibold text-ink-muted">Modo:</span>
-              <select
-                value={newMode}
-                onChange={(e) => setNewMode(e.target.value as PriceMode)}
-                className="rounded-xl border border-border bg-card px-3 py-1.5 text-xs font-medium text-ink focus:border-brand focus:outline-none"
-              >
-                <option value="auto">Automático (MicroWork)</option>
-                <option value="manual">Manual</option>
-              </select>
+        <div className="mt-4 flex flex-col gap-3 border-t border-border/70 pt-4">
+          <div className="flex flex-wrap items-center justify-between gap-4">
+            <div className="flex flex-wrap items-center gap-4">
+              <div className="flex items-center gap-2">
+                <span className="text-xs font-semibold text-ink-muted">Modo:</span>
+                <select
+                  value={newMode}
+                  onChange={(e) => setNewMode(e.target.value as PriceMode)}
+                  className="rounded-xl border border-border bg-card px-3 py-1.5 text-xs font-medium text-ink focus:border-brand focus:outline-none"
+                >
+                  <option value="auto">Automático (MicroWork)</option>
+                  <option value="manual">Manual</option>
+                </select>
+              </div>
+
+              <label className="inline-flex cursor-pointer items-center gap-2 text-xs font-medium text-ink">
+                <input
+                  type="checkbox"
+                  checked={newOptional}
+                  onChange={(e) => setNewOptional(e.target.checked)}
+                  className="h-4 w-4 rounded border-border accent-brand"
+                />
+                Opcional / Recomendado (item opcional no orçamento)
+              </label>
             </div>
 
-            <label className="inline-flex cursor-pointer items-center gap-2 text-xs font-medium text-ink">
-              <input
-                type="checkbox"
-                checked={newOptional}
-                onChange={(e) => setNewOptional(e.target.checked)}
-                className="h-4 w-4 rounded border-border accent-brand"
-              />
-              Item opcional no orçamento
-            </label>
+            <button
+              type="submit"
+              disabled={adding}
+              className="rounded-xl bg-brand px-4 py-2 text-xs font-bold text-on-brand transition-colors hover:bg-brand-hover disabled:opacity-60"
+            >
+              {adding ? 'Adicionando...' : 'Adicionar Nova Peça / Insumo'}
+            </button>
           </div>
 
-          <button
-            type="submit"
-            disabled={adding}
-            className="rounded-xl bg-brand px-4 py-2 text-xs font-bold text-on-brand transition-colors hover:bg-brand-hover disabled:opacity-60"
-          >
-            {adding ? 'Adicionando...' : 'Adicionar Nova Peça / Insumo'}
-          </button>
+          {newOptional && (
+            <div className="rounded-xl border border-border/80 bg-surface/60 p-3">
+              <label className="block text-[11px] font-semibold text-ink">
+                Finalidade / Motivo da recomendação{' '}
+                <span className="font-normal text-ink-muted">(exibido no FAQ público)</span>
+              </label>
+              <input
+                type="text"
+                maxLength={600}
+                value={newRecommendationDesc}
+                onChange={(e) => setNewRecommendationDesc(e.target.value)}
+                placeholder="Ex.: Reduz o atrito interno do motor e aumenta a durabilidade das peças."
+                className="mt-1.5 w-full rounded-xl border border-border bg-card px-3 py-2 text-xs text-ink placeholder:text-ink-muted focus:border-brand focus:outline-none"
+              />
+            </div>
+          )}
         </div>
       </form>
 
@@ -734,7 +760,7 @@ export function TabPricesParts({
                         }
                         className="w-full min-w-[200px] rounded-lg border border-border bg-card px-2.5 py-1.5 text-xs font-medium text-ink focus:border-brand focus:outline-none"
                       />
-                      <label className="mt-1 inline-flex cursor-pointer items-center gap-1.5 text-[11px] text-ink-muted">
+                      <label className="mt-1.5 inline-flex cursor-pointer items-center gap-1.5 text-[11px] font-medium text-ink-muted">
                         <input
                           type="checkbox"
                           checked={row.is_optional}
@@ -743,8 +769,27 @@ export function TabPricesParts({
                           }
                           className="h-3 w-3 rounded accent-brand"
                         />
-                        <span>opcional</span>
+                        <span>Opcional / Recomendado</span>
                       </label>
+                      {row.is_optional && (
+                        <div className="mt-1.5">
+                          <label className="block text-[10px] font-semibold text-ink-muted">
+                            Finalidade / Motivo da recomendação
+                          </label>
+                          <input
+                            type="text"
+                            maxLength={600}
+                            value={row.descricao_recomendacao || ''}
+                            onChange={(e) =>
+                              updateRow(row.original_code, {
+                                descricao_recomendacao: e.target.value,
+                              })
+                            }
+                            placeholder="Ex.: Reduz o atrito interno do motor e aumenta a durabilidade das peças."
+                            className="mt-0.5 w-full min-w-[220px] rounded-lg border border-border bg-surface/60 px-2.5 py-1 text-[11px] text-ink placeholder:text-ink-muted focus:border-brand focus:bg-card focus:outline-none"
+                          />
+                        </div>
+                      )}
                     </td>
                     <td className="px-3 py-2.5 align-top">
                       <div className="flex flex-col gap-1">

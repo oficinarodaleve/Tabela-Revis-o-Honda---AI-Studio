@@ -1424,3 +1424,262 @@ test('25) Validação e classificação segura de modelo_3d_url (GLB/GLTF, ifram
   });
   assert.equal(normalized.models[0].modelo_3d_url, 'https://cdn.exemplo.com/sahara.glb');
 });
+
+test('26) computeRevisionTotalWithSelectedOptionals recalcula com seleção parcial ou vazia de opcionais', async () => {
+  const { computeModelRevision, computeRevisionTotalWithSelectedOptionals } = await import(
+    '../src/utils/pricing.ts'
+  );
+
+  const basePartFields = {
+    default_qty: 1,
+    mode: 'manual' as const,
+    microwork_price: null,
+    sync_status: 'ok',
+    updated_at: '2026-12-01T00:00:00Z',
+  };
+
+  const partsMap = {
+    OBRIG1: {
+      ...basePartFields,
+      code: 'OBRIG1',
+      description: 'Vela de Ignição',
+      unit: 'UN',
+      price: 50,
+      is_optional: false,
+    },
+    OPT1: {
+      ...basePartFields,
+      code: 'OPT1',
+      description: 'Lubrificante de Corrente [Opcional]',
+      unit: 'UN',
+      price: 30,
+      is_optional: true,
+      descricao_recomendacao: 'Protege a relação contra desgaste.',
+    },
+    OPT2: {
+      ...basePartFields,
+      code: 'OPT2',
+      description: 'Aditivo de Combustível [Opcional]',
+      unit: 'UN',
+      price: 25,
+      is_optional: true,
+      descricao_recomendacao: 'Limpa bicos injetores.',
+    },
+  };
+
+  const revisionParts = [
+    { id: 1, model_id: 10, revision_number: 3, part_code: 'OBRIG1', quantity: 1 },
+    { id: 2, model_id: 10, revision_number: 3, part_code: 'OPT1', quantity: 1 },
+    { id: 3, model_id: 10, revision_number: 3, part_code: 'OPT2', quantity: 2 },
+  ];
+
+  // 3a revisão inclui mão de obra (120)
+  const summary = computeModelRevision(10, 3, revisionParts, partsMap, 120);
+  assert.equal(summary.totalWithoutOptionals, 170); // 50 + 120
+  assert.equal(summary.totalWithOptionals, 250); // 50 + 30 + (2*25) + 120
+
+  // Nenhum opcional selecionado -> igual a totalWithoutOptionals
+  assert.equal(computeRevisionTotalWithSelectedOptionals(summary, []), summary.totalWithoutOptionals);
+
+  // Apenas OPT1 selecionado -> 170 + 30 = 200
+  assert.equal(computeRevisionTotalWithSelectedOptionals(summary, ['OPT1']), 200);
+
+  // Apenas OPT2 selecionado -> 170 + 50 = 220
+  assert.equal(computeRevisionTotalWithSelectedOptionals(summary, ['OPT2']), 220);
+
+  // Ambos selecionados -> igual a totalWithOptionals
+  assert.equal(
+    computeRevisionTotalWithSelectedOptionals(summary, ['OPT1', 'OPT2']),
+    summary.totalWithOptionals
+  );
+});
+
+test('27) buildWhatsAppScheduleMessage respeita selectedOptionalCodes e recalcula total e aviso de opcionais', async () => {
+  const { computeModelRevision } = await import('../src/utils/pricing.ts');
+  const { buildWhatsAppScheduleMessage } = await import('../src/utils/whatsappSchedule.ts');
+
+  const basePartFields = {
+    default_qty: 1,
+    mode: 'manual' as const,
+    microwork_price: null,
+    sync_status: 'ok',
+    updated_at: '2026-12-01T00:00:00Z',
+  };
+
+  const partsMap = {
+    OBRIG1: {
+      ...basePartFields,
+      code: 'OBRIG1',
+      description: 'Anel de Vedação',
+      unit: 'UN',
+      price: 10,
+      is_optional: false,
+    },
+    OPT1: {
+      ...basePartFields,
+      code: 'OPT1',
+      description: 'Fluido de Freio [Opcional]',
+      unit: 'UN',
+      price: 40,
+      is_optional: true,
+    },
+    OPT2: {
+      ...basePartFields,
+      code: 'OPT2',
+      description: 'Spray Corrente [Opcional]',
+      unit: 'UN',
+      price: 35,
+      is_optional: true,
+    },
+  };
+
+  const revisionParts = [
+    { id: 1, model_id: 2, revision_number: 1, part_code: 'OBRIG1', quantity: 1 },
+    { id: 2, model_id: 2, revision_number: 1, part_code: 'OPT1', quantity: 1 },
+    { id: 3, model_id: 2, revision_number: 1, part_code: 'OPT2', quantity: 1 },
+  ];
+
+  const summary = computeModelRevision(2, 1, revisionParts, partsMap, 0);
+  const model = {
+    id: 2,
+    name: 'CG 160 TITAN',
+    segment_slug: 'city',
+    image_url: '/uploads/cg.png',
+    hidden: false,
+    sort_order: 1,
+  };
+
+  const msgOnlyOpt1 = buildWhatsAppScheduleMessage({
+    model,
+    revisionNumber: 1,
+    revisionLabel: '1ª Revisão',
+    revisionSubtitle: '1.000 km ou 6 meses',
+    summary,
+    includeOptionals: true,
+    selectedOptionalCodes: ['OPT1'],
+  });
+
+  assert.match(msgOnlyOpt1, /Anel de Vedação/);
+  assert.match(msgOnlyOpt1, /Fluido de Freio \[Opcional\]/);
+  assert.doesNotMatch(msgOnlyOpt1, /Spray Corrente/);
+  assert.match(msgOnlyOpt1, /50,00/);
+  assert.match(msgOnlyOpt1, /Inclui itens opcionais selecionados no simulador/);
+
+  const msgNone = buildWhatsAppScheduleMessage({
+    model,
+    revisionNumber: 1,
+    revisionLabel: '1ª Revisão',
+    revisionSubtitle: '1.000 km ou 6 meses',
+    summary,
+    includeOptionals: true,
+    selectedOptionalCodes: [],
+  });
+
+  assert.doesNotMatch(msgNone, /Fluido de Freio/);
+  assert.doesNotMatch(msgNone, /Spray Corrente/);
+  assert.match(msgNone, /10,00/);
+  assert.match(msgNone, /somente com peças obrigatórias/);
+});
+
+test('28) collectOptionalRecommendations e stripOptionalTag filtram, deduplicam e ordenam peças opcionais', async () => {
+  const { collectOptionalRecommendations, stripOptionalTag } = await import(
+    '../src/utils/pricing.ts'
+  );
+
+  assert.equal(stripOptionalTag('Aditivo de Motor [Opcional]'), 'Aditivo de Motor');
+  assert.equal(stripOptionalTag('Limpa Freio [Optional] Extra'), 'Limpa Freio Extra');
+
+  const basePartFields = {
+    default_qty: 1,
+    mode: 'manual' as const,
+    microwork_price: null,
+    sync_status: 'ok',
+    updated_at: '2026-12-01T00:00:00Z',
+  };
+
+  const list = collectOptionalRecommendations([
+    {
+      ...basePartFields,
+      code: 'A1',
+      description: 'Vela Ignição',
+      unit: 'UN',
+      price: 40,
+      is_optional: false,
+      descricao_recomendacao: 'Ignorada pois não é opcional',
+    },
+    {
+      ...basePartFields,
+      code: 'O1',
+      description: 'Spray Lubrificante [Opcional]',
+      unit: 'UN',
+      price: 35,
+      is_optional: true,
+      descricao_recomendacao: 'Reduz atrito da corrente.',
+    },
+    {
+      ...basePartFields,
+      code: 'O2',
+      description: 'Spray Lubrificante',
+      unit: 'UN',
+      price: 38,
+      is_optional: true,
+      descricao_recomendacao: 'Duplicada por nome normalizado.',
+    },
+    {
+      ...basePartFields,
+      code: 'O3',
+      description: 'Aditivo Combustível [Opcional]',
+      unit: 'UN',
+      price: 25,
+      is_optional: true,
+      descricao_recomendacao: '   ',
+    },
+    {
+      ...basePartFields,
+      code: 'O4',
+      description: 'Aditivo de Bico [Opcional]',
+      unit: 'UN',
+      price: 29,
+      is_optional: true,
+      descricao_recomendacao: 'Auxilia na limpeza do sistema de injeção.',
+    },
+  ]);
+
+  assert.equal(list.length, 2);
+  assert.deepEqual(list, [
+    {
+      code: 'O4',
+      name: 'Aditivo de Bico',
+      reason: 'Auxilia na limpeza do sistema de injeção.',
+    },
+    {
+      code: 'O1',
+      name: 'Spray Lubrificante',
+      reason: 'Reduz atrito da corrente.',
+    },
+  ]);
+});
+
+test('29) normalizePublicBootstrapData preserva descricao_recomendacao em parts', async () => {
+  const { normalizePublicBootstrapData } = await import('../src/utils/bootstrapNormalize.ts');
+
+  const normalized = normalizePublicBootstrapData({
+    parts: [
+      {
+        code: '06155LUB015',
+        description: 'Lubrificante de Corrente [Opcional]',
+        unit: 'UN',
+        price: 35,
+        is_optional: true,
+        descricao_recomendacao: 'Previne corrosão e desgaste prematuro da transmissão.',
+      },
+    ],
+  });
+
+  assert.equal(normalized.parts.length, 1);
+  assert.equal(
+    normalized.parts[0].descricao_recomendacao,
+    'Previne corrosão e desgaste prematuro da transmissão.'
+  );
+});
+

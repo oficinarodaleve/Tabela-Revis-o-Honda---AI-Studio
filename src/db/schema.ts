@@ -56,6 +56,7 @@ export const parts = pgTable('parts', {
   price: doublePrecision('price').notNull().default(0),
   mode: text('mode').notNull().default('auto'),
   isOptional: integer('is_optional').notNull().default(0),
+  descricaoRecomendacao: text('descricao_recomendacao').notNull().default(''),
   microworkPrice: doublePrecision('microwork_price'),
   manualFallbackPrice: doublePrecision('manual_fallback_price'),
   manualFallbackUpdatedAt: text('manual_fallback_updated_at'),

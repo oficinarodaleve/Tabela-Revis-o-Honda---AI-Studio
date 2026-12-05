@@ -220,6 +220,8 @@ export function normalizePublicBootstrapData(raw: unknown): PublicBootstrapData 
       price: Number.isFinite(Number(p.price)) ? Number(p.price) : 0,
       mode: p.mode === 'manual' ? 'manual' : 'auto',
       is_optional: Boolean(p.is_optional),
+      descricao_recomendacao:
+        typeof p.descricao_recomendacao === 'string' ? p.descricao_recomendacao : '',
       microwork_price:
         p.microwork_price !== null &&
         p.microwork_price !== undefined &&

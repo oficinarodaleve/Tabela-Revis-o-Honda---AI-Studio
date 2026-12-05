@@ -416,3 +416,61 @@ export function computeModelRevision(
     oilSurplusNotice,
   };
 }
+
+export function stripOptionalTag(description: string): string {
+  return String(description || '')
+    .replace(/\s*\[(?:opcional|optional)\]\s*/gi, ' ')
+    .replace(/\s{2,}/g, ' ')
+    .trim();
+}
+
+export function computeRevisionTotalWithSelectedOptionals(
+  summary: ComputedRevisionSummary,
+  selectedOptionalCodes: Iterable<string>
+): number {
+  const selectedSet =
+    selectedOptionalCodes instanceof Set
+      ? selectedOptionalCodes
+      : new Set(selectedOptionalCodes);
+  let total = summary.totalWithoutOptionals;
+  for (const item of summary.items) {
+    if (item.part.is_optional && selectedSet.has(item.part.code)) {
+      total += item.lineTotal;
+    }
+  }
+  return Number(total.toFixed(2));
+}
+
+export interface OptionalPartRecommendation {
+  code: string;
+  name: string;
+  reason: string;
+}
+
+export function collectOptionalRecommendations(
+  partsList: Part[]
+): OptionalPartRecommendation[] {
+  const seenNames = new Set<string>();
+  const collected: OptionalPartRecommendation[] = [];
+
+  for (const part of Array.isArray(partsList) ? partsList : []) {
+    if (!part || !part.is_optional) continue;
+    const reason = String(part.descricao_recomendacao || '').trim();
+    if (!reason) continue;
+    const cleanName = stripOptionalTag(part.description) || part.code;
+    const dedupKey = cleanName
+      .toLowerCase()
+      .normalize('NFD')
+      .replace(/[\u0300-\u036f]/g, '');
+    if (seenNames.has(dedupKey)) continue;
+    seenNames.add(dedupKey);
+    collected.push({
+      code: part.code,
+      name: cleanName,
+      reason,
+    });
+  }
+
+  return collected.sort((a, b) => comparePartNamesPT(a.name, b.name));
+}
+

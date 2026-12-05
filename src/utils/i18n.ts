@@ -187,6 +187,9 @@ export const SITE_CONTENT_TRANSLATIONS: Record<Exclude<SiteLanguage, 'pt'>, Reco
 export interface UiDictionary {
   languageSelectorLabel: string;
   searchPlaceholder: string;
+  smartSelectorPlaceholder: string;
+  smartSelectorListAria: string;
+  smartSelectorAllModels: string;
   clearSearch: string;
   quickSelectPlaceholder: string;
   shortcutFaq: string;
@@ -214,6 +217,13 @@ export interface UiDictionary {
   freeLaborBadge: string;
   consultLaborBadge: string;
   noPartsLinked: string;
+  mandatoryItemsHeading: string;
+  recommendedItemsHeading: string;
+  whyRecommendedLink: string;
+  optionalSelectedCount: (selected: number, total: number) => string;
+  dynamicOptionalsFaqQuestion: string;
+  dynamicOptionalsFaqIntro: string;
+  dynamicOptionalsFaqClosing: string;
   codePrefix: string;
   optionalTag: string;
   totalOfPrefix: string;
@@ -297,7 +307,10 @@ export interface UiDictionary {
 export const UI_TRANSLATIONS: Record<SiteLanguage, UiDictionary> = {
   pt: {
     languageSelectorLabel: 'Selecionar idioma',
-    searchPlaceholder: 'Buscar modelo (ex.: CG 160, Sahara, Biz, PCX), peça ou código...',
+    searchPlaceholder: 'Buscar ou escolher moto (ex.: CG 160, Sahara, Biz), peça ou código...',
+    smartSelectorPlaceholder: 'Buscar ou ir direto para a moto (ex.: CG 160, Sahara, Biz)...',
+    smartSelectorListAria: 'Modelos Honda disponíveis',
+    smartSelectorAllModels: 'Mostrar todos os modelos',
     clearSearch: 'Limpar busca',
     quickSelectPlaceholder: 'Ir direto para a moto...',
     shortcutFaq: 'Perguntas Frequentes',
@@ -325,6 +338,16 @@ export const UI_TRANSLATIONS: Record<SiteLanguage, UiDictionary> = {
     freeLaborBadge: LABOR_POLICY_TEXTS.pt.freeBadge,
     consultLaborBadge: LABOR_POLICY_TEXTS.pt.paidBadge,
     noPartsLinked: 'Nenhuma peça vinculada a esta revisão.',
+    mandatoryItemsHeading: 'Peças e itens obrigatórios',
+    recommendedItemsHeading: 'Itens Recomendados / Opcionais',
+    whyRecommendedLink: 'Entenda por que recomendamos (?)',
+    optionalSelectedCount: (selected, total) => `${selected}/${total} selecionados`,
+    dynamicOptionalsFaqQuestion:
+      "O que são os itens 'Recomendados / Opcionais' na revisão e qual a finalidade de cada um?",
+    dynamicOptionalsFaqIntro:
+      'Os itens marcados como Opcionais não são obrigatórios para manter a garantia de fábrica da sua Honda, mas são recomendados pela nossa equipe técnica para aumentar a vida útil das peças, melhorar o desempenho e prevenir desgastes prematuros:',
+    dynamicOptionalsFaqClosing:
+      'Você pode marcar ou desmarcar livremente esses itens no orçamento antes de agendar sua revisão pelo WhatsApp.',
     codePrefix: 'CÓD.',
     optionalTag: '[Opcional]',
     totalOfPrefix: 'TOTAL DA',
@@ -409,7 +432,10 @@ export const UI_TRANSLATIONS: Record<SiteLanguage, UiDictionary> = {
   },
   en: {
     languageSelectorLabel: 'Select language',
-    searchPlaceholder: 'Search model (e.g. CG 160, Sahara, Biz, PCX), part or code...',
+    searchPlaceholder: 'Search or pick a model (e.g. CG 160, Sahara, Biz), part or code...',
+    smartSelectorPlaceholder: 'Search or jump to model (e.g. CG 160, Sahara, Biz)...',
+    smartSelectorListAria: 'Available Honda models',
+    smartSelectorAllModels: 'Show all models',
     clearSearch: 'Clear search',
     quickSelectPlaceholder: 'Jump to motorcycle...',
     shortcutFaq: 'Frequently Asked Questions',
@@ -437,6 +463,16 @@ export const UI_TRANSLATIONS: Record<SiteLanguage, UiDictionary> = {
     freeLaborBadge: LABOR_POLICY_TEXTS.en.freeBadge,
     consultLaborBadge: LABOR_POLICY_TEXTS.en.paidBadge,
     noPartsLinked: 'No parts linked to this service.',
+    mandatoryItemsHeading: 'Mandatory parts & items',
+    recommendedItemsHeading: 'Recommended / Optional Items',
+    whyRecommendedLink: 'Understand why we recommend these (?)',
+    optionalSelectedCount: (selected, total) => `${selected}/${total} selected`,
+    dynamicOptionalsFaqQuestion:
+      "What are the 'Recommended / Optional' items in the service and what is the purpose of each?",
+    dynamicOptionalsFaqIntro:
+      'Items marked as Optional are not mandatory to maintain your Honda factory warranty, but are recommended by our technical team to extend part lifespan, improve performance, and prevent premature wear:',
+    dynamicOptionalsFaqClosing:
+      'You can freely check or uncheck these items in the quote before booking your service via WhatsApp.',
     codePrefix: 'CODE',
     optionalTag: '[Optional]',
     totalOfPrefix: 'TOTAL FOR',
@@ -521,7 +557,10 @@ export const UI_TRANSLATIONS: Record<SiteLanguage, UiDictionary> = {
   },
   es: {
     languageSelectorLabel: 'Seleccionar idioma',
-    searchPlaceholder: 'Buscar modelo (ej.: CG 160, Sahara, Biz, PCX), pieza o código...',
+    searchPlaceholder: 'Buscar o elegir modelo (ej.: CG 160, Sahara, Biz), pieza o código...',
+    smartSelectorPlaceholder: 'Buscar o ir directo al modelo (ej.: CG 160, Sahara, Biz)...',
+    smartSelectorListAria: 'Modelos Honda disponibles',
+    smartSelectorAllModels: 'Mostrar todos los modelos',
     clearSearch: 'Limpiar búsqueda',
     quickSelectPlaceholder: 'Ir directo a la moto...',
     shortcutFaq: 'Preguntas Frecuentes',
@@ -549,6 +588,16 @@ export const UI_TRANSLATIONS: Record<SiteLanguage, UiDictionary> = {
     freeLaborBadge: LABOR_POLICY_TEXTS.es.freeBadge,
     consultLaborBadge: LABOR_POLICY_TEXTS.es.paidBadge,
     noPartsLinked: 'Ninguna pieza vinculada a esta revisión.',
+    mandatoryItemsHeading: 'Piezas e ítems obligatorios',
+    recommendedItemsHeading: 'Ítems Recomendados / Opcionales',
+    whyRecommendedLink: 'Entiende por qué los recomendamos (?)',
+    optionalSelectedCount: (selected, total) => `${selected}/${total} seleccionados`,
+    dynamicOptionalsFaqQuestion:
+      "¿Qué son los ítems 'Recomendados / Opcionales' en la revisión y cuál es la finalidad de cada uno?",
+    dynamicOptionalsFaqIntro:
+      'Los ítems marcados como Opcionales no son obligatorios para mantener la garantía de fábrica de tu Honda, pero son recomendados por nuestro equipo técnico para aumentar la vida útil de las piezas, mejorar el rendimiento y prevenir desgastes prematuros:',
+    dynamicOptionalsFaqClosing:
+      'Puedes marcar o desmarcar libremente estos ítems en el presupuesto antes de agendar tu revisión por WhatsApp.',
     codePrefix: 'CÓD.',
     optionalTag: '[Opcional]',
     totalOfPrefix: 'TOTAL DE LA',

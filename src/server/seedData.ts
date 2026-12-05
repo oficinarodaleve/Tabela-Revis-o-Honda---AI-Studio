@@ -25,7 +25,20 @@ export const INITIAL_REVISION_TABS = [
   { revision_number: 7, label: '7ª Revisão', subtitle: '36.000 km ou 42 meses', visible: 0, sort_order: 7 },
 ];
 
-export const INITIAL_PARTS = [
+export interface SeedPartItem {
+  code: string;
+  description: string;
+  unit: string;
+  default_qty: number;
+  price: number;
+  mode: string;
+  is_optional: number;
+  descricao_recomendacao?: string;
+  microwork_price: number | null;
+  sync_status: string;
+}
+
+export const INITIAL_PARTS: SeedPartItem[] = [
   {
     code: '91302PA9003',
     description: 'Anel de Vedação',
@@ -100,6 +113,8 @@ export const INITIAL_PARTS = [
     price: 70.00,
     mode: 'manual',
     is_optional: 1,
+    descricao_recomendacao:
+      'Mantém a transmissão e os componentes móveis limpos e lubrificados, prevenindo corrosão e desgaste prematuro.',
     microwork_price: null,
     sync_status: 'Manual',
   },
@@ -122,6 +137,8 @@ export const INITIAL_PARTS = [
     price: 59.50,
     mode: 'manual',
     is_optional: 1,
+    descricao_recomendacao:
+      'Reduz o atrito interno do motor, melhora a proteção térmica do lubrificante e aumenta a durabilidade das peças.',
     microwork_price: null,
     sync_status: 'Manual',
   },

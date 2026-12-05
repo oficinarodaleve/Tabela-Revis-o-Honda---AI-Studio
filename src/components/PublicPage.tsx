@@ -53,7 +53,9 @@ import {
 import {
   ComputedRevisionSummary,
   LABOR_POLICY_TEXTS,
+  collectOptionalRecommendations,
   computeModelRevision,
+  computeRevisionTotalWithSelectedOptionals,
   formatBRL,
   formatExactOilQuantity,
   formatLitersPT,
@@ -61,6 +63,7 @@ import {
   formatTmoHours,
   getLaborBadgeText,
   isFreeLaborRevision,
+  stripOptionalTag,
 } from '../utils/pricing';
 import {
   formatKmPT,
@@ -278,6 +281,8 @@ function getOptimizedMotoImageSources(
   return { fallbackSrc: clean };
 }
 
+const DYNAMIC_OPTIONALS_FAQ_ID = -9001;
+
 function getFaqDisplayPriority(question: string): number {
   const norm = (question || '')
     .toLowerCase()
@@ -335,27 +340,98 @@ export function PublicPage({
   const [activeCarouselIndex, setActiveCarouselIndex] = useState(0);
   const [isRevisionDropdownOpen, setIsRevisionDropdownOpen] = useState(false);
   const revisionDropdownRef = useRef<HTMLDivElement | null>(null);
+  const [isModelPickerOpen, setIsModelPickerOpen] = useState(false);
+  const modelPickerRef = useRef<HTMLDivElement | null>(null);
   const [expandedCardDetailsIds, setExpandedCardDetailsIds] = useState<Record<number, boolean>>({});
   const toggleCardDetails = useCallback((modelId: number) => {
     setExpandedCardDetailsIds((prev) => ({ ...prev, [modelId]: !prev[modelId] }));
   }, []);
+  const [optionalOverridesByKey, setOptionalOverridesByKey] = useState<
+    Record<string, Record<string, boolean>>
+  >({});
+  const isOptionalPartSelected = useCallback(
+    (modelId: number, revisionNumber: number, partCode: string): boolean => {
+      const key = `${modelId}_${revisionNumber}`;
+      const map = optionalOverridesByKey[key];
+      if (!map || map[partCode] === undefined) return true;
+      return map[partCode];
+    },
+    [optionalOverridesByKey]
+  );
+  const toggleOptionalPartSelection = useCallback(
+    (modelId: number, revisionNumber: number, partCode: string) => {
+      const key = `${modelId}_${revisionNumber}`;
+      setOptionalOverridesByKey((prev) => {
+        const currentMap = prev[key] || {};
+        const currentVal = currentMap[partCode] !== undefined ? currentMap[partCode] : true;
+        return {
+          ...prev,
+          [key]: {
+            ...currentMap,
+            [partCode]: !currentVal,
+          },
+        };
+      });
+    },
+    []
+  );
   const [highlightedModelId, setHighlightedModelId] = useState<number | null>(null);
   const [scheduleTarget, setScheduleTarget] = useState<{
     model: MotoModel;
     summary: ComputedRevisionSummary;
     includeOptionals: boolean;
+    selectedOptionalCodes?: string[];
     revisionNumber?: number;
     revisionLabel?: string;
     revisionSubtitle?: string;
     calculatorContext?: CalculatorContextForWhatsApp;
   } | null>(null);
+  const optionalRecommendations = useMemo(
+    () => collectOptionalRecommendations(data.parts || []),
+    [data.parts]
+  );
   const orderedDisplayFaqs = useMemo(() => {
     const base = data.faqs && data.faqs.length > 0 ? data.faqs : FALLBACK_EDITORIAL_FAQS;
-    return base
-      .map((faq, idx) => ({ faq, idx, priority: getFaqDisplayPriority(faq.question) }))
+    const sortedBase = base
+      .filter((faq) => {
+        const normQ = (faq.question || '')
+          .toLowerCase()
+          .normalize('NFD')
+          .replace(/[\u0300-\u036f]/g, '');
+        return !(normQ.includes('recomendados / opcionais') && normQ.includes('finalidade'));
+      })
+      .map((faq, idx) => ({
+        faq,
+        priority: getFaqDisplayPriority(faq.question),
+        idx,
+      }));
+
+    const dynamicAnswerParts = [
+      dict.dynamicOptionalsFaqIntro,
+      ...optionalRecommendations.map((item) => `• ${item.name}: ${item.reason}`),
+      dict.dynamicOptionalsFaqClosing,
+    ];
+    sortedBase.push({
+      faq: {
+        id: DYNAMIC_OPTIONALS_FAQ_ID,
+        sort_order: 2,
+        question: dict.dynamicOptionalsFaqQuestion,
+        answer: dynamicAnswerParts.join('\n'),
+      },
+      priority: 1.5,
+      idx: sortedBase.length,
+    });
+
+    return sortedBase
       .sort((a, b) => (a.priority !== b.priority ? a.priority - b.priority : a.idx - b.idx))
       .map((entry) => entry.faq);
-  }, [data.faqs]);
+  }, [
+    data.faqs,
+    optionalRecommendations,
+    dict.dynamicOptionalsFaqQuestion,
+    dict.dynamicOptionalsFaqIntro,
+    dict.dynamicOptionalsFaqClosing,
+  ]);
   const [openFaqId, setOpenFaqId] = useState<number | null>(
     () => orderedDisplayFaqs[0]?.id ?? FALLBACK_EDITORIAL_FAQS[0].id
   );
@@ -1272,18 +1348,27 @@ export function PublicPage({
   }, [visibleRevisionTabs, selectedRevision]);
 
   useEffect(() => {
-    if (!isRevisionDropdownOpen) return;
+    if (!isRevisionDropdownOpen && !isModelPickerOpen) return;
     const onPointerDown = (ev: MouseEvent) => {
       if (
+        isRevisionDropdownOpen &&
         revisionDropdownRef.current &&
         !revisionDropdownRef.current.contains(ev.target as Node)
       ) {
         setIsRevisionDropdownOpen(false);
       }
+      if (
+        isModelPickerOpen &&
+        modelPickerRef.current &&
+        !modelPickerRef.current.contains(ev.target as Node)
+      ) {
+        setIsModelPickerOpen(false);
+      }
     };
     const onKeyDown = (ev: KeyboardEvent) => {
       if (ev.key === 'Escape') {
         setIsRevisionDropdownOpen(false);
+        setIsModelPickerOpen(false);
       }
     };
     document.addEventListener('mousedown', onPointerDown);
@@ -1292,7 +1377,7 @@ export function PublicPage({
       document.removeEventListener('mousedown', onPointerDown);
       document.removeEventListener('keydown', onKeyDown);
     };
-  }, [isRevisionDropdownOpen]);
+  }, [isRevisionDropdownOpen, isModelPickerOpen]);
 
   const activeRevisionIndex = useMemo(() => {
     const idx = visibleRevisionTabs.findIndex((t) => t.revision_number === selectedRevision);
@@ -1448,6 +1533,18 @@ export function PublicPage({
     return orderedModels.filter((m) => isEditMode || !hiddenSet.has(m.id));
   }, [orderedModels, vbConfig.hiddenModelIds, isEditMode]);
 
+  const smartDropdownModels = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    if (!q) return quickJumpModels;
+    const computedIds = new Set(computedModels.map((item) => item.model.id));
+    return quickJumpModels.filter(
+      (m) =>
+        m.name.toLowerCase().includes(q) ||
+        (segmentNameMap[m.segment_slug] || '').toLowerCase().includes(q) ||
+        computedIds.has(m.id)
+    );
+  }, [quickJumpModels, searchQuery, computedModels, segmentNameMap]);
+
   const scrollToSection = useCallback((elementId: string) => {
     if (elementId === 'unidades') {
       setShouldMountUnits(true);
@@ -1456,6 +1553,23 @@ export function PublicPage({
     if (el) {
       el.scrollIntoView({ behavior: 'smooth', block: 'start' });
     }
+  }, []);
+
+  const handleJumpToOptionalsFaq = useCallback(() => {
+    setFaqSearchQuery('');
+    setShowAllFaqs(true);
+    setOpenFaqId(DYNAMIC_OPTIONALS_FAQ_ID);
+    window.requestAnimationFrame(() => {
+      window.requestAnimationFrame(() => {
+        const triggerEl =
+          document.getElementById(`faq-trigger-${DYNAMIC_OPTIONALS_FAQ_ID}`) ||
+          document.getElementById('perguntas-frequentes');
+        if (triggerEl) {
+          const topTarget = Math.max(0, window.scrollY + triggerEl.getBoundingClientRect().top - 110);
+          window.scrollTo({ top: topTarget, behavior: 'smooth' });
+        }
+      });
+    });
   }, []);
 
   const safeCarouselIndex =
@@ -2181,9 +2295,9 @@ export function PublicPage({
         return (
           <section id="catalogo-revisoes-card" className="w-full scroll-mt-24 bg-surface">
             <main className="mx-auto w-full max-w-7xl px-4 pt-2.5 pb-5 sm:px-6 sm:pb-7 lg:px-8">
-              {/* Barra integrada: Seletor de Revisão (▲ / ▼) + Pesquisa + Seleção Direta + Segmentos + Paginação */}
-              <div className="relative z-20 rounded-2xl border border-border bg-card/95 p-3 shadow-xs backdrop-blur">
-                <div className="flex flex-col gap-2.5 lg:flex-row lg:items-center">
+              {/* Barra integrada: Seletor de Revisão (▲ / ▼) + Seletor Inteligente Unificado + Atalhos + Segmentos */}
+              <div className="relative z-30 rounded-2xl border border-border bg-card/95 p-3 shadow-xs backdrop-blur">
+                <div className="flex flex-col gap-2.5 lg:flex-row lg:items-center lg:gap-2.5">
                   {/* Seletor compacto de Revisão Desejada com setas ▲ e ▼ */}
                   {visibleRevisionTabs.length > 0 && (
                     <div
@@ -2206,6 +2320,7 @@ export function PublicPage({
                           onClick={() => {
                             if (visibleRevisionTabs.length > 1) {
                               setIsRevisionDropdownOpen((open) => !open);
+                              setIsModelPickerOpen(false);
                             }
                           }}
                           aria-expanded={visibleRevisionTabs.length > 1 ? isRevisionDropdownOpen : undefined}
@@ -2324,70 +2439,159 @@ export function PublicPage({
                     </div>
                   )}
 
-                  {/* Busca + Seleção Direta + Atalhos */}
-                  <div className="flex min-w-0 flex-1 flex-wrap items-center gap-2">
-                    <div className="relative min-w-[180px] flex-1">
-                      <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-ink-muted" />
-                      <input
-                        type="text"
-                        value={searchQuery}
-                        onChange={(e) => setSearchQuery(e.target.value)}
-                        placeholder={dict.searchPlaceholder}
-                        aria-label={promptBelow.defaultText}
-                        className="w-full rounded-xl border border-border bg-surface py-2 pl-9 pr-8 text-xs text-ink placeholder:text-ink-muted focus:border-brand focus:bg-card focus:outline-none sm:text-sm"
-                      />
-                      {searchQuery && (
+                  {/* Seletor Inteligente Unificado (Pesquisa + Seleção Direta de Modelo) + Atalhos na mesma linha */}
+                  <div className="flex min-w-0 flex-1 flex-wrap items-center gap-2 lg:flex-nowrap">
+                    <div ref={modelPickerRef} className="relative min-w-[200px] flex-1">
+                      <div className="flex items-center overflow-hidden rounded-xl border border-border bg-surface transition-colors focus-within:border-brand focus-within:bg-card">
+                        <Search className="ml-3 h-4 w-4 shrink-0 text-ink-muted pointer-events-none" />
+                        <input
+                          type="text"
+                          value={searchQuery}
+                          onFocus={() => {
+                            setIsRevisionDropdownOpen(false);
+                            setIsModelPickerOpen(true);
+                          }}
+                          onChange={(e) => {
+                            setSearchQuery(e.target.value);
+                            setIsModelPickerOpen(true);
+                          }}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter' && smartDropdownModels.length > 0) {
+                              e.preventDefault();
+                              handleQuickSelectModel(String(smartDropdownModels[0].id));
+                              setIsModelPickerOpen(false);
+                            }
+                          }}
+                          placeholder={dict.smartSelectorPlaceholder}
+                          aria-label={promptBelow.defaultText || dict.quickSelectPlaceholder}
+                          aria-expanded={isModelPickerOpen}
+                          aria-haspopup="listbox"
+                          className="w-full min-w-0 bg-transparent px-2.5 py-2 text-xs text-ink placeholder:text-ink-muted focus:outline-none sm:text-sm"
+                        />
+                        {searchQuery && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setSearchQuery('');
+                              setIsModelPickerOpen(true);
+                            }}
+                            aria-label={dict.clearSearch}
+                            className="mr-1 rounded-md p-1 text-ink-muted hover:text-ink"
+                          >
+                            <X className="h-3.5 w-3.5" />
+                          </button>
+                        )}
                         <button
                           type="button"
-                          onClick={() => setSearchQuery('')}
-                          aria-label={dict.clearSearch}
-                          className="absolute right-2 top-1/2 -translate-y-1/2 rounded-md p-1 text-ink-muted hover:text-ink"
+                          onClick={() => {
+                            setIsRevisionDropdownOpen(false);
+                            setIsModelPickerOpen((open) => !open);
+                          }}
+                          aria-label={dict.quickSelectPlaceholder}
+                          title={dict.quickSelectPlaceholder}
+                          className="flex shrink-0 cursor-pointer items-center gap-1.5 border-l border-border bg-card/80 px-2.5 py-2 text-xs font-semibold text-ink transition-colors hover:bg-surface hover:text-brand-text"
                         >
-                          <X className="h-3.5 w-3.5" />
+                          {!searchQuery && activeModelEntry && (
+                            <span className="hidden max-w-[115px] truncate xl:inline">
+                              {activeModelEntry.model.name}
+                            </span>
+                          )}
+                          <ChevronDown
+                            className={`h-3.5 w-3.5 shrink-0 text-ink-muted transition-transform duration-150 ${
+                              isModelPickerOpen ? 'rotate-180 text-brand-text' : ''
+                            }`}
+                          />
                         </button>
+                      </div>
+
+                      {isModelPickerOpen && (
+                        <div
+                          role="listbox"
+                          aria-label={dict.smartSelectorListAria}
+                          className="absolute top-full left-0 right-0 z-40 mt-1.5 max-h-72 overflow-y-auto rounded-xl border border-border bg-card py-1 shadow-xl"
+                        >
+                          {searchQuery.trim() && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setSearchQuery('');
+                                setSelectedSegment('all');
+                                setIsModelPickerOpen(false);
+                              }}
+                              className="flex w-full cursor-pointer items-center justify-between border-b border-border/70 px-3.5 py-2 text-left text-xs font-semibold text-brand-text hover:bg-brand-soft/45"
+                            >
+                              <span>{dict.smartSelectorAllModels}</span>
+                              <X className="h-3.5 w-3.5" />
+                            </button>
+                          )}
+                          {smartDropdownModels.length === 0 ? (
+                            <p className="px-3.5 py-3 text-xs text-ink-muted">
+                              {dict.noModelsTitle}
+                            </p>
+                          ) : (
+                            smartDropdownModels.map((m) => {
+                              const isCurrent = activeModelEntry?.model.id === m.id;
+                              const segName = segmentNameMap[m.segment_slug] || '';
+                              return (
+                                <button
+                                  key={m.id}
+                                  type="button"
+                                  role="option"
+                                  aria-selected={isCurrent}
+                                  onClick={() => {
+                                    handleQuickSelectModel(String(m.id));
+                                    setIsModelPickerOpen(false);
+                                  }}
+                                  className={`flex w-full cursor-pointer items-center justify-between gap-2 px-3.5 py-2 text-left text-xs transition-colors ${
+                                    isCurrent
+                                      ? 'bg-brand text-on-brand'
+                                      : 'text-ink hover:bg-surface'
+                                  }`}
+                                >
+                                  <span className="font-semibold">{m.name}</span>
+                                  <span className="flex items-center gap-1.5">
+                                    {segName && (
+                                      <span
+                                        className={`text-[11px] ${
+                                          isCurrent ? 'text-on-brand/85' : 'text-ink-muted'
+                                        }`}
+                                      >
+                                        {segName}
+                                      </span>
+                                    )}
+                                    {isCurrent && <Check className="h-3.5 w-3.5 shrink-0" />}
+                                  </span>
+                                </button>
+                              );
+                            })
+                          )}
+                        </div>
                       )}
                     </div>
 
-                    <select
-                      aria-label={promptBelow.defaultText || dict.quickSelectPlaceholder}
-                      value={
-                        activeModelEntry &&
-                        quickJumpModels.some((m) => m.id === activeModelEntry.model.id)
-                          ? String(activeModelEntry.model.id)
-                          : ''
-                      }
-                      onChange={(e) => handleQuickSelectModel(e.target.value)}
-                      className="w-full shrink-0 rounded-xl border border-border bg-card px-3 py-2 text-xs font-semibold text-ink focus:border-brand focus:outline-none sm:w-auto sm:min-w-[190px]"
-                    >
-                      <option value="">{dict.quickSelectPlaceholder}</option>
-                      {quickJumpModels.map((m) => (
-                        <option key={m.id} value={String(m.id)}>
-                          {m.name}
-                        </option>
-                      ))}
-                    </select>
+                    <div className="flex shrink-0 items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => scrollToSection('perguntas-frequentes')}
+                        className="inline-flex shrink-0 cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-xl border border-border bg-card px-3 py-2 text-xs font-semibold text-ink transition-colors hover:border-brand hover:text-brand-text"
+                      >
+                        <HelpCircle className="h-3.5 w-3.5 text-brand-text" />
+                        {dict.shortcutFaq}
+                      </button>
 
-                    <button
-                      type="button"
-                      onClick={() => scrollToSection('perguntas-frequentes')}
-                      className="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-xl border border-border bg-card px-3 py-2 text-xs font-semibold text-ink transition-colors hover:border-brand hover:text-brand-text"
-                    >
-                      <HelpCircle className="h-3.5 w-3.5 text-brand-text" />
-                      {dict.shortcutFaq}
-                    </button>
-
-                    <button
-                      type="button"
-                      onClick={() => scrollToSection('unidades')}
-                      className="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-xl border border-border bg-card px-3 py-2 text-xs font-semibold text-ink transition-colors hover:border-brand hover:text-brand-text"
-                    >
-                      <MapPin className="h-3.5 w-3.5 text-brand-text" />
-                      {dict.shortcutUnits}
-                    </button>
+                      <button
+                        type="button"
+                        onClick={() => scrollToSection('unidades')}
+                        className="inline-flex shrink-0 cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-xl border border-border bg-card px-3 py-2 text-xs font-semibold text-ink transition-colors hover:border-brand hover:text-brand-text"
+                      >
+                        <MapPin className="h-3.5 w-3.5 text-brand-text" />
+                        {dict.shortcutUnits}
+                      </button>
+                    </div>
                   </div>
                 </div>
 
-                {/* Linha 2 horizontal: Segmentos + Indicador 1 de N + Setas de navegação rápida */}
+                {/* Linha 2 horizontal: Apenas filtros de Segmentos (sem setas/contador duplicados) */}
                 <div className="mt-2.5 flex flex-wrap items-center justify-between gap-2 border-t border-border pt-2">
                   <div className="no-scrollbar flex max-w-full items-center gap-1.5 overflow-x-auto">
                     <button
@@ -2439,8 +2643,8 @@ export function PublicPage({
                     ))}
                   </div>
 
-                  <div className="flex shrink-0 items-center gap-2.5">
-                    {isEditMode && (
+                  {isEditMode && (
+                    <div className="flex shrink-0 items-center">
                       <EditableText
                         as="span"
                         textKey="revisions_prompt_below"
@@ -2450,37 +2654,8 @@ export function PublicPage({
                         onCommit={handleCommitText}
                         className="text-xs font-semibold text-ink-muted"
                       />
-                    )}
-                    {totalModels > 0 && (
-                      <>
-                        <span className="whitespace-nowrap text-xs font-semibold text-ink-muted tabular-nums">
-                          {dict.carouselPosition(safeCarouselIndex + 1, totalModels)}
-                        </span>
-                        <div className="inline-flex items-center gap-1 rounded-xl border border-border bg-card p-0.5">
-                          <button
-                            type="button"
-                            onClick={() => stepCarouselBy(-1)}
-                            disabled={!canPrevModel}
-                            aria-label={dict.prevModel}
-                            title={dict.prevModel}
-                            className="cursor-pointer rounded-lg p-1.5 text-ink transition-colors hover:bg-surface hover:text-brand-text disabled:cursor-not-allowed disabled:opacity-30"
-                          >
-                            <ChevronLeft className="h-4 w-4" />
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => stepCarouselBy(1)}
-                            disabled={!canNextModel}
-                            aria-label={dict.nextModel}
-                            title={dict.nextModel}
-                            className="cursor-pointer rounded-lg p-1.5 text-ink transition-colors hover:bg-surface hover:text-brand-text disabled:cursor-not-allowed disabled:opacity-30"
-                          >
-                            <ChevronRight className="h-4 w-4" />
-                          </button>
-                        </div>
-                      </>
-                    )}
-                  </div>
+                    </div>
+                  )}
                 </div>
               </div>
 
@@ -2543,8 +2718,21 @@ export function PublicPage({
                       {visibleModels.map(({ model, summary, isVisuallyHidden }, slideIdx) => {
                         const categoryLabel = segmentNameMap[model.segment_slug] || 'Street';
                         const revTitleUpper = `${dict.totalOfPrefix} ${revisionLabel.toUpperCase()}`;
-                        const includeOptionals = true;
-                        const activeTotal = summary.totalWithOptionals;
+                        const mandatoryItems = summary.items.filter(({ part }) => !part.is_optional);
+                        const optionalItems = summary.items.filter(({ part }) => part.is_optional);
+                        const selectedOptionalCodes = optionalItems
+                          .filter(({ part }) =>
+                            isOptionalPartSelected(model.id, selectedRevision, part.code)
+                          )
+                          .map(({ part }) => part.code);
+                        const selectedOptionalSet = new Set(selectedOptionalCodes);
+                        const includeOptionals = selectedOptionalCodes.length > 0;
+                        const activeTotal = computeRevisionTotalWithSelectedOptionals(
+                          summary,
+                          selectedOptionalSet
+                        );
+                        const activeItemsCount =
+                          mandatoryItems.length + selectedOptionalCodes.length;
                         const isHighlighted = highlightedModelId === model.id;
                         const failedUrl = failedModelImageIds[model.id];
                         const useFallbackImg = Boolean(failedUrl && failedUrl === model.image_url);
@@ -2566,7 +2754,7 @@ export function PublicPage({
                           <picture
                             className={`flex w-full items-center justify-center ${
                               has3dActive
-                                ? 'h-[260px] p-5 sm:h-[310px] sm:p-6 lg:h-[430px]'
+                                ? 'h-[260px] p-5 sm:h-[310px] sm:p-6 lg:h-[426px]'
                                 : 'h-48 sm:h-60 lg:h-[320px]'
                             }`}
                           >
@@ -2622,7 +2810,7 @@ export function PublicPage({
                                 setDragModelId(null);
                                 setDragOverModelId(null);
                               }}
-                              className={`moto-card-animated-border relative flex flex-col overflow-hidden rounded-2xl shadow-[0_2px_12px_rgba(17,24,39,0.06)] transition-shadow duration-200 lg:min-h-[430px] lg:flex-row ${
+                              className={`moto-card-animated-border relative overflow-hidden rounded-2xl shadow-[0_2px_12px_rgba(17,24,39,0.06)] transition-shadow duration-200 ${
                                 isEditMode && dragOverModelId === model.id
                                   ? 'ring-2 ring-brand'
                                   : isHighlighted
@@ -2630,387 +2818,479 @@ export function PublicPage({
                                     : ''
                               } ${isVisuallyHidden ? 'opacity-45 grayscale' : ''}`}
                             >
-                              {/* Esquerda (38% desktop): Visualizador 3D interativo (100% da área) ou foto em destaque */}
-                              <div
-                                className={`group/img relative flex w-full shrink-0 flex-col items-center justify-center border-b border-border bg-white lg:w-[38%] xl:w-[40%] lg:border-r lg:border-b-0 ${
-                                  has3dActive ? 'p-0' : 'p-5 sm:p-6'
-                                }`}
-                              >
-                                {isEditMode && (
-                                  <div
-                                    data-html2canvas-ignore="true"
-                                    className={`flex w-full items-center justify-between gap-1 rounded-lg border border-border bg-brand-soft px-3 py-1.5 text-[11px] text-ink ${
-                                      has3dActive ? 'm-3 mb-0 w-[calc(100%-1.5rem)]' : 'mb-3'
-                                    }`}
-                                  >
-                                    <span className="inline-flex cursor-grab items-center gap-1 font-bold active:cursor-grabbing">
-                                      <GripVertical className="h-3.5 w-3.5 text-brand-text" />
-                                      Arrastar card
-                                    </span>
-                                    <div className="flex items-center gap-1">
-                                      <button
-                                        type="button"
-                                        onClick={() => moveModelCard(model.id, -1)}
-                                        title="Mover para esquerda"
-                                        className="rounded bg-card p-1 hover:bg-surface"
-                                      >
-                                        <ArrowLeft className="h-3 w-3" />
-                                      </button>
-                                      <button
-                                        type="button"
-                                        onClick={() => moveModelCard(model.id, 1)}
-                                        title="Mover para direita"
-                                        className="rounded bg-card p-1 hover:bg-surface"
-                                      >
-                                        <ArrowRight className="h-3 w-3" />
-                                      </button>
-                                      <button
-                                        type="button"
-                                        onClick={() => toggleModelCardHidden(model.id)}
-                                        title={isVisuallyHidden ? 'Exibir card' : 'Ocultar card'}
-                                        className="rounded bg-card p-1 hover:bg-surface"
-                                      >
-                                        {isVisuallyHidden ? (
-                                          <EyeOff className="h-3 w-3 text-brand-text" />
-                                        ) : (
-                                          <Eye className="h-3 w-3" />
-                                        )}
-                                      </button>
-                                    </div>
-                                  </div>
-                                )}
-
-                                {mount3dViewer && model3dSource ? (
-                                  <div className="h-full w-full flex-1">
-                                    <ErrorBoundary
-                                      screenName={`3D ${model.name}`}
-                                      fallback={staticPhotoStage}
-                                      onError={() => {
-                                        if (rawModel3dUrl) {
-                                          setFailedModel3dIds((prev) => ({
-                                            ...prev,
-                                            [model.id]: rawModel3dUrl,
-                                          }));
-                                        }
-                                      }}
-                                    >
-                                      <Suspense fallback={staticPhotoStage}>
-                                        <Moto3DViewer
-                                          source={model3dSource}
-                                          modelName={model.name}
-                                          badgeText={dict.model3dBadge}
-                                          resetCameraLabel={dict.model3dResetCamera}
-                                          loadingText={dict.model3dLoading}
-                                          onError={() => {
-                                            if (rawModel3dUrl) {
-                                              setFailedModel3dIds((prev) => ({
-                                                ...prev,
-                                                [model.id]: rawModel3dUrl,
-                                              }));
-                                            }
-                                          }}
-                                        />
-                                      </Suspense>
-                                    </ErrorBoundary>
-                                  </div>
-                                ) : (
-                                  staticPhotoStage
-                                )}
-
-                                {isEditMode && (
-                                  <button
-                                    type="button"
-                                    data-html2canvas-ignore="true"
-                                    onClick={() =>
-                                      setImageModal({
-                                        kind: 'model',
-                                        modelId: model.id,
-                                        title: `Foto de ${model.name}`,
-                                        currentUrl: model.image_url,
-                                      })
-                                    }
-                                    className={`inline-flex items-center gap-1.5 rounded-full bg-ink/85 px-3.5 py-1.5 text-xs font-bold text-on-ink shadow-lg backdrop-blur transition-all hover:bg-brand hover:text-on-brand ${
-                                      has3dActive ? 'my-3' : 'mt-3'
-                                    }`}
-                                  >
-                                    <ImageIcon className="h-3.5 w-3.5" />
-                                    Trocar Imagem
-                                  </button>
-                                )}
-                              </div>
-
-                              {/* Direita: Dados do modelo, badges, peças, total e botão WhatsApp */}
-                              <div className="flex min-w-0 flex-1 flex-col justify-between">
-                                <div className="border-b border-border/70 px-5 pt-4 pb-3">
-                                  <div className="flex items-start justify-between gap-3">
-                                    <div className="min-w-0">
-                                      <EditableText
-                                        as="h2"
-                                        textKey={`model_name_${model.id}`}
-                                        defaultText={model.name}
-                                        entry={vbConfig.siteContent[`model_name_${model.id}`]}
-                                        isEditMode={isEditMode}
-                                        onCommit={handleCommitText}
-                                        className="truncate font-display text-lg font-extrabold tracking-tight text-ink sm:text-2xl"
-                                      />
-                                      <EditableText
-                                        as="p"
-                                        textKey={`model_cat_${model.id}`}
-                                        defaultText={categoryLabel}
-                                        entry={vbConfig.siteContent[`model_cat_${model.id}`]}
-                                        isEditMode={isEditMode}
-                                        onCommit={handleCommitText}
-                                        className="block text-xs font-medium text-ink-muted"
-                                      />
-                                    </div>
-                                    <div className="shrink-0 text-right">
-                                      <p className="font-display text-xl font-extrabold text-brand-text tabular-nums sm:text-2xl">
-                                        {formatBRL(activeTotal)}
-                                      </p>
-                                      <p className="text-[11px] font-semibold text-ink/75 tabular-nums">
-                                        {summary.items.length}{' '}
-                                        {summary.items.length === 1
-                                          ? dict.itemSingular
-                                          : dict.itemPlural}
-                                      </p>
-                                    </div>
-                                  </div>
-
-                                  <div className="mt-2.5 flex flex-wrap items-center gap-1.5">
-                                    <span className="inline-flex items-center gap-1 rounded-md bg-surface-neutral px-2.5 py-0.5 text-[11px] font-semibold text-ink/80">
-                                      <Clock className="h-3 w-3 shrink-0" />
-                                      {isFreeLabor ? dict.walkInBadge : dict.appointmentBadge}
-                                    </span>
-
-                                    <span
-                                      className={`inline-flex items-center gap-1 rounded-md px-2.5 py-0.5 text-[11px] font-semibold leading-tight ${
-                                        isFreeLabor
-                                          ? 'bg-brand-soft text-brand-text'
-                                          : 'bg-surface-neutral text-ink/80'
+                              <div className="flex h-full w-full flex-col overflow-hidden rounded-[14px] bg-card lg:min-h-[426px] lg:flex-row">
+                                {/* Esquerda (38% desktop): Visualizador 3D interativo ou foto limpa com fundo branco */}
+                                <div
+                                  className={`group/img relative flex w-full shrink-0 flex-col items-center justify-center border-b border-border bg-white lg:w-[38%] xl:w-[40%] lg:border-r lg:border-b-0 ${
+                                    has3dActive ? 'p-0' : 'p-5 sm:p-6'
+                                  }`}
+                                >
+                                  {isEditMode && (
+                                    <div
+                                      data-html2canvas-ignore="true"
+                                      className={`flex w-full items-center justify-between gap-1 rounded-lg border border-border bg-brand-soft px-3 py-1.5 text-[11px] text-ink ${
+                                        has3dActive ? 'm-3 mb-0 w-[calc(100%-1.5rem)]' : 'mb-3'
                                       }`}
                                     >
-                                      <Wrench className="h-3 w-3 shrink-0 text-brand-text" />
-                                      <span>{laborBadgeText}</span>
-                                    </span>
-
-                                    {summary.tmoHours !== null && summary.tmoHours > 0 && (
-                                      <span className="inline-flex items-center gap-1 rounded-md bg-surface-neutral px-2.5 py-0.5 text-[11px] font-semibold text-ink tabular-nums">
-                                        <Clock className="h-3 w-3 shrink-0 text-brand-text" />
-                                        TMO: {formatTmoHours(summary.tmoHours)}
+                                      <span className="inline-flex cursor-grab items-center gap-1 font-bold active:cursor-grabbing">
+                                        <GripVertical className="h-3.5 w-3.5 text-brand-text" />
+                                        Arrastar card
                                       </span>
-                                    )}
+                                      <div className="flex items-center gap-1">
+                                        <button
+                                          type="button"
+                                          onClick={() => moveModelCard(model.id, -1)}
+                                          title="Mover para esquerda"
+                                          className="rounded bg-card p-1 hover:bg-surface"
+                                        >
+                                          <ArrowLeft className="h-3 w-3" />
+                                        </button>
+                                        <button
+                                          type="button"
+                                          onClick={() => moveModelCard(model.id, 1)}
+                                          title="Mover para direita"
+                                          className="rounded bg-card p-1 hover:bg-surface"
+                                        >
+                                          <ArrowRight className="h-3 w-3" />
+                                        </button>
+                                        <button
+                                          type="button"
+                                          onClick={() => toggleModelCardHidden(model.id)}
+                                          title={isVisuallyHidden ? 'Exibir card' : 'Ocultar card'}
+                                          className="rounded bg-card p-1 hover:bg-surface"
+                                        >
+                                          {isVisuallyHidden ? (
+                                            <EyeOff className="h-3 w-3 text-brand-text" />
+                                          ) : (
+                                            <Eye className="h-3 w-3" />
+                                          )}
+                                        </button>
+                                      </div>
+                                    </div>
+                                  )}
 
-                                    {summary.items.length > 0 && (
-                                      <button
-                                        type="button"
-                                        data-html2canvas-ignore="true"
-                                        onClick={() => toggleCardDetails(model.id)}
-                                        className="inline-flex items-center gap-0.5 rounded-md border border-border bg-card px-2 py-0.5 text-[11px] font-semibold text-brand-text transition-colors hover:bg-brand-soft md:hidden"
-                                      >
-                                        {expandedCardDetailsIds[model.id]
-                                          ? dict.hideDetails
-                                          : dict.viewDetails}
-                                      </button>
-                                    )}
-                                  </div>
-
-                                  {(vbConfig.htmlOverrides?.[`model_html_${model.id}`]?.trim() ||
-                                    activeHtmlEditMode) && (
-                                    <div className="mt-2.5">
-                                      {vbConfig.htmlOverrides?.[`model_html_${model.id}`]?.trim() && (
-                                        <SafeHtml
-                                          html={vbConfig.htmlOverrides[`model_html_${model.id}`]}
-                                          onClick={
-                                            activeHtmlEditMode
-                                              ? (e) => {
-                                                  e.stopPropagation();
-                                                  openHtmlModalForKey(
-                                                    `model_html_${model.id}`,
-                                                    buildModelDefaultHtml(model)
-                                                  );
-                                                }
-                                              : undefined
+                                  {mount3dViewer && model3dSource ? (
+                                    <div className="h-full w-full flex-1">
+                                      <ErrorBoundary
+                                        screenName={`3D ${model.name}`}
+                                        fallback={staticPhotoStage}
+                                        onError={() => {
+                                          if (rawModel3dUrl) {
+                                            setFailedModel3dIds((prev) => ({
+                                              ...prev,
+                                              [model.id]: rawModel3dUrl,
+                                            }));
                                           }
-                                          className={`text-xs leading-snug text-ink [&_a]:text-brand-text [&_a]:underline ${
-                                            activeHtmlEditMode
-                                              ? 'cursor-pointer rounded-lg outline-2 outline-dashed outline-brand/50 hover:outline-brand'
-                                              : ''
-                                          }`}
+                                        }}
+                                      >
+                                        <Suspense fallback={staticPhotoStage}>
+                                          <Moto3DViewer
+                                            source={model3dSource}
+                                            modelName={model.name}
+                                            badgeText={dict.model3dBadge}
+                                            resetCameraLabel={dict.model3dResetCamera}
+                                            loadingText={dict.model3dLoading}
+                                            onError={() => {
+                                              if (rawModel3dUrl) {
+                                                setFailedModel3dIds((prev) => ({
+                                                  ...prev,
+                                                  [model.id]: rawModel3dUrl,
+                                                }));
+                                              }
+                                            }}
+                                          />
+                                        </Suspense>
+                                      </ErrorBoundary>
+                                    </div>
+                                  ) : (
+                                    staticPhotoStage
+                                  )}
+
+                                  {isEditMode && (
+                                    <button
+                                      type="button"
+                                      data-html2canvas-ignore="true"
+                                      onClick={() =>
+                                        setImageModal({
+                                          kind: 'model',
+                                          modelId: model.id,
+                                          title: `Foto de ${model.name}`,
+                                          currentUrl: model.image_url,
+                                        })
+                                      }
+                                      className={`inline-flex items-center gap-1.5 rounded-full bg-ink/85 px-3.5 py-1.5 text-xs font-bold text-on-ink shadow-lg backdrop-blur transition-all hover:bg-brand hover:text-on-brand ${
+                                        has3dActive ? 'my-3' : 'mt-3'
+                                      }`}
+                                    >
+                                      <ImageIcon className="h-3.5 w-3.5" />
+                                      Trocar Imagem
+                                    </button>
+                                  )}
+                                </div>
+
+                                {/* Direita: Dados do modelo, destaque de mão de obra, peças obrigatórias vs opcionais interativos, total e WhatsApp */}
+                                <div className="flex min-w-0 flex-1 flex-col justify-between bg-card">
+                                  <div className="border-b border-border/70 px-5 pt-4 pb-3">
+                                    <div className="flex items-start justify-between gap-3">
+                                      <div className="min-w-0">
+                                        <EditableText
+                                          as="h2"
+                                          textKey={`model_name_${model.id}`}
+                                          defaultText={model.name}
+                                          entry={vbConfig.siteContent[`model_name_${model.id}`]}
+                                          isEditMode={isEditMode}
+                                          onCommit={handleCommitText}
+                                          className="truncate font-display text-lg font-extrabold tracking-tight text-ink sm:text-2xl"
                                         />
+                                        <EditableText
+                                          as="p"
+                                          textKey={`model_cat_${model.id}`}
+                                          defaultText={categoryLabel}
+                                          entry={vbConfig.siteContent[`model_cat_${model.id}`]}
+                                          isEditMode={isEditMode}
+                                          onCommit={handleCommitText}
+                                          className="block text-xs font-medium text-ink-muted"
+                                        />
+                                      </div>
+                                      <div className="shrink-0 text-right">
+                                        <p className="font-display text-xl font-extrabold text-brand-text tabular-nums sm:text-2xl">
+                                          {formatBRL(activeTotal)}
+                                        </p>
+                                        <p className="text-[11px] font-semibold text-ink/75 tabular-nums">
+                                          {activeItemsCount}{' '}
+                                          {activeItemsCount === 1
+                                            ? dict.itemSingular
+                                            : dict.itemPlural}
+                                        </p>
+                                      </div>
+                                    </div>
+
+                                    <div className="mt-2.5 flex flex-wrap items-center gap-1.5">
+                                      <span
+                                        className={`inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1 text-[11px] leading-tight ${
+                                          isFreeLabor
+                                            ? 'border-brand/30 bg-brand-soft font-bold text-brand-text'
+                                            : 'border-border bg-surface-neutral font-semibold text-ink/85'
+                                        }`}
+                                      >
+                                        <Wrench className="h-3 w-3 shrink-0 text-brand-text" />
+                                        <span>{laborBadgeText}</span>
+                                      </span>
+
+                                      <span className="inline-flex items-center gap-1 rounded-md bg-surface-neutral px-2.5 py-1 text-[11px] font-semibold text-ink/80">
+                                        <Clock className="h-3 w-3 shrink-0" />
+                                        {isFreeLabor ? dict.walkInBadge : dict.appointmentBadge}
+                                      </span>
+
+                                      {summary.tmoHours !== null && summary.tmoHours > 0 && (
+                                        <span className="inline-flex items-center gap-1 rounded-md bg-surface-neutral px-2.5 py-1 text-[11px] font-semibold text-ink tabular-nums">
+                                          <Clock className="h-3 w-3 shrink-0 text-brand-text" />
+                                          TMO: {formatTmoHours(summary.tmoHours)}
+                                        </span>
                                       )}
-                                      {activeHtmlEditMode && (
+
+                                      {summary.items.length > 0 && (
                                         <button
                                           type="button"
                                           data-html2canvas-ignore="true"
-                                          onClick={(e) => {
-                                            e.stopPropagation();
-                                            openHtmlModalForKey(
-                                              `model_html_${model.id}`,
-                                              buildModelDefaultHtml(model)
-                                            );
-                                          }}
-                                          className="mt-1.5 inline-flex items-center gap-1 rounded-lg border border-brand/40 bg-brand-soft px-2.5 py-1 text-[10px] font-bold text-brand-text hover:bg-brand hover:text-on-brand"
+                                          onClick={() => toggleCardDetails(model.id)}
+                                          className="inline-flex items-center gap-0.5 rounded-md border border-border bg-card px-2 py-0.5 text-[11px] font-semibold text-brand-text transition-colors hover:bg-brand-soft md:hidden"
                                         >
-                                          <Code2 className="h-3 w-3" />
-                                          Editar HTML ({model.name})
+                                          {expandedCardDetailsIds[model.id]
+                                            ? dict.hideDetails
+                                            : dict.viewDetails}
                                         </button>
                                       )}
                                     </div>
-                                  )}
-                                </div>
 
-                                {/* Lista de peças e valores */}
-                                <div
-                                  data-capture-scroll-list="true"
-                                  className="max-h-[250px] flex-1 overflow-y-auto divide-y divide-border px-5"
-                                >
-                                  {summary.items.length === 0 &&
-                                  (isFreeLabor || summary.laborCost <= 0) ? (
-                                    <p className="py-8 text-center text-xs text-ink-muted">
-                                      {dict.noPartsLinked}
-                                    </p>
-                                  ) : (
-                                    <>
-                                      {summary.items.map(
-                                        ({ revisionPart, part, lineTotal, oilMeta }) => {
-                                          const dimmedOptional =
-                                            part.is_optional && !includeOptionals;
-                                          const translatedDesc = translatePartDescription(
-                                            part.description,
-                                            language
-                                          );
-                                          const oilCodeSubtext = oilMeta?.isEngineOil
-                                            ? oilMeta.saleMode === 'closed_bottle_1l'
-                                              ? oilMeta.surplusMl > 0
-                                                ? `${dict.codePrefix} ${part.code} • ${oilMeta.bottles} ${oilMeta.bottles === 1 ? 'frasco' : 'frascos'} de 1L (${formatLitersPT(oilMeta.oilLiters)}L no motor + ${oilMeta.surplusMl}ml de sobra entregue ao cliente)`
-                                                : `${dict.codePrefix} ${part.code} • ${oilMeta.bottles} ${oilMeta.bottles === 1 ? 'frasco' : 'frascos'} de 1L (${formatLitersPT(oilMeta.oilLiters)}L)`
-                                              : `${dict.codePrefix} ${part.code} · ${formatExactOilQuantity(oilMeta.oilLiters)}`
-                                            : `${dict.codePrefix} ${part.code}${
-                                                part.unit === 'ML' || revisionPart.quantity > 1
-                                                  ? ` · ${formatPartQuantity(part, revisionPart.quantity)}`
-                                                  : ''
-                                              }`;
-                                          return (
-                                            <div
-                                              key={`${revisionPart.id}-${part.code}`}
-                                              className={`flex items-start justify-between gap-3 py-2 transition-opacity ${
-                                                dimmedOptional ? 'opacity-45' : ''
-                                              }`}
-                                            >
-                                              <div className="min-w-0">
-                                                <p
-                                                  className={`text-xs font-medium leading-snug text-ink sm:text-[13px] ${
-                                                    dimmedOptional ? 'line-through' : ''
-                                                  }`}
-                                                >
-                                                  {translatedDesc}
-                                                  {part.is_optional &&
-                                                  !translatedDesc.includes('[Opcional]') &&
-                                                  !translatedDesc.includes('[Optional]') ? (
-                                                    <span className="ml-1 text-ink-muted">
-                                                      {dict.optionalTag}
-                                                    </span>
-                                                  ) : null}
-                                                </p>
-                                                <p
-                                                  className={`mt-0.5 font-mono text-[11px] leading-snug text-ink/75 ${
-                                                    expandedCardDetailsIds[model.id]
-                                                      ? 'block'
-                                                      : 'hidden md:block'
-                                                  }`}
-                                                >
-                                                  {oilCodeSubtext}
-                                                </p>
-                                              </div>
-                                              <span
-                                                className={`shrink-0 text-xs font-bold text-ink tabular-nums sm:text-[13px] ${
-                                                  dimmedOptional ? 'line-through' : ''
-                                                }`}
-                                              >
-                                                {formatBRL(lineTotal)}
-                                              </span>
-                                            </div>
-                                          );
-                                        }
-                                      )}
-                                      {!isFreeLabor && summary.laborCost > 0 && (
-                                        <div className="flex items-center justify-between gap-3 py-2">
-                                          <p className="text-xs font-semibold leading-snug text-ink sm:text-[13px]">
-                                            {laborTexts.laborShortLabel}
-                                          </p>
-                                          <span className="shrink-0 text-xs font-bold text-ink tabular-nums sm:text-[13px]">
-                                            {formatBRL(summary.laborCost)}
-                                          </span>
-                                        </div>
-                                      )}
-                                    </>
-                                  )}
-                                </div>
-
-                                {summary.oilSurplusNotice &&
-                                  summary.oilSurplusNotice.surplusMl > 0 && (
-                                    <p className="border-t border-border bg-surface/75 px-5 py-2 text-[11px] leading-snug text-ink/80">
-                                      Óleo comercializado apenas em frascos fechados de 1L. O
-                                      excedente ({summary.oilSurplusNotice.surplusMl}ml) é entregue
-                                      ao cliente para reposição.
-                                    </p>
-                                  )}
-
-                                {/* Rodapé do card: Barra vermelha de total + CTA verde Agendar no WhatsApp */}
-                                <div className="flex flex-col sm:flex-row sm:items-stretch">
-                                  <div
-                                    data-capture-footer-gradient="true"
-                                    className="flex flex-1 items-center justify-between gap-3 bg-gradient-to-r from-brand to-brand-hover px-5 py-3 text-on-brand"
-                                  >
-                                    <div>
-                                      <p className="text-[11px] font-bold uppercase tracking-wider text-on-brand">
-                                        {revTitleUpper}
-                                      </p>
-                                      <p className="text-[11px] text-on-brand/90 tabular-nums">
-                                        {dict.withoutOptionals}:{' '}
-                                        {formatBRL(summary.totalWithoutOptionals)}
-                                      </p>
-                                    </div>
-                                    <p className="font-display text-lg font-extrabold tracking-tight tabular-nums sm:text-xl">
-                                      {formatBRL(activeTotal)}
-                                    </p>
+                                    {(vbConfig.htmlOverrides?.[`model_html_${model.id}`]?.trim() ||
+                                      activeHtmlEditMode) && (
+                                      <div className="mt-2.5">
+                                        {vbConfig.htmlOverrides?.[`model_html_${model.id}`]?.trim() && (
+                                          <SafeHtml
+                                            html={vbConfig.htmlOverrides[`model_html_${model.id}`]}
+                                            onClick={
+                                              activeHtmlEditMode
+                                                ? (e) => {
+                                                    e.stopPropagation();
+                                                    openHtmlModalForKey(
+                                                      `model_html_${model.id}`,
+                                                      buildModelDefaultHtml(model)
+                                                    );
+                                                  }
+                                                : undefined
+                                            }
+                                            className={`text-xs leading-snug text-ink [&_a]:text-brand-text [&_a]:underline ${
+                                              activeHtmlEditMode
+                                                ? 'cursor-pointer rounded-lg outline-2 outline-dashed outline-brand/50 hover:outline-brand'
+                                                : ''
+                                            }`}
+                                          />
+                                        )}
+                                        {activeHtmlEditMode && (
+                                          <button
+                                            type="button"
+                                            data-html2canvas-ignore="true"
+                                            onClick={(e) => {
+                                              e.stopPropagation();
+                                              openHtmlModalForKey(
+                                                `model_html_${model.id}`,
+                                                buildModelDefaultHtml(model)
+                                              );
+                                            }}
+                                            className="mt-1.5 inline-flex items-center gap-1 rounded-lg border border-brand/40 bg-brand-soft px-2.5 py-1 text-[10px] font-bold text-brand-text hover:bg-brand hover:text-on-brand"
+                                          >
+                                            <Code2 className="h-3 w-3" />
+                                            Editar HTML ({model.name})
+                                          </button>
+                                        )}
+                                      </div>
+                                    )}
                                   </div>
 
-                                  <button
-                                    type="button"
-                                    onClick={() => {
-                                      if (isEditMode) return;
-                                      trackAllPixelsLeadContact(
-                                        data.seo,
-                                        {
-                                          content_name: model.name,
-                                          content_category: revisionLabel,
-                                        },
-                                        data.tracking_config
-                                      );
-                                      setScheduleTarget({
-                                        model,
-                                        summary,
-                                        includeOptionals,
-                                      });
-                                    }}
-                                    className="flex shrink-0 cursor-pointer items-center justify-center gap-2 bg-whatsapp px-5 py-3.5 text-sm font-bold text-on-whatsapp transition-colors hover:bg-whatsapp-hover sm:min-w-[235px]"
+                                  {/* Lista de peças obrigatórias + seção interativa de Itens Recomendados / Opcionais */}
+                                  <div
+                                    data-capture-scroll-list="true"
+                                    className="max-h-[260px] flex-1 overflow-y-auto px-5"
                                   >
-                                    <span className="inline-flex h-6 w-6 items-center justify-center rounded-full bg-on-whatsapp/10">
-                                      <WhatsAppIcon className="h-4 w-4" />
-                                    </span>
-                                    {language === 'pt' ? (
-                                      <EditableText
-                                        textKey={`model_cta_${model.id}`}
-                                        defaultText={dict.bookModelWhatsApp}
-                                        entry={vbConfig.siteContent[`model_cta_${model.id}`]}
-                                        isEditMode={isEditMode}
-                                        onCommit={handleCommitText}
-                                      />
+                                    {summary.items.length === 0 &&
+                                    (isFreeLabor || summary.laborCost <= 0) ? (
+                                      <p className="py-8 text-center text-xs text-ink-muted">
+                                        {dict.noPartsLinked}
+                                      </p>
                                     ) : (
-                                      <span>{dict.bookModelWhatsApp}</span>
+                                      <>
+                                        {optionalItems.length > 0 &&
+                                          (mandatoryItems.length > 0 ||
+                                            (!isFreeLabor && summary.laborCost > 0)) && (
+                                            <div className="pt-2.5 pb-1">
+                                              <span className="text-[10px] font-bold uppercase tracking-wider text-ink-muted">
+                                                {dict.mandatoryItemsHeading}
+                                              </span>
+                                            </div>
+                                          )}
+
+                                        <div className="divide-y divide-border">
+                                          {mandatoryItems.map(
+                                            ({ revisionPart, part, lineTotal, oilMeta }) => {
+                                              const translatedDesc = translatePartDescription(
+                                                part.description,
+                                                language
+                                              );
+                                              const oilCodeSubtext = oilMeta?.isEngineOil
+                                                ? oilMeta.saleMode === 'closed_bottle_1l'
+                                                  ? oilMeta.surplusMl > 0
+                                                    ? `${dict.codePrefix} ${part.code} • ${oilMeta.bottles} ${oilMeta.bottles === 1 ? 'frasco' : 'frascos'} de 1L (${formatLitersPT(oilMeta.oilLiters)}L no motor + ${oilMeta.surplusMl}ml de sobra entregue ao cliente)`
+                                                    : `${dict.codePrefix} ${part.code} • ${oilMeta.bottles} ${oilMeta.bottles === 1 ? 'frasco' : 'frascos'} de 1L (${formatLitersPT(oilMeta.oilLiters)}L)`
+                                                  : `${dict.codePrefix} ${part.code} · ${formatExactOilQuantity(oilMeta.oilLiters)}`
+                                                : `${dict.codePrefix} ${part.code}${
+                                                    part.unit === 'ML' || revisionPart.quantity > 1
+                                                      ? ` · ${formatPartQuantity(part, revisionPart.quantity)}`
+                                                      : ''
+                                                  }`;
+                                              return (
+                                                <div
+                                                  key={`${revisionPart.id}-${part.code}`}
+                                                  className="flex items-start justify-between gap-3 py-2"
+                                                >
+                                                  <div className="min-w-0">
+                                                    <p className="text-xs font-medium leading-snug text-ink sm:text-[13px]">
+                                                      {translatedDesc}
+                                                    </p>
+                                                    <p
+                                                      className={`mt-0.5 font-mono text-[11px] leading-snug text-ink/75 ${
+                                                        expandedCardDetailsIds[model.id]
+                                                          ? 'block'
+                                                          : 'hidden md:block'
+                                                      }`}
+                                                    >
+                                                      {oilCodeSubtext}
+                                                    </p>
+                                                  </div>
+                                                  <span className="shrink-0 text-xs font-bold text-ink tabular-nums sm:text-[13px]">
+                                                    {formatBRL(lineTotal)}
+                                                  </span>
+                                                </div>
+                                              );
+                                            }
+                                          )}
+
+                                          {!isFreeLabor && summary.laborCost > 0 && (
+                                            <div className="flex items-center justify-between gap-3 py-2">
+                                              <p className="text-xs font-semibold leading-snug text-ink sm:text-[13px]">
+                                                {laborTexts.laborShortLabel}
+                                              </p>
+                                              <span className="shrink-0 text-xs font-bold text-ink tabular-nums sm:text-[13px]">
+                                                {formatBRL(summary.laborCost)}
+                                              </span>
+                                            </div>
+                                          )}
+                                        </div>
+
+                                        {optionalItems.length > 0 && (
+                                          <div className="mt-1 border-t border-border pt-2 pb-1">
+                                            <div className="mb-1 flex flex-wrap items-center justify-between gap-2">
+                                              <div className="flex items-center gap-2">
+                                                <span className="text-[10px] font-bold uppercase tracking-wider text-brand-text">
+                                                  {dict.recommendedItemsHeading}
+                                                </span>
+                                                <span className="rounded bg-surface-neutral px-1.5 py-0.5 text-[10px] font-semibold text-ink-muted tabular-nums">
+                                                  {dict.optionalSelectedCount(
+                                                    selectedOptionalCodes.length,
+                                                    optionalItems.length
+                                                  )}
+                                                </span>
+                                              </div>
+                                              <button
+                                                type="button"
+                                                data-html2canvas-ignore="true"
+                                                onClick={handleJumpToOptionalsFaq}
+                                                className="cursor-pointer text-[11px] font-semibold text-brand-text underline-offset-2 hover:underline"
+                                              >
+                                                {dict.whyRecommendedLink}
+                                              </button>
+                                            </div>
+
+                                            <div className="divide-y divide-border/70">
+                                              {optionalItems.map(
+                                                ({ revisionPart, part, lineTotal }) => {
+                                                  const isChecked = selectedOptionalSet.has(
+                                                    part.code
+                                                  );
+                                                  const translatedDesc = stripOptionalTag(
+                                                    translatePartDescription(
+                                                      part.description,
+                                                      language
+                                                    )
+                                                  );
+                                                  const subtext = `${dict.codePrefix} ${part.code}${
+                                                    part.unit === 'ML' || revisionPart.quantity > 1
+                                                      ? ` · ${formatPartQuantity(part, revisionPart.quantity)}`
+                                                      : ''
+                                                  }`;
+                                                  return (
+                                                    <label
+                                                      key={`${revisionPart.id}-${part.code}`}
+                                                      className={`flex cursor-pointer items-start justify-between gap-3 py-2 transition-opacity ${
+                                                        isChecked ? '' : 'opacity-50'
+                                                      }`}
+                                                    >
+                                                      <div className="flex min-w-0 items-start gap-2.5">
+                                                        <input
+                                                          type="checkbox"
+                                                          checked={isChecked}
+                                                          onChange={() =>
+                                                            toggleOptionalPartSelection(
+                                                              model.id,
+                                                              selectedRevision,
+                                                              part.code
+                                                            )
+                                                          }
+                                                          className="mt-0.5 h-4 w-4 shrink-0 cursor-pointer rounded accent-brand"
+                                                        />
+                                                        <div className="min-w-0">
+                                                          <p
+                                                            className={`text-xs font-medium leading-snug text-ink sm:text-[13px] ${
+                                                              isChecked ? '' : 'line-through'
+                                                            }`}
+                                                          >
+                                                            {translatedDesc}
+                                                          </p>
+                                                          <p
+                                                            className={`mt-0.5 font-mono text-[11px] leading-snug text-ink/75 ${
+                                                              expandedCardDetailsIds[model.id]
+                                                                ? 'block'
+                                                                : 'hidden md:block'
+                                                            }`}
+                                                          >
+                                                            {subtext}
+                                                          </p>
+                                                        </div>
+                                                      </div>
+                                                      <span
+                                                        className={`shrink-0 text-xs font-bold text-ink tabular-nums sm:text-[13px] ${
+                                                          isChecked ? '' : 'line-through'
+                                                        }`}
+                                                      >
+                                                        {formatBRL(lineTotal)}
+                                                      </span>
+                                                    </label>
+                                                  );
+                                                }
+                                              )}
+                                            </div>
+                                          </div>
+                                        )}
+                                      </>
                                     )}
-                                  </button>
+                                  </div>
+
+                                  {summary.oilSurplusNotice &&
+                                    summary.oilSurplusNotice.surplusMl > 0 && (
+                                      <p className="border-t border-border bg-surface/75 px-5 py-2 text-[11px] leading-snug text-ink/80">
+                                        Óleo comercializado apenas em frascos fechados de 1L. O
+                                        excedente ({summary.oilSurplusNotice.surplusMl}ml) é
+                                        entregue ao cliente para reposição.
+                                      </p>
+                                    )}
+
+                                  {/* Rodapé do card: Barra vermelha de total + CTA verde Agendar no WhatsApp */}
+                                  <div className="flex flex-col overflow-hidden sm:flex-row sm:items-stretch">
+                                    <div
+                                      data-capture-footer-gradient="true"
+                                      className="flex flex-1 items-center justify-between gap-3 bg-gradient-to-r from-brand to-brand-hover px-5 py-3 text-on-brand"
+                                    >
+                                      <div>
+                                        <p className="text-[11px] font-bold uppercase tracking-wider text-on-brand">
+                                          {revTitleUpper}
+                                        </p>
+                                        <p className="text-[11px] text-on-brand/90 tabular-nums">
+                                          {dict.withoutOptionals}:{' '}
+                                          {formatBRL(summary.totalWithoutOptionals)}
+                                        </p>
+                                      </div>
+                                      <p className="font-display text-lg font-extrabold tracking-tight tabular-nums sm:text-xl">
+                                        {formatBRL(activeTotal)}
+                                      </p>
+                                    </div>
+
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        if (isEditMode) return;
+                                        trackAllPixelsLeadContact(
+                                          data.seo,
+                                          {
+                                            content_name: model.name,
+                                            content_category: revisionLabel,
+                                          },
+                                          data.tracking_config
+                                        );
+                                        setScheduleTarget({
+                                          model,
+                                          summary,
+                                          includeOptionals,
+                                          selectedOptionalCodes,
+                                        });
+                                      }}
+                                      className="flex shrink-0 cursor-pointer items-center justify-center gap-2 bg-whatsapp px-5 py-3.5 text-sm font-bold text-on-whatsapp transition-colors hover:bg-whatsapp-hover sm:min-w-[235px]"
+                                    >
+                                      <span className="inline-flex h-6 w-6 items-center justify-center rounded-full bg-on-whatsapp/10">
+                                        <WhatsAppIcon className="h-4 w-4" />
+                                      </span>
+                                      {language === 'pt' ? (
+                                        <EditableText
+                                          textKey={`model_cta_${model.id}`}
+                                          defaultText={dict.bookModelWhatsApp}
+                                          entry={vbConfig.siteContent[`model_cta_${model.id}`]}
+                                          isEditMode={isEditMode}
+                                          onCommit={handleCommitText}
+                                        />
+                                      ) : (
+                                        <span>{dict.bookModelWhatsApp}</span>
+                                      )}
+                                    </button>
+                                  </div>
                                 </div>
                               </div>
                             </article>
@@ -3182,9 +3462,16 @@ export function PublicPage({
           .split(/[\s,;:.!?/\\|-]+/)
           .filter(Boolean);
         const indexedFaqs = faqItems.map((faq, idx) => {
-          const translatedFaq = translateFaqItem(faq.question, faq.answer, language);
-          const savedFaqQ = vbConfig.siteContent[`faq_q_${faq.id}`];
-          const savedFaqA = vbConfig.siteContent[`faq_a_${faq.id}`];
+          const isDynamicOptionalsFaq = faq.id === DYNAMIC_OPTIONALS_FAQ_ID;
+          const translatedFaq = isDynamicOptionalsFaq
+            ? { question: faq.question, answer: faq.answer }
+            : translateFaqItem(faq.question, faq.answer, language);
+          const savedFaqQ = isDynamicOptionalsFaq
+            ? undefined
+            : vbConfig.siteContent[`faq_q_${faq.id}`];
+          const savedFaqA = isDynamicOptionalsFaq
+            ? undefined
+            : vbConfig.siteContent[`faq_a_${faq.id}`];
           const qEntry =
             language === 'pt'
               ? savedFaqQ
@@ -3201,6 +3488,7 @@ export function PublicPage({
           const displayA = aEntry?.text?.trim() ? aEntry.text : translatedFaq.answer;
           return {
             faq,
+            isDynamicOptionalsFaq,
             originalIndex: idx,
             translatedFaq,
             savedFaqQ,
@@ -3327,7 +3615,17 @@ export function PublicPage({
             ) : (
               <div className="space-y-3.5" role="presentation">
                 {visibleFaqs.map(
-                  ({ faq, originalIndex, translatedFaq, savedFaqQ, savedFaqA }, visibleIdx) => {
+                  (
+                    {
+                      faq,
+                      isDynamicOptionalsFaq,
+                      originalIndex,
+                      translatedFaq,
+                      savedFaqQ,
+                      savedFaqA,
+                    },
+                    visibleIdx
+                  ) => {
                     const isOpen = openFaqId === faq.id;
                     const itemNumber = String(originalIndex + 1).padStart(2, '0');
                     const triggerId = `faq-trigger-${faq.id}`;
@@ -3377,18 +3675,30 @@ export function PublicPage({
                               >
                                 {itemNumber}
                               </span>
-                              <EditableText
-                                textKey={`faq_q_${faq.id}`}
-                                defaultText={translatedFaq.question}
-                                entry={qEntry}
-                                isEditMode={isEditMode}
-                                onCommit={handleCommitText}
-                                className={`flex-1 text-sm font-bold leading-snug transition-colors sm:text-base ${
-                                  isOpen
-                                    ? 'text-brand-text'
-                                    : 'text-ink group-hover:text-brand-text group-focus-visible:text-brand-text'
-                                }`}
-                              />
+                              {isDynamicOptionalsFaq ? (
+                                <span
+                                  className={`flex-1 text-sm font-bold leading-snug transition-colors sm:text-base ${
+                                    isOpen
+                                      ? 'text-brand-text'
+                                      : 'text-ink group-hover:text-brand-text group-focus-visible:text-brand-text'
+                                  }`}
+                                >
+                                  {translatedFaq.question}
+                                </span>
+                              ) : (
+                                <EditableText
+                                  textKey={`faq_q_${faq.id}`}
+                                  defaultText={translatedFaq.question}
+                                  entry={qEntry}
+                                  isEditMode={isEditMode}
+                                  onCommit={handleCommitText}
+                                  className={`flex-1 text-sm font-bold leading-snug transition-colors sm:text-base ${
+                                    isOpen
+                                      ? 'text-brand-text'
+                                      : 'text-ink group-hover:text-brand-text group-focus-visible:text-brand-text'
+                                  }`}
+                                />
+                              )}
                             </div>
                             <span
                               aria-hidden="true"
@@ -3417,14 +3727,33 @@ export function PublicPage({
                         >
                           <div className="overflow-hidden">
                             <div className="border-t border-border/75 px-4 pt-3.5 pb-5 text-sm leading-relaxed text-ink-muted sm:px-6 sm:pl-[5.5rem] sm:pb-6">
-                              <EditableText
-                                as="p"
-                                textKey={`faq_a_${faq.id}`}
-                                defaultText={translatedFaq.answer}
-                                entry={aEntry}
-                                isEditMode={isEditMode}
-                                onCommit={handleCommitText}
-                              />
+                              {isDynamicOptionalsFaq ? (
+                                <div className="space-y-2.5">
+                                  <p>{dict.dynamicOptionalsFaqIntro}</p>
+                                  {optionalRecommendations.length > 0 && (
+                                    <ul className="list-disc space-y-1.5 pl-5">
+                                      {optionalRecommendations.map((item) => (
+                                        <li key={item.code}>
+                                          <strong className="font-semibold text-ink">
+                                            {translatePartDescription(item.name, language)}:
+                                          </strong>{' '}
+                                          <span>{item.reason}</span>
+                                        </li>
+                                      ))}
+                                    </ul>
+                                  )}
+                                  <p>{dict.dynamicOptionalsFaqClosing}</p>
+                                </div>
+                              ) : (
+                                <EditableText
+                                  as="p"
+                                  textKey={`faq_a_${faq.id}`}
+                                  defaultText={translatedFaq.answer}
+                                  entry={aEntry}
+                                  isEditMode={isEditMode}
+                                  onCommit={handleCommitText}
+                                />
+                              )}
                             </div>
                           </div>
                         </div>
@@ -4520,6 +4849,7 @@ export function PublicPage({
             revisionSubtitle={scheduleTarget.revisionSubtitle ?? revisionSubtitle}
             summary={scheduleTarget.summary}
             initialIncludeOptionals={scheduleTarget.includeOptionals}
+            initialSelectedOptionalCodes={scheduleTarget.selectedOptionalCodes}
             units={data.seo?.units || []}
             language={language}
             darkMode={darkMode}

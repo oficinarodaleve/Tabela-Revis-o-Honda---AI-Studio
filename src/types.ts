@@ -38,6 +38,7 @@ export interface Part {
   price: number;
   mode: PriceMode;
   is_optional: boolean;
+  descricao_recomendacao?: string;
   microwork_price: number | null;
   manual_fallback_price?: number | null;
   manual_fallback_updated_at?: string | null;

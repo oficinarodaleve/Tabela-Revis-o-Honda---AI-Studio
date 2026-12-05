@@ -104,39 +104,33 @@
 }
 
 .moto-card-animated-border {
-  border: 2px solid transparent;
-  background-image:
-    linear-gradient(var(--card), var(--card)),
-    conic-gradient(
-      from var(--border-angle),
-      #E5E7EB 0deg,
-      #D1D5DB 110deg,
-      #E5E7EB 220deg,
-      #C8102E 290deg,
-      #FF4D6A 325deg,
-      #FFFFFF 345deg,
-      #A50D24 353deg,
-      #C8102E 360deg
-    );
-  background-origin: border-box;
-  background-clip: padding-box, border-box;
+  padding: 2px;
+  background-image: conic-gradient(
+    from var(--border-angle),
+    #E5E7EB 0deg,
+    #D1D5DB 110deg,
+    #E5E7EB 220deg,
+    #C8102E 290deg,
+    #FF4D6A 325deg,
+    #FFFFFF 345deg,
+    #A50D24 353deg,
+    #C8102E 360deg
+  );
   animation: borderSpin 4s linear infinite;
 }
 
 .dark .moto-card-animated-border {
-  background-image:
-    linear-gradient(var(--card), var(--card)),
-    conic-gradient(
-      from var(--border-angle),
-      #2A2F3A 0deg,
-      #374151 110deg,
-      #2A2F3A 220deg,
-      #C8102E 290deg,
-      #FF4D6A 325deg,
-      #FFFFFF 345deg,
-      #A50D24 353deg,
-      #C8102E 360deg
-    );
+  background-image: conic-gradient(
+    from var(--border-angle),
+    #2A2F3A 0deg,
+    #374151 110deg,
+    #2A2F3A 220deg,
+    #C8102E 290deg,
+    #FF4D6A 325deg,
+    #FFFFFF 345deg,
+    #A50D24 353deg,
+    #C8102E 360deg
+  );
 }
 
 .moto-card-animated-border:hover {

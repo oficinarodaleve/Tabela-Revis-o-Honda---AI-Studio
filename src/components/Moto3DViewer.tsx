@@ -428,20 +428,20 @@ export function Moto3DViewer({
         </div>
       )}
 
-      {/* Botão discreto de reset da câmera */}
-      <button
-        type="button"
-        onClick={handleReset}
-        title={resetCameraLabel}
-        aria-label={resetCameraLabel}
-        className="absolute right-3 top-3 z-10 inline-flex h-8 w-8 cursor-pointer items-center justify-center rounded-full border border-gray-200 bg-white text-gray-700 shadow-sm transition-colors hover:border-[#C8102E] hover:text-[#C8102E]"
-      >
-        <RotateCcw className="h-3.5 w-3.5" />
-      </button>
-
-      {/* Badge discreto de instrução 360° */}
-      <div className="pointer-events-none absolute bottom-3 left-1/2 z-10 -translate-x-1/2 whitespace-nowrap rounded-full border border-gray-200 bg-white px-3 py-1 text-[11px] font-semibold text-gray-700 shadow-sm">
-        {badgeText}
+      {/* Controle discreto no canto inferior: interação 360° e reset de ângulo */}
+      <div className="pointer-events-none absolute inset-x-3 bottom-3 z-10 flex items-center justify-between gap-2">
+        <div className="pointer-events-none inline-flex items-center whitespace-nowrap rounded-full border border-gray-200 bg-white/95 px-3 py-1 text-[11px] font-semibold text-gray-700 shadow-sm">
+          {badgeText}
+        </div>
+        <button
+          type="button"
+          onClick={handleReset}
+          title={resetCameraLabel}
+          aria-label={resetCameraLabel}
+          className="pointer-events-auto inline-flex h-8 w-8 cursor-pointer items-center justify-center rounded-full border border-gray-200 bg-white/95 text-gray-700 shadow-sm transition-colors hover:border-[#C8102E] hover:text-[#C8102E]"
+        >
+          <RotateCcw className="h-3.5 w-3.5" />
+        </button>
       </div>
     </div>
   );

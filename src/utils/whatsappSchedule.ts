@@ -3,6 +3,7 @@ import { getUnitWhatsAppNumber, sanitizeWhatsAppDigits } from '../components/Wha
 import {
   ComputedRevisionSummary,
   comparePartNamesPT,
+  computeRevisionTotalWithSelectedOptionals,
   formatBRL,
   formatExactOilQuantity,
   formatLitersPT,
@@ -19,6 +20,7 @@ export interface BuildWhatsAppMessageParams {
   revisionSubtitle?: string;
   summary: ComputedRevisionSummary;
   includeOptionals: boolean;
+  selectedOptionalCodes?: string[];
   unit?: UnitLocation;
   includeDownloadedImageNote?: boolean;
   calculatorContext?: CalculatorContextForWhatsApp;
@@ -41,6 +43,7 @@ export function buildWhatsAppScheduleMessage({
   revisionSubtitle,
   summary,
   includeOptionals,
+  selectedOptionalCodes,
   unit,
   includeDownloadedImageNote = false,
   calculatorContext,
@@ -52,8 +55,15 @@ export function buildWhatsAppScheduleMessage({
     : revisionLabel;
   const displayModelName = calculatorContext?.modelLabel || model.name;
 
+  const hasExplicitSelection = selectedOptionalCodes !== undefined;
+  const selectedOptionalSet = new Set(selectedOptionalCodes || []);
+  const isPartIncluded = (part: ComputedRevisionSummary['items'][number]['part']) => {
+    if (!part.is_optional) return true;
+    return hasExplicitSelection ? selectedOptionalSet.has(part.code) : includeOptionals;
+  };
+
   const activeItems = [...summary.items]
-    .filter(({ part }) => (includeOptionals ? true : !part.is_optional))
+    .filter(({ part }) => isPartIncluded(part))
     .sort((a, b) => {
       const byName = comparePartNamesPT(a.part.description, b.part.description);
       if (byName !== 0) return byName;
@@ -61,9 +71,14 @@ export function buildWhatsAppScheduleMessage({
     });
 
   const hasOptionals = summary.items.some(({ part }) => part.is_optional);
-  const estimatedTotal = includeOptionals
-    ? summary.totalWithOptionals
-    : summary.totalWithoutOptionals;
+  const anyOptionalIncluded = summary.items.some(
+    ({ part }) => part.is_optional && isPartIncluded(part)
+  );
+  const estimatedTotal = hasExplicitSelection
+    ? computeRevisionTotalWithSelectedOptionals(summary, selectedOptionalSet)
+    : includeOptionals
+      ? summary.totalWithOptionals
+      : summary.totalWithoutOptionals;
   const isFreeLabor = isFreeLaborRevision(revisionNumber);
 
   const lines: string[] = [
@@ -129,7 +144,7 @@ export function buildWhatsAppScheduleMessage({
 
   if (hasOptionals) {
     lines.push(
-      includeOptionals
+      anyOptionalIncluded
         ? '_Inclui itens opcionais selecionados no simulador._'
         : '_Orçamento somente com peças obrigatórias (sem itens opcionais)._'
     );
