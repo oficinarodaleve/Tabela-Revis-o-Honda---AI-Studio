@@ -248,6 +248,8 @@ export interface UiDictionary {
   model3dBadge: string;
   model3dResetCamera: string;
   model3dLoading: string;
+  rotate360Left: string;
+  rotate360Right: string;
   privacyParagraph1: string;
   privacyParagraph2: string;
   privacyParagraph3: string;
@@ -373,6 +375,8 @@ export const UI_TRANSLATIONS: Record<SiteLanguage, UiDictionary> = {
     model3dBadge: '360° • Arraste para girar',
     model3dResetCamera: 'Resetar câmera 3D',
     model3dLoading: 'Carregando modelo 3D...',
+    rotate360Left: 'Girar moto para a esquerda',
+    rotate360Right: 'Girar moto para a direita',
     privacyParagraph1:
       'A Rodaleve Honda respeita a sua privacidade. Este portal de consulta de revisões não armazena dados pessoais sensíveis no navegador. Caso você utilize o recurso de geolocalização para traçar rotas até nossas unidades, sua localização é processada apenas em tempo real para o cálculo do trajeto.',
     privacyParagraph2:
@@ -498,6 +502,8 @@ export const UI_TRANSLATIONS: Record<SiteLanguage, UiDictionary> = {
     model3dBadge: '360° • Drag to rotate',
     model3dResetCamera: 'Reset 3D camera',
     model3dLoading: 'Loading 3D model...',
+    rotate360Left: 'Rotate motorcycle left',
+    rotate360Right: 'Rotate motorcycle right',
     privacyParagraph1:
       'Rodaleve Honda respects your privacy. This service inquiry portal does not store sensitive personal data in your browser. If you use the geolocation feature to plan routes to our branches, your location is processed solely in real time to calculate the route.',
     privacyParagraph2:
@@ -623,6 +629,8 @@ export const UI_TRANSLATIONS: Record<SiteLanguage, UiDictionary> = {
     model3dBadge: '360° • Arrastra para girar',
     model3dResetCamera: 'Restablecer cámara 3D',
     model3dLoading: 'Cargando modelo 3D...',
+    rotate360Left: 'Girar moto a la izquierda',
+    rotate360Right: 'Girar moto a la derecha',
     privacyParagraph1:
       'Rodaleve Honda respeta tu privacidad. Este portal de consulta de revisiones no almacena datos personales sensibles en el navegador. Si utilizas la función de geolocalización para trazar rutas hasta nuestras sucursales, tu ubicación se procesa únicamente en tiempo real para calcular el trayecto.',
     privacyParagraph2:

@@ -125,6 +125,9 @@ export async function collectEmbeddedUploads(
 
   for (const m of source.models || []) {
     addUrl(m.image_url);
+    for (const frameUrl of m.imagens_360 || []) {
+      addUrl(frameUrl);
+    }
   }
   if (source.visual_builder?.imageOverrides) {
     for (const v of Object.values(source.visual_builder.imageOverrides)) {

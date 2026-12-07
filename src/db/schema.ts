@@ -41,6 +41,7 @@ export const models = pgTable('models', {
   segmentSlug: text('segment_slug').notNull(),
   imageUrl: text('image_url').notNull().default(''),
   modelo3dUrl: text('modelo_3d_url').notNull().default(''),
+  imagens360: text('imagens_360').notNull().default('[]'),
   hidden: integer('hidden').notNull().default(0),
   sortOrder: integer('sort_order').notNull().default(0),
   laborPrice: doublePrecision('labor_price'),
@@ -133,6 +134,23 @@ export const uploadedFiles = pgTable('uploaded_files', {
   dataBase64: text('data_base64').notNull(),
   sizeBytes: integer('size_bytes').notNull(),
   createdAt: text('created_at').notNull(),
+});
+
+export const analyticsEvents = pgTable('analytics_events', {
+  id: serial('id').primaryKey(),
+  sessionId: text('session_id').notNull().default(''),
+  eventType: text('event_type').notNull(),
+  modelId: integer('model_id'),
+  modelName: text('model_name').notNull().default(''),
+  revisionNumber: integer('revision_number'),
+  channel: text('channel').notNull().default('Acesso Direto'),
+  utmSource: text('utm_source').notNull().default(''),
+  utmMedium: text('utm_medium').notNull().default(''),
+  utmCampaign: text('utm_campaign').notNull().default(''),
+  utmContent: text('utm_content').notNull().default(''),
+  referrerHost: text('referrer_host').notNull().default(''),
+  pagePath: text('page_path').notNull().default('/'),
+  createdAt: timestamp('created_at').defaultNow().notNull(),
 });
 
 export const modelsRelations = relations(models, ({ many }) => ({

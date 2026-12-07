@@ -6,9 +6,9 @@
   --brand-hover: #A50D25;
   --brand-soft: #FBE9EC;
   --brand-text: #C8102E;
-  --ink: #111827;
-  --ink-muted: #6B7280;
-  --surface: #F7F5F2;
+  --ink: #0F172A;
+  --ink-muted: #334155;
+  --surface: #F8F7F4;
   --surface-neutral: #F3F4F6;
   --card: #FFFFFF;
   --border: #E5E7EB;
@@ -25,7 +25,7 @@
   --brand-soft: #2D141B;
   --brand-text: #FF6B81;
   --ink: #F3F4F6;
-  --ink-muted: #9CA3AF;
+  --ink-muted: #CBD5E1;
   --surface: #0F1115;
   --surface-neutral: #20242E;
   --card: #171A21;
@@ -58,7 +58,7 @@
 @layer base {
   :root {
     --font-display: 'Plus Jakarta Sans', system-ui, -apple-system, sans-serif;
-    --font-body: 'DM Sans', system-ui, -apple-system, sans-serif;
+    --font-body: 'Inter', system-ui, -apple-system, sans-serif;
     --font-mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, monospace;
   }
 
@@ -71,11 +71,90 @@
 
   h1, h2, h3, h4, .font-display {
     font-family: var(--font-display);
+    letter-spacing: -0.02em;
   }
 
   code, pre, .font-mono {
     font-family: var(--font-mono);
   }
+}
+
+.part-code-mono {
+  font-family: var(--font-mono);
+  font-size: 0.75rem;
+  font-weight: 500;
+  color: #475569;
+}
+
+.dark .part-code-mono {
+  color: #CBD5E1;
+}
+
+/* Glass Board surface primitives (light frosted board + paired dark mode) */
+.glass-header {
+  background-color: rgba(255, 255, 255, 0.74);
+  backdrop-filter: blur(14px);
+  -webkit-backdrop-filter: blur(14px);
+  border-color: rgba(255, 255, 255, 0.88);
+  box-shadow: 0 4px 20px rgba(15, 23, 42, 0.04);
+}
+
+.dark .glass-header {
+  background-color: rgba(23, 26, 33, 0.78);
+  border-color: rgba(255, 255, 255, 0.1);
+  box-shadow: 0 6px 24px rgba(0, 0, 0, 0.28);
+}
+
+.glass-sidebar {
+  background-color: rgba(255, 255, 255, 0.72);
+  backdrop-filter: blur(14px);
+  -webkit-backdrop-filter: blur(14px);
+  border-color: rgba(255, 255, 255, 0.88);
+  box-shadow: 0 12px 32px rgba(15, 23, 42, 0.06);
+}
+
+.dark .glass-sidebar {
+  background-color: rgba(23, 26, 33, 0.78);
+  border-color: rgba(255, 255, 255, 0.1);
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.34);
+}
+
+.glass-card {
+  background-color: rgba(255, 255, 255, 0.76);
+  backdrop-filter: blur(14px);
+  -webkit-backdrop-filter: blur(14px);
+  border-color: rgba(255, 255, 255, 0.9);
+  box-shadow: 0 12px 32px rgba(15, 23, 42, 0.06);
+}
+
+.dark .glass-card {
+  background-color: rgba(23, 26, 33, 0.78);
+  border-color: rgba(255, 255, 255, 0.11);
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.32);
+}
+
+.glass-soft {
+  background-color: rgba(255, 255, 255, 0.58);
+  backdrop-filter: blur(10px);
+  -webkit-backdrop-filter: blur(10px);
+  border-color: rgba(255, 255, 255, 0.85);
+}
+
+.dark .glass-soft {
+  background-color: rgba(29, 33, 43, 0.66);
+  border-color: rgba(255, 255, 255, 0.09);
+}
+
+.glass-pill {
+  background-color: rgba(255, 255, 255, 0.64);
+  backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
+  border-color: rgba(255, 255, 255, 0.85);
+}
+
+.dark .glass-pill {
+  background-color: rgba(32, 36, 46, 0.72);
+  border-color: rgba(255, 255, 255, 0.12);
 }
 
 .tabular-nums {
@@ -107,9 +186,9 @@
   padding: 2px;
   background-image: conic-gradient(
     from var(--border-angle),
-    #E5E7EB 0deg,
-    #D1D5DB 110deg,
-    #E5E7EB 220deg,
+    rgba(255, 255, 255, 0.92) 0deg,
+    #E5E7EB 110deg,
+    rgba(255, 255, 255, 0.92) 220deg,
     #C8102E 290deg,
     #FF4D6A 325deg,
     #FFFFFF 345deg,
@@ -135,24 +214,22 @@
 
 .moto-card-animated-border:hover {
   box-shadow:
-    0 12px 28px -8px rgba(200, 16, 46, 0.24),
-    0 0 18px -3px rgba(255, 77, 106, 0.28);
+    0 14px 32px -8px rgba(200, 16, 46, 0.22),
+    0 0 18px -3px rgba(255, 77, 106, 0.25);
 }
 
 .faq-item-active {
-  border-color: rgba(200, 16, 46, 0.65);
+  border-color: rgba(218, 37, 29, 0.32);
   box-shadow:
-    0 0 0 1px rgba(200, 16, 46, 0.22),
-    0 0 24px -6px rgba(200, 16, 46, 0.24),
-    0 10px 24px -12px rgba(255, 77, 106, 0.35);
+    0 0 0 1px rgba(218, 37, 29, 0.14),
+    0 12px 28px -10px rgba(200, 16, 46, 0.22);
 }
 
 .dark .faq-item-active {
-  border-color: rgba(255, 77, 106, 0.65);
+  border-color: rgba(255, 107, 129, 0.55);
   box-shadow:
-    0 0 0 1px rgba(255, 77, 106, 0.26),
-    0 0 26px -6px rgba(255, 77, 106, 0.32),
-    0 12px 28px -12px rgba(200, 16, 46, 0.4);
+    0 0 0 1px rgba(255, 107, 129, 0.22),
+    0 12px 28px -10px rgba(200, 16, 46, 0.36);
 }
 
 .faq-accordion-panel {

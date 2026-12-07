@@ -1,17 +1,40 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { CheckCircle2, Copy, Download, Image as ImageIcon, Plus, Save, Trash2, Upload } from 'lucide-react';
+import {
+  AlertTriangle,
+  CheckCircle2,
+  Copy,
+  Download,
+  Image as ImageIcon,
+  Link2,
+  Plus,
+  RefreshCw,
+  Save,
+  Sparkles,
+  Trash2,
+  Upload,
+} from 'lucide-react';
 import {
   FaqItem,
+  MotoModel,
   SeoSettings,
   UnitLocation,
 } from '../../types';
 import { adminFetch, uploadAdminImageFile } from '../../utils/adminAuth';
 import { saveGestorDraftCache } from '../../utils/gestorBackup';
+import {
+  buildOptimizedSeoSuggestion,
+  buildSyncedRobotsTxt,
+  buildSyncedSitemapXml,
+  isBase64DataImage,
+  LEGACY_CANONICAL_HOST,
+  resolveCanonicalBaseUrl,
+} from '../../utils/seoSchema';
 import { buildJsonLd } from '../SeoHeadSync';
 
 interface TabSeoIdentityProps {
   seo: SeoSettings;
   faqs?: FaqItem[];
+  models?: MotoModel[];
   onSaved: () => Promise<void>;
   onToast: (type: 'success' | 'error', msg: string) => void;
   autoSaveEnabled?: boolean;
@@ -241,6 +264,7 @@ function CoordinateInput({
 export function TabSeoIdentity({
   seo,
   faqs = [],
+  models = [],
   onSaved,
   onToast,
   autoSaveEnabled = true,
@@ -483,10 +507,129 @@ export function TabSeoIdentity({
     ? draft.meta_description
     : draft.og_description || draft.meta_description;
 
-  const jsonLdString = useMemo(
-    () => JSON.stringify(buildJsonLd(draft, faqs), null, 2),
-    [draft, faqs]
+  const liveOrigin = useMemo(() => {
+    if (typeof window !== 'undefined' && window.location?.origin) {
+      return window.location.origin;
+    }
+    return undefined;
+  }, []);
+
+  const resolvedCanonicalOrigin = useMemo(
+    () => resolveCanonicalBaseUrl(draft, liveOrigin),
+    [draft, liveOrigin]
   );
+
+  const isOgImageBase64 = useMemo(() => isBase64DataImage(draft.og_image), [draft.og_image]);
+
+  const jsonLdString = useMemo(
+    () => JSON.stringify(buildJsonLd(draft, faqs, models), null, 2),
+    [draft, faqs, models]
+  );
+
+  const titleLengthStatus = useMemo(() => {
+    const len = draft.meta_title.length;
+    if (len >= 50 && len <= 60) {
+      return {
+        label: 'Tamanho ideal (50–60)',
+        badgeClass: 'border-emerald-500/30 bg-emerald-500/12 text-emerald-700 dark:text-emerald-300',
+        barClass: 'bg-emerald-500',
+      };
+    }
+    if (len < 50) {
+      return {
+        label: len === 0 ? 'Vazio · ideal 50–60' : 'Curto · ideal 50–60',
+        badgeClass: 'border-amber-500/35 bg-amber-500/12 text-amber-800 dark:text-amber-300',
+        barClass: 'bg-amber-500',
+      };
+    }
+    return {
+      label: 'Longo · pode cortar no Google',
+      badgeClass: 'border-brand/35 bg-brand-soft text-brand-text',
+      barClass: 'bg-brand',
+    };
+  }, [draft.meta_title]);
+
+  const descLengthStatus = useMemo(() => {
+    const len = draft.meta_description.length;
+    if (len >= 140 && len <= 155) {
+      return {
+        label: 'Tamanho ideal (140–155)',
+        badgeClass: 'border-emerald-500/30 bg-emerald-500/12 text-emerald-700 dark:text-emerald-300',
+        barClass: 'bg-emerald-500',
+      };
+    }
+    if (len < 140) {
+      return {
+        label: len === 0 ? 'Vazia · ideal 140–155' : 'Curta · ideal 140–155',
+        badgeClass: 'border-amber-500/35 bg-amber-500/12 text-amber-800 dark:text-amber-300',
+        barClass: 'bg-amber-500',
+      };
+    }
+    return {
+      label: 'Longa · pode truncar no Google',
+      badgeClass: 'border-brand/35 bg-brand-soft text-brand-text',
+      barClass: 'bg-brand',
+    };
+  }, [draft.meta_description]);
+
+  const hasDomainDesync = useMemo(() => {
+    const base = resolvedCanonicalOrigin.toLowerCase();
+    const robots = (draft.robots_txt || '').toLowerCase();
+    const sitemap = (draft.sitemap_xml || '').toLowerCase();
+    return (
+      !robots.includes(base) ||
+      !sitemap.includes(base) ||
+      robots.includes(LEGACY_CANONICAL_HOST) ||
+      sitemap.includes(LEGACY_CANONICAL_HOST)
+    );
+  }, [draft.robots_txt, draft.sitemap_xml, resolvedCanonicalOrigin]);
+
+  const handleApplyOptimizedSuggestion = () => {
+    const suggestion = buildOptimizedSeoSuggestion(draft);
+    update({
+      meta_title: suggestion.meta_title,
+      meta_description: suggestion.meta_description,
+    });
+    onToast('success', 'Sugestão otimizada aplicada ao Meta Title e Meta Description!');
+  };
+
+  const handleCanonicalChange = (nextCanonical: string) => {
+    setJustSavedMsg(null);
+    setDraft((prev) => {
+      const nextBase = resolveCanonicalBaseUrl({ canonical_url: nextCanonical }, liveOrigin);
+      const prevLooksSyncedOrEmpty =
+        !prev.sitemap_xml ||
+        !prev.robots_txt ||
+        prev.sitemap_xml.includes(LEGACY_CANONICAL_HOST) ||
+        prev.robots_txt.includes(LEGACY_CANONICAL_HOST) ||
+        (prev.canonical_url &&
+          prev.sitemap_xml.includes(prev.canonical_url.replace(/\/+$/, '')));
+
+      return {
+        ...prev,
+        canonical_url: nextCanonical,
+        ...(prevLooksSyncedOrEmpty && /^https?:\/\/[^/\s]+\.[^/\s]+/i.test(nextCanonical.trim())
+          ? {
+              robots_txt: buildSyncedRobotsTxt(nextBase, prev.robots_txt),
+              sitemap_xml: buildSyncedSitemapXml(nextBase, prev.sitemap_xml),
+            }
+          : {}),
+      };
+    });
+  };
+
+  const handleSyncDomainFiles = (explicitOrigin?: string) => {
+    const targetBase = resolveCanonicalBaseUrl(
+      { canonical_url: explicitOrigin || draft.canonical_url },
+      liveOrigin
+    );
+    update({
+      canonical_url: targetBase,
+      robots_txt: buildSyncedRobotsTxt(targetBase, draft.robots_txt),
+      sitemap_xml: buildSyncedSitemapXml(targetBase, draft.sitemap_xml),
+    });
+    onToast('success', `Canônica, robots.txt e sitemap.xml sincronizados com ${targetBase}!`);
+  };
 
   const handleUpdateUnit = (idx: number, patch: Partial<UnitLocation>) => {
     const next = draft.units.map((u, i) => (i === idx ? { ...u, ...patch } : u));
@@ -524,25 +667,25 @@ export function TabSeoIdentity({
   };
 
   const handleGenerateRobots = () => {
-    const base = (draft.canonical_url || 'https://revisoes.rodaleve.com.br').replace(/\/$/, '');
     update({
-      robots_txt: `User-agent: *\nAllow: /\nDisallow: /gestor\n\nSitemap: ${base}/sitemap.xml`,
+      robots_txt: buildSyncedRobotsTxt(resolvedCanonicalOrigin),
     });
+    onToast('success', 'robots.txt atualizado para o domínio canônico.');
   };
 
   const handleGenerateSitemap = () => {
-    const base = (draft.canonical_url || 'https://revisoes.rodaleve.com.br').replace(/\/$/, '');
     update({
-      sitemap_xml: `<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n  <url>\n    <loc>${base}/</loc>\n    <lastmod>${new Date().toISOString().slice(0, 10)}</lastmod>\n    <changefreq>weekly</changefreq>\n    <priority>1.0</priority>\n  </url>\n</urlset>`,
+      sitemap_xml: buildSyncedSitemapXml(resolvedCanonicalOrigin),
     });
+    onToast('success', 'sitemap.xml gerado para o domínio canônico.');
   };
 
   return (
     <div className="space-y-6">
-      <div className="flex flex-col justify-between gap-4 sm:flex-row sm:items-center">
+      <div className="glass-card flex flex-col justify-between gap-4 rounded-2xl border p-5 sm:flex-row sm:items-center">
         <div>
           <div className="flex flex-wrap items-center gap-2.5">
-            <h1 className="font-display text-2xl font-bold text-ink">
+            <h1 className="font-display text-2xl font-extrabold text-ink">
               SEO & Identidade
             </h1>
             {hasPendingChanges && (
@@ -558,7 +701,7 @@ export function TabSeoIdentity({
             )}
           </div>
           <p className="mt-1 text-sm text-ink-muted">
-            Identidade visual, metadados de busca, compartilhamento social e dados estruturados locais.
+            Identidade visual, metadados de busca, compartilhamento social e dados estruturados locais (@graph multi-unidades + FAQPage).
           </p>
         </div>
 
@@ -566,7 +709,7 @@ export function TabSeoIdentity({
           type="button"
           disabled={saving}
           onClick={handleSave}
-          className={`inline-flex items-center gap-2 self-start rounded-xl bg-brand px-5 py-2.5 text-xs font-bold text-on-brand transition-all hover:bg-brand-hover disabled:opacity-60 ${
+          className={`inline-flex cursor-pointer items-center gap-2 self-start rounded-xl bg-brand px-5 py-2.5 text-xs font-bold text-on-brand transition-all hover:bg-brand-hover disabled:opacity-60 ${
             hasPendingChanges
               ? 'shadow-md ring-2 ring-brand/30'
               : ''
@@ -585,13 +728,13 @@ export function TabSeoIdentity({
         {/* Coluna Esquerda: Formulários */}
         <div className="space-y-6 lg:col-span-8">
           {/* Card 1: Identidade visual, SEO on-page e compartilhamento */}
-          <div className="space-y-5 rounded-2xl border border-border bg-card p-5">
-            <h2 className="text-base font-bold text-ink">
+          <div className="glass-card space-y-5 rounded-2xl border p-5">
+            <h2 className="font-display text-base font-extrabold text-ink">
               Identidade visual, SEO on-page e compartilhamento
             </h2>
 
             {/* Favicon */}
-            <div className="rounded-xl border border-border bg-surface p-4">
+            <div className="glass-soft rounded-xl border p-4">
               <div className="flex flex-wrap items-center justify-between gap-4">
                 <div className="flex items-center gap-3">
                   <div className="flex h-12 w-12 items-center justify-center overflow-hidden rounded-xl border border-border bg-card">
@@ -937,35 +1080,80 @@ export function TabSeoIdentity({
             </div>
 
             {/* Meta Title, Description, Keywords, Author, Canonical */}
-            <div className="space-y-3.5">
+            <div className="glass-soft space-y-4 rounded-xl border p-4">
+              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border/60 pb-3">
+                <div>
+                  <p className="text-xs font-bold text-ink">Otimização de Snippet (Google)</p>
+                  <p className="text-[11px] text-ink-muted">
+                    Mantenha o título entre 50–60 caracteres e a descrição entre 140–155 caracteres.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={handleApplyOptimizedSuggestion}
+                  className="glass-pill inline-flex cursor-pointer items-center gap-1.5 rounded-xl border border-brand/30 px-3 py-1.5 text-xs font-bold text-brand-text transition-colors hover:bg-brand hover:text-on-brand"
+                >
+                  <Sparkles className="h-3.5 w-3.5" />
+                  Sugerir modelo otimizado
+                </button>
+              </div>
+
               <div>
-                <div className="flex justify-between text-xs font-semibold text-ink">
+                <div className="flex flex-wrap items-center justify-between gap-2 text-xs font-semibold text-ink">
                   <span>Título do site (Meta Title)</span>
-                  <span className="font-mono text-[11px] text-ink-muted tabular-nums">
-                    {draft.meta_title.length}/60
-                  </span>
+                  <div className="flex items-center gap-2">
+                    <span
+                      className={`inline-flex items-center rounded-md border px-2 py-0.5 text-[10px] font-bold ${titleLengthStatus.badgeClass}`}
+                    >
+                      {titleLengthStatus.label}
+                    </span>
+                    <span className="font-mono text-[11px] font-semibold text-ink-muted tabular-nums">
+                      {draft.meta_title.length}/60
+                    </span>
+                  </div>
                 </div>
                 <input
                   type="text"
                   value={draft.meta_title}
                   onChange={(e) => update({ meta_title: e.target.value })}
-                  className="mt-1 w-full rounded-xl border border-border bg-card px-3.5 py-2 text-xs text-ink focus:border-brand focus:outline-none"
+                  className="mt-1.5 w-full rounded-xl border border-border bg-card/90 px-3.5 py-2 text-xs text-ink focus:border-brand focus:outline-none"
                 />
+                <div className="mt-1.5 h-1.5 w-full overflow-hidden rounded-full bg-surface-neutral">
+                  <div
+                    className={`h-full rounded-full transition-all ${titleLengthStatus.barClass}`}
+                    style={{ width: `${Math.min(100, Math.round((draft.meta_title.length / 60) * 100))}%` }}
+                  />
+                </div>
               </div>
 
               <div>
-                <div className="flex justify-between text-xs font-semibold text-ink">
+                <div className="flex flex-wrap items-center justify-between gap-2 text-xs font-semibold text-ink">
                   <span>Descrição (Meta Description)</span>
-                  <span className="font-mono text-[11px] text-ink-muted tabular-nums">
-                    {draft.meta_description.length}/155
-                  </span>
+                  <div className="flex items-center gap-2">
+                    <span
+                      className={`inline-flex items-center rounded-md border px-2 py-0.5 text-[10px] font-bold ${descLengthStatus.badgeClass}`}
+                    >
+                      {descLengthStatus.label}
+                    </span>
+                    <span className="font-mono text-[11px] font-semibold text-ink-muted tabular-nums">
+                      {draft.meta_description.length}/155
+                    </span>
+                  </div>
                 </div>
                 <textarea
                   rows={2}
                   value={draft.meta_description}
                   onChange={(e) => update({ meta_description: e.target.value })}
-                  className="mt-1 w-full rounded-xl border border-border bg-card px-3.5 py-2 text-xs text-ink focus:border-brand focus:outline-none"
+                  className="mt-1.5 w-full rounded-xl border border-border bg-card/90 px-3.5 py-2 text-xs text-ink focus:border-brand focus:outline-none"
                 />
+                <div className="mt-1.5 h-1.5 w-full overflow-hidden rounded-full bg-surface-neutral">
+                  <div
+                    className={`h-full rounded-full transition-all ${descLengthStatus.barClass}`}
+                    style={{
+                      width: `${Math.min(100, Math.round((draft.meta_description.length / 155) * 100))}%`,
+                    }}
+                  />
+                </div>
               </div>
 
               <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
@@ -977,7 +1165,7 @@ export function TabSeoIdentity({
                     type="text"
                     value={draft.meta_keywords}
                     onChange={(e) => update({ meta_keywords: e.target.value })}
-                    className="mt-1 w-full rounded-xl border border-border bg-card px-3 py-2 text-xs text-ink focus:border-brand focus:outline-none"
+                    className="mt-1 w-full rounded-xl border border-border bg-card/90 px-3 py-2 text-xs text-ink focus:border-brand focus:outline-none"
                   />
                 </div>
 
@@ -989,21 +1177,49 @@ export function TabSeoIdentity({
                     type="text"
                     value={draft.author_brand}
                     onChange={(e) => update({ author_brand: e.target.value })}
-                    className="mt-1 w-full rounded-xl border border-border bg-card px-3 py-2 text-xs text-ink focus:border-brand focus:outline-none"
+                    className="mt-1 w-full rounded-xl border border-border bg-card/90 px-3 py-2 text-xs text-ink focus:border-brand focus:outline-none"
                   />
                 </div>
               </div>
 
               <div>
-                <label className="block text-xs font-semibold text-ink">
-                  URL Canônica
-                </label>
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <label className="block text-xs font-semibold text-ink">
+                    URL Canônica (Domínio Principal)
+                  </label>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {liveOrigin && !/^https?:\/\/(?:localhost|127\.0\.0\.1)/i.test(liveOrigin) && (
+                      <button
+                        type="button"
+                        onClick={() => handleSyncDomainFiles(liveOrigin)}
+                        className="glass-pill inline-flex cursor-pointer items-center gap-1 rounded-lg border px-2 py-0.5 text-[11px] font-semibold text-ink hover:border-brand hover:text-brand-text"
+                      >
+                        <Link2 className="h-3 w-3" />
+                        Usar domínio atual
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => handleSyncDomainFiles()}
+                      className="glass-pill inline-flex cursor-pointer items-center gap-1 rounded-lg border px-2 py-0.5 text-[11px] font-semibold text-ink hover:border-brand hover:text-brand-text"
+                    >
+                      <RefreshCw className="h-3 w-3" />
+                      Sincronizar sitemap e robots
+                    </button>
+                  </div>
+                </div>
                 <input
                   type="url"
                   value={draft.canonical_url}
-                  onChange={(e) => update({ canonical_url: e.target.value })}
-                  className="mt-1 w-full rounded-xl border border-border bg-card px-3 py-2 font-mono text-xs text-ink focus:border-brand focus:outline-none"
+                  onChange={(e) => handleCanonicalChange(e.target.value)}
+                  placeholder="https://oficinarodaleve.ai.studio"
+                  className="mt-1 w-full rounded-xl border border-border bg-card/90 px-3 py-2 font-mono text-xs text-ink focus:border-brand focus:outline-none"
                 />
+                {hasDomainDesync && (
+                  <p className="mt-1.5 text-[11px] font-medium text-amber-800 dark:text-amber-300">
+                    A URL Canônica difere do domínio configurado em robots.txt ou sitemap.xml. Clique em &ldquo;Sincronizar sitemap e robots&rdquo; para alinhar.
+                  </p>
+                )}
               </div>
             </div>
 
@@ -1138,6 +1354,14 @@ export function TabSeoIdentity({
                 {fieldErrors.og && (
                   <p className="mt-2 text-[11px] font-medium text-brand-text">{fieldErrors.og}</p>
                 )}
+                {isOgImageBase64 && (
+                  <div className="mt-2.5 flex items-start gap-2 rounded-lg border border-amber-500/40 bg-amber-500/12 px-3 py-2 text-[11px] leading-snug text-amber-900 dark:text-amber-200">
+                    <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-600 dark:text-amber-300" />
+                    <span>
+                      <strong>Atenção:</strong> o campo <code className="font-mono">og:image</code> está usando uma imagem em Base64 (<code className="font-mono">data:image...</code>). WhatsApp, Facebook e Instagram exigem uma URL pública HTTPS para exibir a miniatura. Use o botão <strong>Enviar</strong> ou informe um link <code className="font-mono">https://...</code>.
+                    </span>
+                  </div>
+                )}
               </div>
 
               <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
@@ -1175,8 +1399,8 @@ export function TabSeoIdentity({
           </div>
 
           {/* Card 2: SEO local e dados estruturados */}
-          <div className="space-y-5 rounded-2xl border border-border bg-card p-5">
-            <h2 className="text-base font-bold text-ink">
+          <div className="glass-card space-y-5 rounded-2xl border p-5">
+            <h2 className="font-display text-base font-extrabold text-ink">
               SEO local e dados estruturados
             </h2>
 
@@ -1416,18 +1640,23 @@ export function TabSeoIdentity({
 
             {/* Bloco JSON-LD */}
             <div>
-              <p className="mb-1.5 text-xs font-bold text-ink">
-                JSON-LD (schema.org) gerado automaticamente (injetado no &lt;head&gt;)
-              </p>
-              <pre className="max-h-60 overflow-auto rounded-xl border border-border bg-surface-neutral p-4 font-mono text-[11px] leading-relaxed text-ink">
+              <div className="mb-1.5 flex flex-wrap items-center justify-between gap-2">
+                <p className="text-xs font-bold text-ink">
+                  JSON-LD (schema.org @graph) gerado automaticamente (injetado no &lt;head&gt;)
+                </p>
+                <span className="glass-pill rounded-md border px-2 py-0.5 text-[10px] font-bold text-ink tabular-nums">
+                  {draft.units.length} unidades · {models.filter((m) => !m.hidden).length} modelos · {faqs.length} FAQs
+                </span>
+              </div>
+              <pre className="max-h-64 overflow-auto rounded-xl border border-border bg-surface-neutral p-4 font-mono text-[11px] leading-relaxed text-ink">
                 {jsonLdString}
               </pre>
             </div>
           </div>
 
           {/* Card 3: SEO técnico e indexação */}
-          <div className="space-y-4 rounded-2xl border border-border bg-card p-5">
-            <h2 className="text-base font-bold text-ink">
+          <div className="glass-card space-y-4 rounded-2xl border p-5">
+            <h2 className="font-display text-base font-extrabold text-ink">
               SEO técnico e indexação
             </h2>
 
@@ -1552,14 +1781,14 @@ export function TabSeoIdentity({
         {/* Painel Lateral Direito: Prévias */}
         <div className="space-y-5 lg:col-span-4">
           {/* Pré-visualização no Google */}
-          <div className="rounded-2xl border border-border bg-card p-5">
+          <div className="glass-card rounded-2xl border p-5">
             <div className="flex items-center justify-between">
-              <h3 className="text-sm font-bold text-ink">Prévia no Google</h3>
+              <h3 className="font-display text-sm font-extrabold text-ink">Prévia no Google</h3>
               <div className="inline-flex rounded-lg border border-border bg-surface-neutral p-0.5 text-[11px]">
                 <button
                   type="button"
                   onClick={() => setPreviewDevice('desktop')}
-                  className={`rounded-md px-2 py-1 font-semibold ${
+                  className={`cursor-pointer rounded-md px-2 py-1 font-semibold ${
                     previewDevice === 'desktop' ? 'bg-card text-ink shadow-xs' : 'text-ink-muted'
                   }`}
                 >
@@ -1568,7 +1797,7 @@ export function TabSeoIdentity({
                 <button
                   type="button"
                   onClick={() => setPreviewDevice('mobile')}
-                  className={`rounded-md px-2 py-1 font-semibold ${
+                  className={`cursor-pointer rounded-md px-2 py-1 font-semibold ${
                     previewDevice === 'mobile' ? 'bg-card text-ink shadow-xs' : 'text-ink-muted'
                   }`}
                 >
@@ -1600,7 +1829,7 @@ export function TabSeoIdentity({
                     {draft.short_name || draft.company_name || 'Rodaleve Honda'}
                   </p>
                   <p className="truncate text-[10px] leading-tight text-ink-muted">
-                    {draft.canonical_url || 'https://revisoes.rodaleve.com.br'}
+                    {resolvedCanonicalOrigin}
                   </p>
                 </div>
               </div>
@@ -1614,8 +1843,8 @@ export function TabSeoIdentity({
           </div>
 
           {/* Prévia de Compartilhamento (WhatsApp/Facebook) */}
-          <div className="rounded-2xl border border-border bg-card p-5">
-            <h3 className="text-sm font-bold text-ink">
+          <div className="glass-card rounded-2xl border p-5">
+            <h3 className="font-display text-sm font-extrabold text-ink">
               Compartilhamento (WhatsApp / Facebook)
             </h3>
             <div className="mt-3 overflow-hidden rounded-xl border border-border bg-surface">
@@ -1637,7 +1866,7 @@ export function TabSeoIdentity({
               </div>
               <div className="p-3">
                 <p className="text-[10px] uppercase tracking-wider text-ink-muted">
-                  {(draft.canonical_url || 'revisoes.rodaleve.com.br').replace(/^https?:\/\//, '')}
+                  {resolvedCanonicalOrigin.replace(/^https?:\/\//, '')}
                 </p>
                 <p className="mt-0.5 line-clamp-1 text-xs font-bold text-ink">
                   {effectiveOgTitle}

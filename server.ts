@@ -2,7 +2,7 @@ import 'dotenv/config';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { and, asc, eq, max, sql } from 'drizzle-orm';
+import { and, asc, desc, eq, gte, max, sql } from 'drizzle-orm';
 import compression from 'compression';
 import express, { type Response } from 'express';
 import JSZip from 'jszip';
@@ -32,9 +32,30 @@ import {
   upsertSettingValue,
 } from './src/db/repository.ts';
 import { isValidModel3dInput, normalizeModel3dInput } from './src/utils/model3d.ts';
-import { deduplicateRevisionItems } from './src/utils/pricing.ts';
+import {
+  isValidModel360Input,
+  parseModel360Images,
+  serializeModel360Images,
+} from './src/utils/model360.ts';
+import {
+  deduplicateRevisionItems,
+} from './src/utils/pricing.ts';
+import {
+  aggregateAnalyticsDashboard,
+  sanitizeIncomingAnalyticsPayload,
+  type AnalyticsEventType,
+  type AnalyticsPeriod,
+} from './src/utils/clickAnalytics.ts';
 import { normalizeCalculatorSettings } from './src/utils/revisionCalculator.ts';
 import {
+  buildJsonLdGraph,
+  buildSyncedRobotsTxt,
+  buildSyncedSitemapXml,
+  LEGACY_CANONICAL_HOST,
+  resolveCanonicalBaseUrl,
+} from './src/utils/seoSchema.ts';
+import {
+  analyticsEvents,
   faqs,
   integrations,
   models,
@@ -299,6 +320,7 @@ function formatModelRow(row: typeof models.$inferSelect) {
     segment_slug: row.segmentSlug,
     image_url: row.imageUrl || '',
     modelo_3d_url: row.modelo3dUrl || '',
+    imagens_360: parseModel360Images(row.imagens360),
     hidden: Boolean(row.hidden),
     sort_order: row.sortOrder,
     labor_price:
@@ -406,19 +428,41 @@ function extractGoogleSiteVerificationCode(raw: unknown): string {
 }
 
 // Dynamic SEO technical files
-app.get('/robots.txt', async (_req, res) => {
+app.get('/robots.txt', async (req, res) => {
   try {
     const seo = await getSeoSettings();
-    res.type('text/plain').send(seo.robots_txt || INITIAL_SEO_SETTINGS.robots_txt);
+    const hostHeader = req.get('host');
+    const reqOrigin =
+      hostHeader && !/^localhost(?::|$)|^127\.0\.0\.1(?::|$)/i.test(hostHeader)
+        ? `https://${hostHeader}`
+        : undefined;
+    const baseUrl = resolveCanonicalBaseUrl(seo, reqOrigin);
+    const rawRobots = seo.robots_txt || INITIAL_SEO_SETTINGS.robots_txt;
+    const synced =
+      !seo.robots_txt || rawRobots.includes(LEGACY_CANONICAL_HOST)
+        ? buildSyncedRobotsTxt(baseUrl, rawRobots)
+        : rawRobots;
+    res.type('text/plain').send(synced);
   } catch {
     res.type('text/plain').send(INITIAL_SEO_SETTINGS.robots_txt);
   }
 });
 
-app.get('/sitemap.xml', async (_req, res) => {
+app.get('/sitemap.xml', async (req, res) => {
   try {
     const seo = await getSeoSettings();
-    res.type('application/xml').send(seo.sitemap_xml || INITIAL_SEO_SETTINGS.sitemap_xml);
+    const hostHeader = req.get('host');
+    const reqOrigin =
+      hostHeader && !/^localhost(?::|$)|^127\.0\.0\.1(?::|$)/i.test(hostHeader)
+        ? `https://${hostHeader}`
+        : undefined;
+    const baseUrl = resolveCanonicalBaseUrl(seo, reqOrigin);
+    const rawSitemap = seo.sitemap_xml || INITIAL_SEO_SETTINGS.sitemap_xml;
+    const synced =
+      !seo.sitemap_xml || rawSitemap.includes(LEGACY_CANONICAL_HOST)
+        ? buildSyncedSitemapXml(baseUrl, rawSitemap)
+        : rawSitemap;
+    res.type('application/xml').send(synced);
   } catch {
     res.type('application/xml').send(INITIAL_SEO_SETTINGS.sitemap_xml);
   }
@@ -522,6 +566,58 @@ app.get('/api/public/bootstrap', async (_req, res) => {
   } catch (err) {
     console.error('Error in /api/public/bootstrap:', err);
     res.status(500).json({ error: 'Falha ao carregar os dados públicos da tabela.' });
+  }
+});
+
+// Rate limit map for public click analytics ingestion
+const analyticsTrackWindow = new Map<string, { count: number; resetAt: number }>();
+
+function isAnalyticsTrackRateLimited(ipKey: string): boolean {
+  const now = Date.now();
+  const entry = analyticsTrackWindow.get(ipKey);
+  if (!entry || now > entry.resetAt) {
+    analyticsTrackWindow.set(ipKey, { count: 1, resetAt: now + 60_000 });
+    if (analyticsTrackWindow.size > 2000) {
+      const oldestKey = analyticsTrackWindow.keys().next().value;
+      if (oldestKey) analyticsTrackWindow.delete(oldestKey);
+    }
+    return false;
+  }
+  entry.count += 1;
+  return entry.count > 150;
+}
+
+// Public Click & Traffic Origin Tracking
+app.post('/api/analytics/track', async (req, res) => {
+  const clientIp = req.ip || req.socket.remoteAddress || 'unknown';
+  if (isAnalyticsTrackRateLimited(clientIp)) {
+    res.status(429).json({ ok: false });
+    return;
+  }
+  const sanitized = sanitizeIncomingAnalyticsPayload(req.body);
+  if (!sanitized) {
+    res.status(400).json({ ok: false, error: 'Evento de clique inválido.' });
+    return;
+  }
+  try {
+    await db.insert(analyticsEvents).values({
+      sessionId: sanitized.sessionId,
+      eventType: sanitized.eventType,
+      modelId: sanitized.modelId,
+      modelName: sanitized.modelName,
+      revisionNumber: sanitized.revisionNumber,
+      channel: sanitized.channel,
+      utmSource: sanitized.utmSource,
+      utmMedium: sanitized.utmMedium,
+      utmCampaign: sanitized.utmCampaign,
+      utmContent: sanitized.utmContent,
+      referrerHost: sanitized.referrerHost,
+      pagePath: sanitized.pagePath,
+    });
+    res.status(201).json({ ok: true });
+  } catch (err) {
+    console.error('Error in POST /api/analytics/track:', err);
+    res.status(500).json({ ok: false });
   }
 });
 
@@ -862,6 +958,95 @@ app.post('/api/box/sync-fallback', requirePanelAuth, async (req, res) => {
         ? 'Tempo limite excedido ao consultar a função de fallback do BOX.'
         : 'Falha ao conectar com a função de fallback do BOX.',
     });
+  }
+});
+
+function resolveAnalyticsPeriodStart(period: AnalyticsPeriod): Date | null {
+  const now = new Date();
+  if (period === 'today') {
+    // Midnight in America/Bahia (UTC-3)
+    const bahiaOffsetMs = 3 * 60 * 60 * 1000;
+    const bahiaNow = new Date(now.getTime() - bahiaOffsetMs);
+    const midnightUtcMs =
+      Date.UTC(bahiaNow.getUTCFullYear(), bahiaNow.getUTCMonth(), bahiaNow.getUTCDate()) +
+      bahiaOffsetMs;
+    return new Date(midnightUtcMs);
+  }
+  if (period === '7d') {
+    return new Date(now.getTime() - 7 * 24 * 60 * 60 * 1000);
+  }
+  if (period === '30d') {
+    return new Date(now.getTime() - 30 * 24 * 60 * 60 * 1000);
+  }
+  return null;
+}
+
+app.get('/api/admin/analytics/clicks', requireAuth, async (req: AuthRequest, res: Response) => {
+  try {
+    const rawPeriod = typeof req.query.period === 'string' ? req.query.period.trim() : '30d';
+    const period: AnalyticsPeriod =
+      rawPeriod === 'today' || rawPeriod === '7d' || rawPeriod === '30d' || rawPeriod === 'all'
+        ? rawPeriod
+        : '30d';
+    const channelFilter =
+      typeof req.query.channel === 'string' ? req.query.channel.trim() : 'all';
+    const rawModelId =
+      typeof req.query.modelId === 'string' ? Number(req.query.modelId.trim()) : NaN;
+    const modelIdFilter = Number.isInteger(rawModelId) && rawModelId > 0 ? rawModelId : null;
+
+    const startDate = resolveAnalyticsPeriodStart(period);
+    const dbRows = startDate
+      ? await db
+          .select()
+          .from(analyticsEvents)
+          .where(gte(analyticsEvents.createdAt, startDate))
+          .orderBy(desc(analyticsEvents.createdAt))
+          .limit(10000)
+      : await db
+          .select()
+          .from(analyticsEvents)
+          .orderBy(desc(analyticsEvents.createdAt))
+          .limit(10000);
+
+    const normalized = dbRows.map((r) => ({
+      id: r.id,
+      sessionId: r.sessionId,
+      eventType: r.eventType as AnalyticsEventType,
+      modelId: r.modelId ?? null,
+      modelName: r.modelName,
+      revisionNumber: r.revisionNumber ?? null,
+      channel: r.channel,
+      utmSource: r.utmSource,
+      utmMedium: r.utmMedium,
+      utmCampaign: r.utmCampaign,
+      utmContent: r.utmContent,
+      referrerHost: r.referrerHost,
+      pagePath: r.pagePath,
+      createdAt: r.createdAt instanceof Date ? r.createdAt.toISOString() : String(r.createdAt),
+    }));
+
+    const dashboard = aggregateAnalyticsDashboard(normalized, {
+      period,
+      channelFilter,
+      modelIdFilter,
+    });
+
+    res.setHeader('Cache-Control', 'no-store');
+    res.json(dashboard);
+  } catch (err) {
+    console.error('Error in GET /api/admin/analytics/clicks:', err);
+    res.status(500).json({ error: 'Falha ao carregar relatório de cliques e origem.' });
+  }
+});
+
+app.delete('/api/admin/analytics/clicks', requireAuth, async (_req: AuthRequest, res: Response) => {
+  try {
+    await db.delete(analyticsEvents);
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({ ok: true });
+  } catch (err) {
+    console.error('Error in DELETE /api/admin/analytics/clicks:', err);
+    res.status(500).json({ error: 'Falha ao limpar registros de cliques e origem.' });
   }
 });
 
@@ -1703,6 +1888,7 @@ app.post('/api/admin/models', requireAuth, async (req: AuthRequest, res: Respons
     segment_slug,
     image_url,
     modelo_3d_url,
+    imagens_360,
     hidden,
     labor_price,
     oil_liters,
@@ -1714,6 +1900,7 @@ app.post('/api/admin/models', requireAuth, async (req: AuthRequest, res: Respons
     segment_slug?: string;
     image_url?: string;
     modelo_3d_url?: string;
+    imagens_360?: string[] | string;
     hidden?: boolean;
     labor_price?: number | null;
     oil_liters?: number | string | null;
@@ -1728,6 +1915,12 @@ app.post('/api/admin/models', requireAuth, async (req: AuthRequest, res: Respons
   if (!isValidModel3dInput(modelo_3d_url)) {
     res.status(400).json({
       error: 'Link do modelo 3D inválido. Use uma URL http(s), embed iframe ou caminho relativo.',
+    });
+    return;
+  }
+  if (!isValidModel360Input(imagens_360)) {
+    res.status(400).json({
+      error: 'Lista de imagens 360° contém URL inválida. Use apenas caminhos /uploads/... ou URLs http(s).',
     });
     return;
   }
@@ -1746,6 +1939,9 @@ app.post('/api/admin/models', requireAuth, async (req: AuthRequest, res: Respons
     const cleanModel3dUrl = normalizeModel3dInput(
       modelo_3d_url !== undefined ? modelo_3d_url : matchedTemplate?.modelo_3d_url
     );
+    const cleanImagens360 = serializeModel360Images(
+      imagens_360 !== undefined ? imagens_360 : matchedTemplate?.imagens_360
+    );
     const resolvedTmos =
       Array.isArray(tmo_by_revision) && tmo_by_revision.length > 0
         ? tmo_by_revision
@@ -1759,6 +1955,7 @@ app.post('/api/admin/models', requireAuth, async (req: AuthRequest, res: Respons
           segmentSlug: segment_slug || matchedTemplate?.segment_slug || 'cub_scooter',
           imageUrl: image_url || matchedTemplate?.image_url || '',
           modelo3dUrl: cleanModel3dUrl,
+          imagens360: cleanImagens360,
           hidden: hidden ? 1 : 0,
           sortOrder: Number(maxSort ?? 0) + 1,
           laborPrice: parseOptionalLaborPrice(labor_price),
@@ -1804,17 +2001,27 @@ app.post('/api/admin/models', requireAuth, async (req: AuthRequest, res: Respons
 
 app.put('/api/admin/models/:id', requireAuth, async (req: AuthRequest, res: Response) => {
   const id = Number(req.params.id);
-  const { name, segment_slug, image_url, modelo_3d_url, hidden, labor_price, oil_liters, oil_sale_mode } =
-    req.body as {
-      name: string;
-      segment_slug: string;
-      image_url: string;
-      modelo_3d_url?: string;
-      hidden: boolean;
-      labor_price?: number | null;
-      oil_liters?: number | string | null;
-      oil_sale_mode?: string;
-    };
+  const {
+    name,
+    segment_slug,
+    image_url,
+    modelo_3d_url,
+    imagens_360,
+    hidden,
+    labor_price,
+    oil_liters,
+    oil_sale_mode,
+  } = req.body as {
+    name: string;
+    segment_slug: string;
+    image_url: string;
+    modelo_3d_url?: string;
+    imagens_360?: string[] | string;
+    hidden: boolean;
+    labor_price?: number | null;
+    oil_liters?: number | string | null;
+    oil_sale_mode?: string;
+  };
   if (!name?.trim()) {
     res.status(400).json({ error: 'Nome do modelo é obrigatório.' });
     return;
@@ -1822,6 +2029,12 @@ app.put('/api/admin/models/:id', requireAuth, async (req: AuthRequest, res: Resp
   if (!isValidModel3dInput(modelo_3d_url)) {
     res.status(400).json({
       error: 'Link do modelo 3D inválido. Use uma URL http(s), embed iframe ou caminho relativo.',
+    });
+    return;
+  }
+  if (!isValidModel360Input(imagens_360)) {
+    res.status(400).json({
+      error: 'Lista de imagens 360° contém URL inválida. Use apenas caminhos /uploads/... ou URLs http(s).',
     });
     return;
   }
@@ -1836,6 +2049,9 @@ app.put('/api/admin/models/:id', requireAuth, async (req: AuthRequest, res: Resp
     };
     if (modelo_3d_url !== undefined) {
       updatePayload.modelo3dUrl = normalizeModel3dInput(modelo_3d_url);
+    }
+    if (imagens_360 !== undefined) {
+      updatePayload.imagens360 = serializeModel360Images(imagens_360);
     }
     if (labor_price !== undefined) {
       updatePayload.laborPrice = parseOptionalLaborPrice(labor_price);
@@ -2287,6 +2503,11 @@ app.post('/api/admin/backup/restore', requireAuth, async (req: AuthRequest, res:
             segmentSlug: String(m.segment_slug || 'cub_scooter'),
             imageUrl: normalizeRestoredMediaUrl(m.image_url),
             modelo3dUrl: normalizeModel3dInput(m.modelo_3d_url),
+            imagens360: serializeModel360Images(
+              Array.isArray(m.imagens_360)
+                ? m.imagens_360.map((u) => normalizeRestoredMediaUrl(u))
+                : m.imagens_360
+            ),
             hidden: m.hidden ? 1 : 0,
             sortOrder: Number(m.sort_order ?? 0),
             laborPrice: parseOptionalLaborPrice(m.labor_price),
@@ -3286,21 +3507,32 @@ function removeHtmlMeta(html: string, attr: 'name' | 'property', key: string): s
   return html.replace(regex, '\n    ');
 }
 
+function upsertHtmlCanonical(html: string, href: string): string {
+  const safeVal = escapeHtmlAttr(href);
+  const tag = `<link rel="canonical" href="${safeVal}" />`;
+  const regex = /<link\s+[^>]*rel=["']canonical["'][^>]*>/i;
+  if (regex.test(html)) {
+    return html.replace(regex, tag);
+  }
+  return html.replace(/<\/head>/i, `    ${tag}\n  </head>`);
+}
+
+function upsertHtmlJsonLd(html: string, jsonLdObj: unknown): string {
+  const safeJson = JSON.stringify(jsonLdObj).replace(/</g, '\\u003c');
+  const scriptTag = `<script type="application/ld+json" data-rodaleve-jsonld="true">${safeJson}</script>`;
+  const regex = /<script\s+[^>]*data-rodaleve-jsonld=["']true["'][^>]*>[\s\S]*?<\/script>/i;
+  if (regex.test(html)) {
+    return html.replace(regex, scriptTag);
+  }
+  return html.replace(/<\/head>/i, `    ${scriptTag}\n  </head>`);
+}
+
 function resolvePublicOrigin(canonicalUrl: string | undefined, hostHeader: string | undefined): string {
-  if (canonicalUrl) {
-    try {
-      const parsed = new URL(canonicalUrl.trim());
-      if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
-        return parsed.origin;
-      }
-    } catch {
-      // Fallback below
-    }
-  }
-  if (hostHeader && !/^localhost(?::|$)|^127\.0\.0\.1(?::|$)/i.test(hostHeader)) {
-    return `https://${hostHeader}`;
-  }
-  return 'https://oficinarodaleve.ai.studio';
+  const reqOrigin =
+    hostHeader && !/^localhost(?::|$)|^127\.0\.0\.1(?::|$)/i.test(hostHeader)
+      ? `https://${hostHeader}`
+      : undefined;
+  return resolveCanonicalBaseUrl({ canonical_url: canonicalUrl || '' }, reqOrigin);
 }
 
 function getKnownOgDimensions(urlOrPath: string): { width?: string; height?: string } {
@@ -3462,6 +3694,8 @@ async function startServer() {
 
           html = html.replace(/<title>[\s\S]*?<\/title>/i, `<title>${escapeHtmlAttr(pageTitle)}</title>`);
           html = upsertHtmlMeta(html, 'name', 'description', pageDesc);
+          html = upsertHtmlMeta(html, 'name', 'robots', seo.robots_policy || 'index, follow');
+          html = upsertHtmlCanonical(html, ogUrl);
           html = upsertHtmlMeta(html, 'property', 'og:type', seo.og_type || 'website');
           html = upsertHtmlMeta(
             html,
@@ -3486,6 +3720,14 @@ async function startServer() {
           html = upsertHtmlMeta(html, 'name', 'twitter:title', ogTitle);
           html = upsertHtmlMeta(html, 'name', 'twitter:description', ogDesc);
           html = upsertHtmlMeta(html, 'name', 'twitter:image', ogImageUrl);
+
+          const jsonLdGraph = buildJsonLdGraph(
+            seo,
+            payload?.faqs || [],
+            payload?.models || [],
+            publicOrigin
+          );
+          html = upsertHtmlJsonLd(html, jsonLdGraph);
 
           const gscCode = extractGoogleSiteVerificationCode(
             tracking?.google_search_console?.verification_code

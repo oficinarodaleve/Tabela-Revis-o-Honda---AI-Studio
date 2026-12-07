@@ -499,7 +499,11 @@ export default function App() {
   return (
     <>
       {!isBox && !isRelatorio && !isGestor && (
-        <SeoHeadSync seo={publicData?.seo ?? null} faqs={publicData?.faqs ?? []} />
+        <SeoHeadSync
+          seo={publicData?.seo ?? null}
+          faqs={publicData?.faqs ?? []}
+          models={publicData?.models ?? []}
+        />
       )}
 
       {gmpQuotaExceeded && !isGestor && !isBox && !isRelatorio && (

@@ -1,9 +1,26 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { Box, Droplets, Image as ImageIcon, Plus, Trash2 } from 'lucide-react';
+import {
+  ArrowLeft,
+  ArrowRight,
+  Box,
+  Droplets,
+  Image as ImageIcon,
+  Plus,
+  RotateCw,
+  Trash2,
+  Upload,
+  X,
+} from 'lucide-react';
 import { MotoModel, OilSaleMode, Segment, UpcomingModelTemplate } from '../../types';
 import { adminFetch, uploadAdminImageFile } from '../../utils/adminAuth';
 import { saveGestorDraftCache } from '../../utils/gestorBackup';
 import { isValidModel3dInput } from '../../utils/model3d';
+import {
+  formatModel360InputText,
+  isValidModel360Input,
+  parseModel360Images,
+  sortFilesNaturallyByName,
+} from '../../utils/model360';
 import { formatLitersPT } from '../../utils/pricing';
 
 interface TabModelsPhotosProps {
@@ -33,9 +50,12 @@ export function TabModelsPhotos({
 }: TabModelsPhotosProps) {
   const [drafts, setDrafts] = useState<Record<number, MotoModel>>({});
   const [oilLitersTextById, setOilLitersTextById] = useState<Record<number, string>>({});
+  const [framesTextById, setFramesTextById] = useState<Record<number, string>>({});
   const [savingId, setSavingId] = useState<number | null>(null);
   const [uploadingId, setUploadingId] = useState<number | null>(null);
+  const [uploading360StatusById, setUploading360StatusById] = useState<Record<number, string>>({});
   const fileInputsRef = useRef<Record<number, HTMLInputElement | null>>({});
+  const file360InputsRef = useRef<Record<number, HTMLInputElement | null>>({});
 
   // New model form
   const [newName, setNewName] = useState('');
@@ -45,6 +65,9 @@ export function TabModelsPhotos({
   const [newTemplateKey, setNewTemplateKey] = useState<string>('');
   const [newTemplateImageUrl, setNewTemplateImageUrl] = useState<string>('');
   const [newModel3dUrl, setNewModel3dUrl] = useState<string>('');
+  const [newImagens360Text, setNewImagens360Text] = useState<string>('');
+  const [newUploading360, setNewUploading360] = useState(false);
+  const new360InputRef = useRef<HTMLInputElement | null>(null);
   const [adding, setAdding] = useState(false);
 
   const availableTemplates = useMemo(() => {
@@ -57,18 +80,23 @@ export function TabModelsPhotos({
   useEffect(() => {
     const map: Record<number, MotoModel> = {};
     const oilTextMap: Record<number, string> = {};
+    const framesMap: Record<number, string> = {};
     for (const m of models) {
+      const normalized360 = parseModel360Images(m.imagens_360);
       map[m.id] = {
         ...m,
         modelo_3d_url: m.modelo_3d_url || '',
+        imagens_360: normalized360,
         oil_liters: m.oil_liters ?? null,
         oil_sale_mode: m.oil_sale_mode === 'closed_bottle_1l' ? 'closed_bottle_1l' : 'exact',
       };
       oilTextMap[m.id] =
         m.oil_liters !== null && m.oil_liters !== undefined ? String(m.oil_liters) : '';
+      framesMap[m.id] = formatModel360InputText(normalized360);
     }
     setDrafts(map);
     setOilLitersTextById(oilTextMap);
+    setFramesTextById(framesMap);
   }, [models]);
 
   const dirtyModelIds = useMemo(() => {
@@ -80,11 +108,14 @@ export function TabModelsPhotos({
       const draftLiters = d.oil_liters ?? null;
       const origMode = m.oil_sale_mode === 'closed_bottle_1l' ? 'closed_bottle_1l' : 'exact';
       const draftMode = d.oil_sale_mode === 'closed_bottle_1l' ? 'closed_bottle_1l' : 'exact';
+      const orig360 = JSON.stringify(parseModel360Images(m.imagens_360));
+      const draft360 = JSON.stringify(parseModel360Images(d.imagens_360));
       if (
         d.name !== m.name ||
         d.segment_slug !== m.segment_slug ||
         d.image_url !== m.image_url ||
         (d.modelo_3d_url || '') !== (m.modelo_3d_url || '') ||
+        draft360 !== orig360 ||
         Boolean(d.hidden) !== Boolean(m.hidden) ||
         draftLiters !== origLiters ||
         draftMode !== origMode
@@ -100,7 +131,14 @@ export function TabModelsPhotos({
   }, [dirtyModelIds.length, onDirtyChange]);
 
   useEffect(() => {
-    if (!autoSaveEnabled || dirtyModelIds.length === 0 || savingId !== null || uploadingId !== null) {
+    const uploadingAny360 = Object.keys(uploading360StatusById).length > 0;
+    if (
+      !autoSaveEnabled ||
+      dirtyModelIds.length === 0 ||
+      savingId !== null ||
+      uploadingId !== null ||
+      uploadingAny360
+    ) {
       return;
     }
     const timer = setTimeout(async () => {
@@ -112,6 +150,8 @@ export function TabModelsPhotos({
           const draft = drafts[id];
           if (!draft?.name?.trim()) continue;
           if (!isValidModel3dInput(draft.modelo_3d_url)) continue;
+          const rawText = framesTextById[id];
+          if (rawText !== undefined && !isValidModel360Input(rawText)) continue;
           const res = await adminFetch(`/api/admin/models/${id}`, {
             method: 'PUT',
             headers: { 'Content-Type': 'application/json' },
@@ -133,12 +173,14 @@ export function TabModelsPhotos({
     autoSaveEnabled,
     dirtyModelIds,
     drafts,
+    framesTextById,
     onAutoSaveStart,
     onAutoSaveComplete,
     onAutoSaveError,
     onSaved,
     savingId,
     uploadingId,
+    uploading360StatusById,
   ]);
 
   const updateDraft = (id: number, patch: Partial<MotoModel>) => {
@@ -146,6 +188,87 @@ export function TabModelsPhotos({
       ...prev,
       [id]: { ...prev[id], ...patch },
     }));
+  };
+
+  const handle360TextChange = (id: number, rawText: string) => {
+    setFramesTextById((prev) => ({ ...prev, [id]: rawText }));
+    updateDraft(id, { imagens_360: parseModel360Images(rawText) });
+  };
+
+  const applyOrdered360Frames = (id: number, nextFrames: string[]) => {
+    const clean = parseModel360Images(nextFrames);
+    setFramesTextById((prev) => ({ ...prev, [id]: formatModel360InputText(clean) }));
+    updateDraft(id, { imagens_360: clean });
+  };
+
+  const handleUpload360Sequence = async (id: number, fileList: FileList | null) => {
+    if (!fileList || fileList.length === 0) return;
+    const sortedFiles = sortFilesNaturallyByName(Array.from(fileList));
+    const existing = parseModel360Images(drafts[id]?.imagens_360);
+    const uploadedUrls: string[] = [];
+
+    try {
+      for (let i = 0; i < sortedFiles.length; i++) {
+        setUploading360StatusById((prev) => ({
+          ...prev,
+          [id]: `Enviando ${i + 1}/${sortedFiles.length}...`,
+        }));
+        const url = await uploadAdminImageFile(sortedFiles[i], {
+          convertWebpToPng: true,
+          maxDimension: 1200,
+        });
+        uploadedUrls.push(url);
+      }
+
+      const combined = parseModel360Images([...existing, ...uploadedUrls]);
+      const nextModel: MotoModel = { ...drafts[id], imagens_360: combined };
+      applyOrdered360Frames(id, combined);
+
+      const saveRes = await adminFetch(`/api/admin/models/${id}`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(nextModel),
+      });
+      if (!saveRes.ok) {
+        throw new Error('Frames enviados, mas falhou ao vincular ao modelo.');
+      }
+      await onSaved();
+      onToast(
+        'success',
+        `${uploadedUrls.length} ${uploadedUrls.length === 1 ? 'frame adicionado' : 'frames adicionados'} em ordem à galeria 360°.`
+      );
+    } catch (e) {
+      onToast('error', e instanceof Error ? e.message : 'Erro ao enviar frames 360°.');
+    } finally {
+      setUploading360StatusById((prev) => {
+        const next = { ...prev };
+        delete next[id];
+        return next;
+      });
+    }
+  };
+
+  const handleUploadNewModel360Files = async (fileList: FileList | null) => {
+    if (!fileList || fileList.length === 0) return;
+    const sortedFiles = sortFilesNaturallyByName(Array.from(fileList));
+    setNewUploading360(true);
+    try {
+      const uploaded: string[] = [];
+      for (const f of sortedFiles) {
+        const url = await uploadAdminImageFile(f, {
+          convertWebpToPng: true,
+          maxDimension: 1200,
+        });
+        uploaded.push(url);
+      }
+      const combined = parseModel360Images([...parseModel360Images(newImagens360Text), ...uploaded]);
+      setNewImagens360Text(formatModel360InputText(combined));
+      onToast('success', `${uploaded.length} frame(s) 360° carregados em ordem.`);
+    } catch (e) {
+      onToast('error', e instanceof Error ? e.message : 'Erro ao enviar frames 360°.');
+    } finally {
+      setNewUploading360(false);
+    }
   };
 
   const handleOilLitersChange = (id: number, rawInput: string) => {
@@ -166,6 +289,11 @@ export function TabModelsPhotos({
     if (!draft) return;
     if (!isValidModel3dInput(draft.modelo_3d_url)) {
       onToast('error', 'Link do modelo 3D inválido. Use URL http(s) ou iframe embed.');
+      return;
+    }
+    const raw360Text = framesTextById[id];
+    if (raw360Text !== undefined && !isValidModel360Input(raw360Text)) {
+      onToast('error', 'Sequência 360° contém URL inválida. Use caminhos /uploads/... ou URLs http(s).');
       return;
     }
     setSavingId(id);
@@ -248,6 +376,10 @@ export function TabModelsPhotos({
       onToast('error', 'Link do modelo 3D inválido. Use URL http(s) ou iframe embed.');
       return;
     }
+    if (!isValidModel360Input(newImagens360Text)) {
+      onToast('error', 'Sequência 360° contém URL inválida. Use caminhos /uploads/... ou URLs http(s).');
+      return;
+    }
     const parsedOil = Number(newOilLiters.replace(',', '.').trim());
     const validOilLiters =
       newOilLiters.trim() && Number.isFinite(parsedOil) && parsedOil > 0
@@ -264,6 +396,7 @@ export function TabModelsPhotos({
           segment_slug: newSegment,
           image_url: newTemplateImageUrl,
           modelo_3d_url: newModel3dUrl.trim(),
+          imagens_360: parseModel360Images(newImagens360Text),
           hidden: false,
           oil_liters: validOilLiters,
           oil_sale_mode: newOilSaleMode,
@@ -277,6 +410,7 @@ export function TabModelsPhotos({
       setNewTemplateKey('');
       setNewTemplateImageUrl('');
       setNewModel3dUrl('');
+      setNewImagens360Text('');
       await onSaved();
       onToast('success', 'Novo modelo cadastrado.');
     } catch (e) {
@@ -334,11 +468,15 @@ export function TabModelsPhotos({
                     ) : (
                       <ImageIcon className="h-5 w-5 text-ink-muted" />
                     )}
-                    {Boolean(draft.modelo_3d_url?.trim()) && (
+                    {Boolean(draft.modelo_3d_url?.trim()) ? (
                       <span className="absolute right-1 top-1 rounded bg-brand px-1 py-0.5 text-[9px] font-bold leading-none text-on-brand">
                         3D
                       </span>
-                    )}
+                    ) : (draft.imagens_360?.length || 0) > 1 ? (
+                      <span className="absolute right-1 top-1 rounded bg-ink px-1 py-0.5 text-[9px] font-bold leading-none text-on-ink">
+                        360°
+                      </span>
+                    ) : null}
                   </div>
 
                   <input
@@ -463,6 +601,150 @@ export function TabModelsPhotos({
                   )}
                 </div>
               </div>
+
+              {/* Galeria 360° (Sequência de imagens/ângulos em ordem) */}
+              {(() => {
+                const rawFramesText =
+                  framesTextById[m.id] ?? formatModel360InputText(draft.imagens_360);
+                const orderedFrames = parseModel360Images(draft.imagens_360);
+                const framesValid = isValidModel360Input(rawFramesText);
+                const upload360Label = uploading360StatusById[m.id];
+
+                return (
+                  <div className="space-y-2 rounded-xl border border-border/80 bg-surface/50 px-3 py-2.5">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex items-center gap-1.5 text-[11px] font-bold text-ink">
+                        <RotateCw className="h-3.5 w-3.5 text-brand-text" />
+                        <span>
+                          Galeria 360° (Sequência de ângulos · {orderedFrames.length}{' '}
+                          {orderedFrames.length === 1 ? 'frame' : 'frames'})
+                        </span>
+                      </div>
+
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <input
+                          ref={(el) => {
+                            file360InputsRef.current[m.id] = el;
+                          }}
+                          type="file"
+                          accept="image/*"
+                          multiple
+                          className="hidden"
+                          onChange={(e) => {
+                            const files = e.target.files;
+                            void handleUpload360Sequence(m.id, files);
+                            e.target.value = '';
+                          }}
+                        />
+                        <button
+                          type="button"
+                          disabled={Boolean(upload360Label)}
+                          onClick={() => file360InputsRef.current[m.id]?.click()}
+                          className="inline-flex items-center gap-1 rounded-lg border border-border bg-card px-2.5 py-1 text-[11px] font-semibold text-ink hover:border-brand hover:text-brand-text disabled:opacity-60"
+                        >
+                          <Upload className="h-3 w-3" />
+                          {upload360Label || 'Importar frames 360°'}
+                        </button>
+                        {orderedFrames.length > 0 && (
+                          <button
+                            type="button"
+                            onClick={() => applyOrdered360Frames(m.id, [])}
+                            className="inline-flex items-center gap-1 rounded-lg border border-border bg-card px-2 py-1 text-[11px] font-semibold text-ink-muted hover:border-brand hover:text-brand-text"
+                          >
+                            <X className="h-3 w-3" />
+                            Limpar
+                          </button>
+                        )}
+                      </div>
+                    </div>
+
+                    <textarea
+                      rows={2}
+                      value={rawFramesText}
+                      onChange={(e) => handle360TextChange(m.id, e.target.value)}
+                      placeholder="Cole 1 URL/caminho por linha em ordem (ex.: 01.png, 02.png ... 24.png) ou clique em Importar frames 360°"
+                      className={`w-full rounded-lg border bg-card px-2.5 py-1.5 font-mono text-[11px] text-ink focus:outline-none ${
+                        framesValid
+                          ? 'border-border focus:border-brand'
+                          : 'border-brand ring-1 ring-brand/40'
+                      }`}
+                    />
+
+                    {!framesValid && (
+                      <p className="text-[11px] font-semibold text-brand-text">
+                        Uma ou mais linhas contêm URL inválida. Use apenas caminhos /uploads/... ou URLs http(s).
+                      </p>
+                    )}
+
+                    {orderedFrames.length > 0 ? (
+                      <div className="flex gap-1.5 overflow-x-auto pb-1">
+                        {orderedFrames.map((frameUrl, idx) => (
+                          <div
+                            key={`${frameUrl}-${idx}`}
+                            className="group/frame relative flex h-14 w-16 shrink-0 flex-col items-center justify-center overflow-hidden rounded-lg border border-border bg-white p-0.5"
+                          >
+                            <img
+                              src={frameUrl}
+                              alt={`${draft.name} frame ${idx + 1}`}
+                              loading="lazy"
+                              referrerPolicy="no-referrer"
+                              className="h-full w-full object-contain"
+                            />
+                            <span className="absolute left-0.5 top-0.5 rounded bg-ink/80 px-1 text-[9px] font-bold text-on-ink tabular-nums">
+                              {idx + 1}
+                            </span>
+                            <div className="absolute inset-x-0 bottom-0 flex items-center justify-between bg-ink/75 px-0.5 py-0.5 opacity-0 transition-opacity group-hover/frame:opacity-100">
+                              <button
+                                type="button"
+                                disabled={idx === 0}
+                                onClick={() => {
+                                  if (idx === 0) return;
+                                  const next = [...orderedFrames];
+                                  [next[idx - 1], next[idx]] = [next[idx], next[idx - 1]];
+                                  applyOrdered360Frames(m.id, next);
+                                }}
+                                aria-label="Mover frame para trás"
+                                className="rounded p-0.5 text-on-ink hover:bg-brand disabled:opacity-30"
+                              >
+                                <ArrowLeft className="h-2.5 w-2.5" />
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  const next = orderedFrames.filter((_, i) => i !== idx);
+                                  applyOrdered360Frames(m.id, next);
+                                }}
+                                aria-label="Remover frame"
+                                className="rounded p-0.5 text-on-ink hover:bg-brand"
+                              >
+                                <X className="h-2.5 w-2.5" />
+                              </button>
+                              <button
+                                type="button"
+                                disabled={idx === orderedFrames.length - 1}
+                                onClick={() => {
+                                  if (idx === orderedFrames.length - 1) return;
+                                  const next = [...orderedFrames];
+                                  [next[idx], next[idx + 1]] = [next[idx + 1], next[idx]];
+                                  applyOrdered360Frames(m.id, next);
+                                }}
+                                aria-label="Mover frame para frente"
+                                className="rounded p-0.5 text-on-ink hover:bg-brand disabled:opacity-30"
+                              >
+                                <ArrowRight className="h-2.5 w-2.5" />
+                              </button>
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    ) : (
+                      <p className="text-[11px] leading-snug text-ink-muted">
+                        Se vazio, o card exibe normalmente a foto estática principal da moto. Ao enviar múltiplas fotos (ex.: 01.png a 24.png), elas são ordenadas pelo nome e habilitam o giro 360° por arraste no site.
+                      </p>
+                    )}
+                  </div>
+                );
+              })()}
 
               {/* Controle do Óleo do Motor */}
               <div className="flex flex-wrap items-center gap-3 rounded-xl border border-border/80 bg-surface/65 px-3 py-2.5">
@@ -643,6 +925,49 @@ export function TabModelsPhotos({
               Opcional. Se preenchido, substitui a foto estática pelo visualizador 3D interativo na vitrine.
             </p>
           </div>
+        </div>
+
+        <div className="mt-3 space-y-1.5">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span className="flex items-center gap-1.5 text-[11px] font-bold text-ink">
+              <RotateCw className="h-3.5 w-3.5 text-brand-text" />
+              <span>Galeria 360° (Opcional — 1 URL por linha em ordem)</span>
+            </span>
+            <div>
+              <input
+                ref={new360InputRef}
+                type="file"
+                accept="image/*"
+                multiple
+                className="hidden"
+                onChange={(e) => {
+                  const files = e.target.files;
+                  void handleUploadNewModel360Files(files);
+                  e.target.value = '';
+                }}
+              />
+              <button
+                type="button"
+                disabled={newUploading360}
+                onClick={() => new360InputRef.current?.click()}
+                className="inline-flex items-center gap-1 rounded-lg border border-border bg-card px-2.5 py-1 text-[11px] font-semibold text-ink hover:border-brand hover:text-brand-text disabled:opacity-60"
+              >
+                <Upload className="h-3 w-3" />
+                {newUploading360 ? 'Enviando frames...' : 'Importar frames 360°'}
+              </button>
+            </div>
+          </div>
+          <textarea
+            rows={2}
+            value={newImagens360Text}
+            onChange={(e) => setNewImagens360Text(e.target.value)}
+            placeholder="https://.../01.png&#10;https://.../02.png"
+            className={`w-full rounded-xl border bg-card px-3 py-2 font-mono text-[11px] text-ink focus:outline-none ${
+              isValidModel360Input(newImagens360Text)
+                ? 'border-border focus:border-brand'
+                : 'border-brand ring-1 ring-brand/40'
+            }`}
+          />
         </div>
       </form>
     </div>

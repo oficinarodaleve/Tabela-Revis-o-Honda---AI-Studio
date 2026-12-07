@@ -77,6 +77,7 @@ interface RevisionCalculatorSectionProps {
   ) => void;
   onViewModelInTable: (modelId: number, revisionNumber: number) => void;
   onTrackLead?: (contentName: string, category?: string) => void;
+  onSelectModel?: (modelId: number, modelName: string) => void;
 }
 
 const EMPTY_COMPUTED_SUMMARY: ComputedRevisionSummary = {
@@ -318,6 +319,7 @@ export function RevisionCalculatorSection({
   onOpenScheduleModal,
   onViewModelInTable,
   onTrackLead,
+  onSelectModel,
 }: RevisionCalculatorSectionProps) {
   const t = CALC_TEXTS[language] || CALC_TEXTS.pt;
   const settings = useMemo(
@@ -780,11 +782,11 @@ export function RevisionCalculatorSection({
     <section
       id="calculadora-revisoes"
       aria-labelledby="calculator-section-heading"
-      className="w-full scroll-mt-24 border-t border-border/60 bg-surface py-7 sm:py-10"
+      className="w-full scroll-mt-24 border-t border-border/60 bg-transparent py-7 sm:py-10"
     >
       <div className="mx-auto w-full max-w-7xl px-4 sm:px-6 lg:px-8">
       {/* Editorial Section Header */}
-      <div className="mb-5 flex flex-col justify-between gap-3.5 border-b border-border/80 pb-4 md:flex-row md:items-end">
+      <div className="mb-5 flex flex-col justify-between gap-3.5 border-b border-border/70 pb-4 md:flex-row md:items-end">
         <div className="max-w-2xl">
           <p className="text-xs font-bold uppercase tracking-widest text-brand-text">
             {copy.eyebrow}
@@ -801,7 +803,7 @@ export function RevisionCalculatorSection({
           </p>
         </div>
 
-        <div className="inline-flex shrink-0 items-center gap-2 self-start rounded-xl border border-border bg-card px-3.5 py-2 text-sm font-medium text-ink md:self-end">
+        <div className="glass-card inline-flex shrink-0 items-center gap-2 self-start rounded-xl border px-3.5 py-2 text-sm font-medium text-ink md:self-end">
           <Clock className="h-4 w-4 shrink-0 text-brand-text" />
           <span className="tabular-nums">{copy.ruleBadge}</span>
         </div>
@@ -811,7 +813,7 @@ export function RevisionCalculatorSection({
       <div className="grid grid-cols-1 items-start gap-6 lg:grid-cols-12">
         {/* Coluna 1 (Esquerda — lg:col-span-5): Dados da sua motocicleta + Botão Baixar informações */}
         <div className="space-y-3 lg:col-span-5">
-          <div className="rounded-2xl border border-border bg-card p-5 shadow-[0_2px_10px_rgba(17,24,39,0.04)] sm:p-6">
+          <div className="glass-card rounded-2xl border p-5 sm:p-6">
           <div className="flex items-center justify-between gap-2 border-b border-border pb-3.5">
             <div className="flex min-w-0 items-center gap-2.5">
               <span className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-brand-soft text-brand-text">
@@ -846,8 +848,13 @@ export function RevisionCalculatorSection({
                 id="calc-model-select"
                 value={selectedModelValue}
                 onChange={(e) => {
-                  setSelectedModelValue(e.target.value);
+                  const nextVal = e.target.value;
+                  setSelectedModelValue(nextVal);
                   setModelImgFailed('');
+                  const matched = models.find((m) => String(m.id) === nextVal);
+                  if (matched) {
+                    onSelectModel?.(matched.id, `Honda ${matched.name}`);
+                  }
                 }}
                 className="w-full rounded-xl border border-border bg-surface px-3.5 py-2.5 text-sm font-medium text-ink transition-colors focus:border-brand focus:bg-card focus:outline-none"
               >
@@ -864,7 +871,7 @@ export function RevisionCalculatorSection({
               </select>
 
               {selectedModel && (
-                <div className="mt-2.5 flex items-center gap-3 rounded-xl border border-border bg-surface p-2.5">
+                <div className="glass-soft mt-2.5 flex items-center gap-3 rounded-xl border p-2.5">
                   <div className="flex h-12 w-16 shrink-0 items-center justify-center overflow-hidden rounded-lg border border-border bg-white p-1">
                     <img
                       src={selectedModelImg}
@@ -981,7 +988,7 @@ export function RevisionCalculatorSection({
 
         {/* Coluna 2 (Direita — lg:col-span-7): Destaque da próxima revisão + Linha do tempo Honda */}
         {!calculation || !targetWarrantyMeta ? (
-          <div className="rounded-2xl border border-border bg-card p-4 shadow-[0_2px_10px_rgba(17,24,39,0.04)] sm:p-5 lg:col-span-7">
+          <div className="glass-card rounded-2xl border p-4 sm:p-5 lg:col-span-7">
             <div className="flex items-start gap-3">
               <span className="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-brand-soft text-brand-text">
                 <Wrench className="h-4.5 w-4.5" />
@@ -995,7 +1002,7 @@ export function RevisionCalculatorSection({
             </div>
 
             <div className="mt-4 grid grid-cols-1 gap-2 sm:grid-cols-3">
-              <div className="rounded-xl border border-border bg-surface px-3 py-2.5">
+              <div className="glass-soft rounded-xl border px-3 py-2.5">
                 <p className="text-[11px] font-bold uppercase tracking-wider text-brand-text">
                   {t.ruleCard1Title}
                 </p>
@@ -1003,7 +1010,7 @@ export function RevisionCalculatorSection({
                   {copy.rule1Desc}
                 </p>
               </div>
-              <div className="rounded-xl border border-border bg-surface px-3 py-2.5">
+              <div className="glass-soft rounded-xl border px-3 py-2.5">
                 <p className="text-[11px] font-bold uppercase tracking-wider text-brand-text">
                   {t.ruleCard2Title}
                 </p>
@@ -1011,7 +1018,7 @@ export function RevisionCalculatorSection({
                   {copy.rule2Desc}
                 </p>
               </div>
-              <div className="rounded-xl border border-border bg-surface px-3 py-2.5">
+              <div className="glass-soft rounded-xl border px-3 py-2.5">
                 <p className="text-[11px] font-bold uppercase tracking-wider text-brand-text">
                   {t.ruleCardNTitle}
                 </p>
@@ -1025,7 +1032,7 @@ export function RevisionCalculatorSection({
           <div className="space-y-4 lg:col-span-7">
             {/* Destaque imediato do resultado principal com botão Agendar no WhatsApp */}
             <div
-              className={`rounded-2xl border p-4 shadow-[0_2px_10px_rgba(17,24,39,0.04)] sm:p-5 ${targetWarrantyMeta.cardClass}`}
+              className={`rounded-2xl border p-4 shadow-[0_8px_24px_rgba(15,23,42,0.06)] backdrop-blur-md sm:p-5 ${targetWarrantyMeta.cardClass}`}
             >
               <div className="flex flex-col justify-between gap-3.5 sm:flex-row sm:items-center">
                 <div className="min-w-0 flex-1">
@@ -1064,7 +1071,7 @@ export function RevisionCalculatorSection({
               </div>
             </div>
 
-            <div className="rounded-2xl border border-border bg-card p-4 shadow-[0_2px_10px_rgba(17,24,39,0.04)] sm:p-5">
+            <div className="glass-card rounded-2xl border p-4 sm:p-5">
               <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border pb-3">
                 <div>
                   <h4 className="font-display text-base font-bold text-ink">
@@ -1172,7 +1179,7 @@ export function RevisionCalculatorSection({
         <div className="mt-6 w-full space-y-5">
           {/* Card de alerta de revisão vencida / fora do prazo */}
           {calculation.pendingAlertRevision && (
-            <div className="rounded-2xl border border-brand/55 bg-brand-soft/65 p-5 sm:p-6">
+            <div className="rounded-2xl border border-brand/55 bg-brand-soft/75 p-5 shadow-[0_10px_28px_rgba(200,16,46,0.1)] backdrop-blur-md sm:p-6">
               <div className="flex flex-col justify-between gap-3 sm:flex-row sm:items-start">
                 <div className="flex items-start gap-3">
                   <ShieldAlert className="mt-0.5 h-5 w-5 shrink-0 text-brand-text" />
@@ -1224,7 +1231,7 @@ export function RevisionCalculatorSection({
           )}
 
           {/* Card principal da próxima revisão */}
-          <div className="rounded-2xl border border-border bg-card p-5 shadow-[0_2px_10px_rgba(17,24,39,0.04)] sm:p-6">
+          <div className="glass-card rounded-2xl border p-5 sm:p-6">
             <div className="flex flex-wrap items-start justify-between gap-3 border-b border-border pb-4">
               <div className="min-w-0 flex-1">
                 <div className="flex flex-wrap items-center gap-2">
@@ -1252,7 +1259,7 @@ export function RevisionCalculatorSection({
                 </p>
               </div>
 
-              <div className="w-full rounded-xl border border-border bg-surface px-4 py-2.5 text-left sm:w-auto sm:text-right">
+              <div className="glass-soft w-full rounded-xl border px-4 py-2.5 text-left sm:w-auto sm:text-right">
                 <p className="text-xs font-semibold uppercase tracking-wider text-gray-600 dark:text-gray-300">
                   {t.decisivePrefix}
                 </p>
@@ -1264,7 +1271,7 @@ export function RevisionCalculatorSection({
 
             {/* Aviso de Garantia e Tolerância por Estado */}
             <div
-              className={`mt-4 flex items-start gap-3 rounded-xl border p-4 ${targetWarrantyMeta.cardClass}`}
+              className={`mt-4 flex items-start gap-3 rounded-xl border p-4 backdrop-blur-sm ${targetWarrantyMeta.cardClass}`}
             >
               <TargetStatusIcon
                 className={`mt-0.5 h-5 w-5 shrink-0 ${targetWarrantyMeta.iconClass}`}
@@ -1283,11 +1290,11 @@ export function RevisionCalculatorSection({
             <div className="mt-5 grid grid-cols-1 gap-4 sm:grid-cols-2">
               {/* Marco por Quilometragem */}
               <div
-                className={`rounded-xl border p-4 transition-colors ${
+                className={`rounded-xl border p-4 transition-colors backdrop-blur-sm ${
                   calculation.targetRevision.firstCriterion === 'km' ||
                   calculation.targetRevision.firstCriterion === 'both'
-                    ? 'border-brand/60 bg-brand-soft/30'
-                    : 'border-border bg-surface'
+                    ? 'border-brand/60 bg-brand-soft/35'
+                    : 'glass-soft'
                 }`}
               >
                 <div className="flex items-center justify-between gap-2">
@@ -1338,11 +1345,11 @@ export function RevisionCalculatorSection({
 
               {/* Marco por Tempo */}
               <div
-                className={`rounded-xl border p-4 transition-colors ${
+                className={`rounded-xl border p-4 transition-colors backdrop-blur-sm ${
                   calculation.targetRevision.firstCriterion === 'time' ||
                   calculation.targetRevision.firstCriterion === 'both'
-                    ? 'border-brand/60 bg-brand-soft/30'
-                    : 'border-border bg-surface'
+                    ? 'border-brand/60 bg-brand-soft/35'
+                    : 'glass-soft'
                 }`}
               >
                 <div className="flex items-center justify-between gap-2">
@@ -1393,7 +1400,7 @@ export function RevisionCalculatorSection({
             </div>
 
             {/* Itens e Estimativa + Botões WhatsApp / Tabela */}
-            <div className="mt-5 rounded-xl border border-border bg-surface p-4 sm:p-5">
+            <div className="glass-soft mt-5 rounded-xl border p-4 sm:p-5">
               {selectedModel && modelEstimate && targetRevisionNumber ? (
                 <div className="space-y-4">
                   <div className="flex flex-col justify-between gap-3 sm:flex-row sm:items-center">
@@ -1538,7 +1545,7 @@ export function RevisionCalculatorSection({
                     Cronograma de Revisões Honda - Rodaleve
                   </h2>
                 </div>
-                <span className="shrink-0 rounded-lg border border-[#E5E7EB] bg-[#F9FAFB] px-3 py-1.5 text-xs font-semibold text-[#4B5563]">
+                <span className="shrink-0 rounded-lg border border-[#E5E7EB] bg-[#F9FAFB] px-3 py-1.5 text-xs font-semibold text-[#4B5563] tabular-nums">
                   Emitido em {todayISO.split('-').reverse().join('/')}
                 </span>
               </div>
@@ -1549,7 +1556,7 @@ export function RevisionCalculatorSection({
                   <div className="flex h-16 w-24 shrink-0 items-center justify-center overflow-hidden rounded-lg border border-[#E5E7EB] bg-[#FFFFFF] p-1.5">
                     <img
                       src={selectedModelImg}
-                      alt={`Honda ${selectedModel.name}`}
+                      alt={`Preço da revisão Honda ${selectedModel.name} - Concessionária Rodaleve`}
                       referrerPolicy="no-referrer"
                       className="h-full w-full object-contain"
                     />

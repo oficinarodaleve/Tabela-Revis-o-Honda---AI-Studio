@@ -1,99 +1,22 @@
 import { useEffect } from 'react';
-import { FaqItem, SeoSettings } from '../types';
+import { FaqItem, MotoModel, SeoSettings } from '../types';
+import {
+  buildJsonLdGraph,
+  isBase64DataImage,
+  resolveAbsoluteMediaUrl,
+  resolveCanonicalBaseUrl,
+} from '../utils/seoSchema';
 
-function resolveAbsoluteMediaUrl(rawUrl: string | undefined, canonicalBase?: string): string {
-  const fallbackOrigin = 'https://oficinarodaleve.ai.studio';
-  const origin =
-    canonicalBase && /^https?:\/\//i.test(canonicalBase.trim())
-      ? new URL(canonicalBase.trim()).origin
-      : typeof window !== 'undefined' &&
-          window.location?.origin &&
-          !/^https?:\/\/(?:localhost|127\.0\.0\.1)/i.test(window.location.origin)
-        ? window.location.origin
-        : fallbackOrigin;
-
-  if (!rawUrl || !rawUrl.trim()) {
-    return `${origin}/assets/aistudio/open-graph_0af5280d.webp`;
-  }
-  const trimmed = rawUrl.trim();
-  if (
-    trimmed.startsWith('http://') ||
-    trimmed.startsWith('https://') ||
-    trimmed.startsWith('data:')
-  ) {
-    return trimmed;
-  }
-  const normalizedPath = trimmed.startsWith('/') ? trimmed : `/${trimmed}`;
-  if (normalizedPath.includes('rodaleve_og_banner')) {
-    return `${origin}/assets/aistudio/open-graph_0af5280d.webp`;
-  }
-  return `${origin}${normalizedPath}`;
-}
-
-export function buildJsonLd(seo: SeoSettings, faqs: FaqItem[] = []) {
-  const sameAs = [seo.instagram_url, seo.facebook_url, seo.youtube_url].filter(Boolean);
-  const canonical = seo.canonical_url || (typeof window !== 'undefined' ? window.location.origin : '');
-  const dealerType = seo.business_type || 'MotorcycleDealer';
-  const absoluteLogo = resolveAbsoluteMediaUrl(seo.logo_url, canonical);
-
-  const schemas: Record<string, unknown>[] = [
-    {
-      '@context': 'https://schema.org',
-      '@type': 'Organization',
-      name: seo.company_name || 'Rodaleve Honda',
-      alternateName: seo.short_name || 'Rodaleve',
-      url: canonical,
-      logo: absoluteLogo || undefined,
-      sameAs: sameAs.length > 0 ? sameAs : undefined,
-    },
-    ...(seo.units || []).map((u) => ({
-      '@context': 'https://schema.org',
-      '@type': dealerType,
-      name: u.name,
-      telephone: u.phone,
-      url: canonical,
-      hasMap: u.gmb_url || undefined,
-      address: {
-        '@type': 'PostalAddress',
-        streetAddress: `${u.street}, ${u.number}${u.neighborhood ? ` - ${u.neighborhood}` : ''}`,
-        addressLocality: u.city,
-        addressRegion: u.state,
-        postalCode: u.zip,
-        addressCountry: 'BR',
-      },
-      geo: {
-        '@type': 'GeoCoordinates',
-        latitude: u.lat,
-        longitude: u.lng,
-      },
-      openingHours: u.hours,
-      aggregateRating: u.rating
-        ? {
-            '@type': 'AggregateRating',
-            ratingValue: u.rating,
-            bestRating: 5,
-            reviewCount: 120,
-          }
-        : undefined,
-    })),
-  ];
-
-  if (faqs && faqs.length > 0) {
-    schemas.push({
-      '@context': 'https://schema.org',
-      '@type': 'FAQPage',
-      mainEntity: faqs.map((faq) => ({
-        '@type': 'Question',
-        name: faq.question,
-        acceptedAnswer: {
-          '@type': 'Answer',
-          text: faq.answer,
-        },
-      })),
-    });
-  }
-
-  return schemas;
+export function buildJsonLd(
+  seo: SeoSettings,
+  faqs: FaqItem[] = [],
+  models: MotoModel[] = []
+) {
+  const currentOrigin =
+    typeof window !== 'undefined' && window.location?.origin
+      ? window.location.origin
+      : undefined;
+  return buildJsonLdGraph(seo, faqs, models, currentOrigin);
 }
 
 function upsertMeta(attr: 'name' | 'property', key: string, content: string) {
@@ -111,7 +34,15 @@ function removeMeta(attr: 'name' | 'property', key: string) {
   if (el) el.remove();
 }
 
-export function SeoHeadSync({ seo, faqs = [] }: { seo: SeoSettings | null; faqs?: FaqItem[] }) {
+export function SeoHeadSync({
+  seo,
+  faqs = [],
+  models = [],
+}: {
+  seo: SeoSettings | null;
+  faqs?: FaqItem[];
+  models?: MotoModel[];
+}) {
   useEffect(() => {
     if (!seo) return;
 
@@ -129,11 +60,18 @@ export function SeoHeadSync({ seo, faqs = [] }: { seo: SeoSettings | null; faqs?
       upsertMeta('name', 'author', seo.author_brand || seo.company_name || 'Rodaleve Honda');
       upsertMeta('name', 'robots', seo.robots_policy || 'index, follow');
 
-      const canonicalUrl =
-        seo.canonical_url?.trim() || `${window.location.origin}${window.location.pathname}`;
+      const currentOrigin =
+        typeof window !== 'undefined' && window.location?.origin
+          ? window.location.origin
+          : undefined;
+      const baseOrigin = resolveCanonicalBaseUrl(seo, currentOrigin);
+      const canonicalUrl = seo.canonical_url?.trim() || `${baseOrigin}${window.location.pathname}`;
       const ogTitle = seo.og_same_title ? seo.meta_title : seo.og_title || seo.meta_title;
-      const ogDesc = seo.og_same_description ? seo.meta_description : seo.og_description || seo.meta_description;
-      const resolvedOgImage = resolveAbsoluteMediaUrl(seo.og_image, seo.canonical_url);
+      const ogDesc = seo.og_same_description
+        ? seo.meta_description
+        : seo.og_description || seo.meta_description;
+      const safeOgSource = isBase64DataImage(seo.og_image) ? '' : seo.og_image;
+      const resolvedOgImage = resolveAbsoluteMediaUrl(safeOgSource, canonicalUrl, currentOrigin);
 
       upsertMeta('property', 'og:type', seo.og_type || 'website');
       upsertMeta('property', 'og:url', canonicalUrl);
@@ -213,7 +151,7 @@ export function SeoHeadSync({ seo, faqs = [] }: { seo: SeoSettings | null; faqs?
         if (appleIconLink) appleIconLink.remove();
       }
 
-      // JSON-LD Schema.org (Organization + MotorcycleDealer + FAQPage)
+      // JSON-LD Schema.org (@graph: Organization + MotorcycleDealer multi-unidades + Service/OfferCatalog + FAQPage)
       let ldScript = document.head.querySelector('script[data-rodaleve-jsonld="true"]') as HTMLScriptElement | null;
       if (!ldScript) {
         ldScript = document.createElement('script');
@@ -221,11 +159,11 @@ export function SeoHeadSync({ seo, faqs = [] }: { seo: SeoSettings | null; faqs?
         ldScript.setAttribute('data-rodaleve-jsonld', 'true');
         document.head.appendChild(ldScript);
       }
-      ldScript.textContent = JSON.stringify(buildJsonLd(seo, faqs));
+      ldScript.textContent = JSON.stringify(buildJsonLd(seo, faqs, models));
     } catch {
       // Ignore transient DOM head update issues
     }
-  }, [seo, faqs]);
+  }, [seo, faqs, models]);
 
   return null;
 }

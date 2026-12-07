@@ -14,6 +14,7 @@ import {
   UnitLocation,
 } from '../types';
 import { normalizeCalculatorSettings } from './revisionCalculator';
+import { parseModel360Images } from './model360';
 
 export const DEFAULT_SEO_FALLBACK: SeoSettings = {
   meta_title: 'Rodaleve Honda – Tabela de Manutenção e Revisões',
@@ -179,6 +180,7 @@ export function normalizePublicBootstrapData(raw: unknown): PublicBootstrapData 
       segment_slug: String(m.segment_slug || ''),
       image_url: String(m.image_url || ''),
       modelo_3d_url: String(m.modelo_3d_url || ''),
+      imagens_360: parseModel360Images(m.imagens_360),
       hidden: Boolean(m.hidden),
       sort_order: Number(m.sort_order) || 0,
       labor_price:

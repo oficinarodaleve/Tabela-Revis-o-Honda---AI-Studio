@@ -89,10 +89,16 @@ import {
   trackAllPixelsLeadContact,
   trackAllPixelsViewContent,
 } from '../utils/metaPixel';
+import {
+  captureSessionAttribution,
+  trackClickAnalyticsEvent,
+} from '../utils/clickAnalytics';
 import { classifyModel3dSource } from '../utils/model3d';
+import { parseModel360Images } from '../utils/model360';
 import { CookieConsentBanner, triggerOpenCookieBanner } from './CookieConsentBanner';
 import { ErrorBoundary } from './ErrorBoundary';
 import { FloatingWhatsApp } from './FloatingWhatsApp';
+import { Viewer360Moto } from './Viewer360Moto';
 import { LanguageSelector } from './LanguageSelector';
 import { RevisionCalculatorSection } from './RevisionCalculatorSection';
 import { SafeHtml } from './SafeHtml';
@@ -497,6 +503,11 @@ export function PublicPage({
     observer.observe(el);
     return () => observer.disconnect();
   }, [shouldMountUnits]);
+
+  // Captura origem/UTM da sessão na entrada do visitante
+  useEffect(() => {
+    captureSessionAttribution();
+  }, []);
 
   // Pixels, Tags (GTM, GA4, Google Ads, Meta Pixel, TikTok Pixel): adiado até 1ª interação ou pós-carga para priorizar LCP mobile
   useEffect(() => {
@@ -1605,9 +1616,26 @@ export function PublicPage({
   const stepCarouselBy = useCallback(
     (direction: -1 | 1) => {
       if (computedModels.length <= 1) return;
-      scrollCarouselToIndex(safeCarouselIndex + direction, 'smooth');
+      const nextIdx = Math.max(0, Math.min(computedModels.length - 1, safeCarouselIndex + direction));
+      const targetModel = computedModels[nextIdx]?.model;
+      if (targetModel && !isEditMode && !activeHtmlEditMode && nextIdx !== safeCarouselIndex) {
+        trackClickAnalyticsEvent({
+          eventType: 'model_view',
+          modelId: targetModel.id,
+          modelName: `Honda ${targetModel.name}`,
+          revisionNumber: selectedRevision,
+        });
+      }
+      scrollCarouselToIndex(nextIdx, 'smooth');
     },
-    [computedModels.length, safeCarouselIndex, scrollCarouselToIndex]
+    [
+      computedModels,
+      safeCarouselIndex,
+      scrollCarouselToIndex,
+      isEditMode,
+      activeHtmlEditMode,
+      selectedRevision,
+    ]
   );
 
   const handleCarouselScroll = useCallback(() => {
@@ -1623,14 +1651,29 @@ export function PublicPage({
           return;
         }
         programmaticScrollRef.current = null;
+        return;
       }
+      programmaticScrollRef.current = null;
       const nextIdx = Math.max(
         0,
         Math.min(computedModels.length - 1, Math.round(el.scrollLeft / el.clientWidth))
       );
-      setActiveCarouselIndex((curr) => (curr === nextIdx ? curr : nextIdx));
+      setActiveCarouselIndex((curr) => {
+        if (curr !== nextIdx) {
+          const swipedModel = computedModels[nextIdx]?.model;
+          if (swipedModel && !isEditMode && !activeHtmlEditMode) {
+            trackClickAnalyticsEvent({
+              eventType: 'model_view',
+              modelId: swipedModel.id,
+              modelName: `Honda ${swipedModel.name}`,
+              revisionNumber: selectedRevision,
+            });
+          }
+        }
+        return curr === nextIdx ? curr : nextIdx;
+      });
     });
-  }, [computedModels.length]);
+  }, [computedModels, isEditMode, activeHtmlEditMode, selectedRevision]);
 
   useEffect(() => {
     const syncSlidePosition = () => {
@@ -1705,6 +1748,14 @@ export function PublicPage({
           },
           data.tracking_config
         );
+        if (!isEditMode && !activeHtmlEditMode) {
+          trackClickAnalyticsEvent({
+            eventType: 'model_view',
+            modelId: matchedModel.id,
+            modelName: `Honda ${matchedModel.name}`,
+            revisionNumber: selectedRevision,
+          });
+        }
       }
       pendingJumpModelIdRef.current = id;
       setHeroTab('tabela');
@@ -1739,6 +1790,9 @@ export function PublicPage({
       data.tracking_config,
       segmentNameMap,
       scrollCarouselToIndex,
+      isEditMode,
+      activeHtmlEditMode,
+      selectedRevision,
     ]
   );
 
@@ -1754,6 +1808,12 @@ export function PublicPage({
       setHeroTab('tabela');
       setTimeout(() => scrollToSection('perguntas-frequentes'), 40);
     } else if (target === 'unidades') {
+      if (!isEditMode && !activeHtmlEditMode) {
+        trackClickAnalyticsEvent({
+          eventType: 'units_click',
+          modelName: 'Menu: Unidades',
+        });
+      }
       scrollToSection('unidades');
     }
   };
@@ -1831,7 +1891,7 @@ export function PublicPage({
             >
               <img
                 src="/assets/aistudio/WhatsApp_Image_2026-12-03_at_11.54.27_df3bc791.jpeg"
-                alt="Concessionária Honda Rodaleve"
+                alt="Fachada da concessionária autorizada Rodaleve Honda — oficina de revisão programada para motos em Vitória da Conquista e Guanambi"
                 loading="eager"
                 decoding="async"
                 fetchPriority="high"
@@ -1895,7 +1955,7 @@ export function PublicPage({
                 />
 
                 {/* Botões horizontais translúcidos logo abaixo do texto na coluna esquerda */}
-                <div className="no-scrollbar mt-6 flex max-w-full flex-nowrap items-center gap-2 overflow-x-auto pb-1 sm:gap-2.5">
+                <div className="mt-6 flex max-w-full flex-wrap items-center gap-2 pb-1 sm:flex-nowrap sm:gap-2.5">
                   <button
                     type="button"
                     onClick={() => {
@@ -1976,7 +2036,7 @@ export function PublicPage({
             >
               <img
                 src="/assets/aistudio/WhatsApp_Image_2026-12-03_at_11.54.27_df3bc791.jpeg"
-                alt="Concessionária Honda Rodaleve"
+                alt="Fachada da concessionária autorizada Rodaleve Honda — oficina de revisão programada para motos em Vitória da Conquista e Guanambi"
                 loading="eager"
                 decoding="async"
                 draggable={false}
@@ -2164,7 +2224,7 @@ export function PublicPage({
         const noticeLine1 = getLocalizedContent('notice_line_1');
         const noticeLine2 = getLocalizedContent('notice_line_2');
         return (
-          <section className="w-full bg-surface">
+          <section className="w-full bg-transparent">
             <div className="mx-auto w-full max-w-7xl px-4 pt-3 pb-1 sm:px-6 lg:px-8">
               <div
                 onClick={
@@ -2176,7 +2236,7 @@ export function PublicPage({
                         )
                     : undefined
                 }
-                className={`relative rounded-xl border border-border bg-card/90 px-3.5 py-2 ${
+                className={`glass-soft relative rounded-xl border px-3.5 py-2 ${
                   activeHtmlEditMode
                     ? 'cursor-pointer border-dashed border-brand/60 hover:border-brand hover:bg-brand-soft/25'
                     : ''
@@ -2293,10 +2353,10 @@ export function PublicPage({
         );
 
         return (
-          <section id="catalogo-revisoes-card" className="w-full scroll-mt-24 bg-surface">
+          <section id="catalogo-revisoes-card" className="w-full scroll-mt-24 bg-transparent">
             <main className="mx-auto w-full max-w-7xl px-4 pt-2.5 pb-5 sm:px-6 sm:pb-7 lg:px-8">
               {/* Barra integrada: Seletor de Revisão (▲ / ▼) + Seletor Inteligente Unificado + Atalhos + Segmentos */}
-              <div className="relative z-30 rounded-2xl border border-border bg-card/95 p-3 shadow-xs backdrop-blur">
+              <div className="glass-card relative z-30 rounded-2xl border p-3">
                 <div className="flex flex-col gap-2.5 lg:flex-row lg:items-center lg:gap-2.5">
                   {/* Seletor compacto de Revisão Desejada com setas ▲ e ▼ */}
                   {visibleRevisionTabs.length > 0 && (
@@ -2573,7 +2633,7 @@ export function PublicPage({
                       <button
                         type="button"
                         onClick={() => scrollToSection('perguntas-frequentes')}
-                        className="inline-flex shrink-0 cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-xl border border-border bg-card px-3 py-2 text-xs font-semibold text-ink transition-colors hover:border-brand hover:text-brand-text"
+                        className="glass-pill inline-flex shrink-0 cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-xl border px-3 py-2 text-xs font-semibold text-ink transition-colors hover:border-brand hover:text-brand-text"
                       >
                         <HelpCircle className="h-3.5 w-3.5 text-brand-text" />
                         {dict.shortcutFaq}
@@ -2581,8 +2641,16 @@ export function PublicPage({
 
                       <button
                         type="button"
-                        onClick={() => scrollToSection('unidades')}
-                        className="inline-flex shrink-0 cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-xl border border-border bg-card px-3 py-2 text-xs font-semibold text-ink transition-colors hover:border-brand hover:text-brand-text"
+                        onClick={() => {
+                          if (!isEditMode && !activeHtmlEditMode) {
+                            trackClickAnalyticsEvent({
+                              eventType: 'units_click',
+                              modelName: 'Atalho: Unidades e Como Chegar',
+                            });
+                          }
+                          scrollToSection('unidades');
+                        }}
+                        className="glass-pill inline-flex shrink-0 cursor-pointer items-center gap-1.5 whitespace-nowrap rounded-xl border px-3 py-2 text-xs font-semibold text-ink transition-colors hover:border-brand hover:text-brand-text"
                       >
                         <MapPin className="h-3.5 w-3.5 text-brand-text" />
                         {dict.shortcutUnits}
@@ -2592,7 +2660,7 @@ export function PublicPage({
                 </div>
 
                 {/* Linha 2 horizontal: Apenas filtros de Segmentos (sem setas/contador duplicados) */}
-                <div className="mt-2.5 flex flex-wrap items-center justify-between gap-2 border-t border-border pt-2">
+                <div className="mt-2.5 flex flex-wrap items-center justify-between gap-2 border-t border-border/70 pt-2">
                   <div className="no-scrollbar flex max-w-full items-center gap-1.5 overflow-x-auto">
                     <button
                       type="button"
@@ -2600,7 +2668,7 @@ export function PublicPage({
                       className={`shrink-0 whitespace-nowrap rounded-full px-3 py-1 text-xs font-semibold transition-colors ${
                         selectedSegment === 'all'
                           ? 'border border-ink bg-ink text-on-ink'
-                          : 'border border-border bg-card text-ink hover:bg-surface'
+                          : 'glass-pill border text-ink hover:border-brand/45'
                       }`}
                     >
                       <EditableText
@@ -2629,7 +2697,7 @@ export function PublicPage({
                         className={`shrink-0 whitespace-nowrap rounded-full px-3 py-1 text-xs font-semibold transition-colors ${
                           selectedSegment === seg.slug
                             ? 'border border-ink bg-ink text-on-ink'
-                            : 'border border-border bg-card text-ink hover:bg-surface'
+                            : 'glass-pill border text-ink hover:border-brand/45'
                         }`}
                       >
                         <EditableText
@@ -2661,7 +2729,7 @@ export function PublicPage({
 
               {/* Carrossel Horizontal — 1 card amplo de motocicleta por vez */}
               {totalModels === 0 ? (
-                <div className="mt-4 rounded-2xl border border-border bg-card p-10 text-center">
+                <div className="glass-card mt-4 rounded-2xl border p-10 text-center">
                   <p className="text-base font-semibold text-ink">{dict.noModelsTitle}</p>
                   <p className="mt-1 text-sm text-ink-muted">{dict.noModelsDesc}</p>
                   <button
@@ -2685,7 +2753,7 @@ export function PublicPage({
                       disabled={!canPrevModel}
                       aria-label={dict.prevModel}
                       title={dict.prevModel}
-                      className="hidden md:flex absolute left-0 top-1/2 z-20 h-11 w-11 -translate-y-1/2 cursor-pointer items-center justify-center rounded-full border border-border bg-card text-ink shadow-md transition-all hover:border-brand hover:text-brand-text disabled:cursor-not-allowed disabled:opacity-30"
+                      className="glass-card hidden md:flex absolute left-0 top-1/2 z-20 h-11 w-11 -translate-y-1/2 cursor-pointer items-center justify-center rounded-full border text-ink transition-all hover:border-brand hover:text-brand-text disabled:cursor-not-allowed disabled:opacity-30"
                     >
                       <ChevronLeft className="h-5 w-5" />
                     </button>
@@ -2747,43 +2815,40 @@ export function PublicPage({
                           ? classifyModel3dSource(rawModel3dUrl)
                           : null;
                         const isNearActiveSlide = Math.abs(slideIdx - safeCarouselIndex) <= 1;
-                        const has3dActive = Boolean(model3dSource);
                         const mount3dViewer = Boolean(model3dSource && isNearActiveSlide);
+                        const frames360 = parseModel360Images(model.imagens_360);
+                        const viewer360Frames =
+                          frames360.length > 0
+                            ? frames360
+                            : imgSources.fallbackSrc
+                              ? [imgSources.fallbackSrc]
+                              : [];
 
-                        const staticPhotoStage = imgSources.fallbackSrc ? (
-                          <picture
-                            className={`flex w-full items-center justify-center ${
-                              has3dActive
-                                ? 'h-[260px] p-5 sm:h-[310px] sm:p-6 lg:h-[426px]'
-                                : 'h-48 sm:h-60 lg:h-[320px]'
-                            }`}
-                          >
-                            {imgSources.webpSrc && (
-                              <source srcSet={imgSources.webpSrc} type="image/webp" />
-                            )}
-                            <img
-                              src={imgSources.fallbackSrc}
-                              alt={`Honda ${model.name}`}
-                              width={560}
-                              height={420}
-                              loading="lazy"
-                              decoding="async"
-                              referrerPolicy="no-referrer"
-                              onError={() => {
-                                if (!useFallbackImg && model.image_url) {
-                                  setFailedModelImageIds((prev) => ({
-                                    ...prev,
-                                    [model.id]: model.image_url,
-                                  }));
-                                }
-                              }}
-                              className="h-full w-full object-contain"
-                            />
-                          </picture>
-                        ) : (
-                          <div className="flex h-48 w-full items-center justify-center rounded-xl bg-surface-neutral text-sm font-semibold text-ink-muted sm:h-60 lg:h-[320px]">
-                            Honda {model.name}
-                          </div>
+                        const staticPhotoStage = (
+                          <Viewer360Moto
+                            frames={viewer360Frames}
+                            alt={`Preço da revisão Honda ${model.name} - Concessionária Rodaleve`}
+                            modelKey={model.id}
+                            webpSrc={imgSources.webpSrc}
+                            fallbackSrc={imgSources.fallbackSrc}
+                            badgeText={dict.model3dBadge}
+                            rotateLeftLabel={dict.rotate360Left}
+                            rotateRightLabel={dict.rotate360Right}
+                            preloadFrames={isNearActiveSlide}
+                            emptyLabel={`Honda ${model.name}`}
+                            onImageError={(failedSrc) => {
+                              if (
+                                !useFallbackImg &&
+                                model.image_url &&
+                                failedSrc === imgSources.fallbackSrc
+                              ) {
+                                setFailedModelImageIds((prev) => ({
+                                  ...prev,
+                                  [model.id]: model.image_url,
+                                }));
+                              }
+                            }}
+                          />
                         );
 
                         return (
@@ -2818,19 +2883,13 @@ export function PublicPage({
                                     : ''
                               } ${isVisuallyHidden ? 'opacity-45 grayscale' : ''}`}
                             >
-                              <div className="flex h-full w-full flex-col overflow-hidden rounded-[14px] bg-card lg:min-h-[426px] lg:flex-row">
-                                {/* Esquerda (38% desktop): Visualizador 3D interativo ou foto limpa com fundo branco */}
-                                <div
-                                  className={`group/img relative flex w-full shrink-0 flex-col items-center justify-center border-b border-border bg-white lg:w-[38%] xl:w-[40%] lg:border-r lg:border-b-0 ${
-                                    has3dActive ? 'p-0' : 'p-5 sm:p-6'
-                                  }`}
-                                >
+                              <div className="flex h-full w-full flex-col overflow-hidden rounded-[14px] bg-card/85 backdrop-blur-md lg:min-h-[426px] lg:flex-row">
+                                {/* Esquerda (38% desktop): Visualizador 3D, sequência 360° interativa ou foto ampliada em fundo branco */}
+                                <div className="group/img relative flex w-full shrink-0 flex-col items-center justify-center border-b border-border bg-white p-0 lg:w-[38%] xl:w-[40%] lg:border-r lg:border-b-0">
                                   {isEditMode && (
                                     <div
                                       data-html2canvas-ignore="true"
-                                      className={`flex w-full items-center justify-between gap-1 rounded-lg border border-border bg-brand-soft px-3 py-1.5 text-[11px] text-ink ${
-                                        has3dActive ? 'm-3 mb-0 w-[calc(100%-1.5rem)]' : 'mb-3'
-                                      }`}
+                                      className="m-3 mb-0 flex w-[calc(100%-1.5rem)] items-center justify-between gap-1 rounded-lg border border-border bg-brand-soft px-3 py-1.5 text-[11px] text-ink"
                                     >
                                       <span className="inline-flex cursor-grab items-center gap-1 font-bold active:cursor-grabbing">
                                         <GripVertical className="h-3.5 w-3.5 text-brand-text" />
@@ -2918,9 +2977,7 @@ export function PublicPage({
                                           currentUrl: model.image_url,
                                         })
                                       }
-                                      className={`inline-flex items-center gap-1.5 rounded-full bg-ink/85 px-3.5 py-1.5 text-xs font-bold text-on-ink shadow-lg backdrop-blur transition-all hover:bg-brand hover:text-on-brand ${
-                                        has3dActive ? 'my-3' : 'mt-3'
-                                      }`}
+                                      className="my-2.5 inline-flex items-center gap-1.5 rounded-full bg-ink/85 px-3.5 py-1.5 text-xs font-bold text-on-ink shadow-lg backdrop-blur transition-all hover:bg-brand hover:text-on-brand"
                                     >
                                       <ImageIcon className="h-3.5 w-3.5" />
                                       Trocar Imagem
@@ -2929,7 +2986,7 @@ export function PublicPage({
                                 </div>
 
                                 {/* Direita: Dados do modelo, destaque de mão de obra, peças obrigatórias vs opcionais interativos, total e WhatsApp */}
-                                <div className="flex min-w-0 flex-1 flex-col justify-between bg-card">
+                                <div className="flex min-w-0 flex-1 flex-col justify-between bg-transparent">
                                   <div className="border-b border-border/70 px-5 pt-4 pb-3">
                                     <div className="flex items-start justify-between gap-3">
                                       <div className="min-w-0">
@@ -3098,7 +3155,7 @@ export function PublicPage({
                                                       {translatedDesc}
                                                     </p>
                                                     <p
-                                                      className={`mt-0.5 font-mono text-[11px] leading-snug text-ink/75 ${
+                                                      className={`part-code-mono mt-0.5 leading-snug ${
                                                         expandedCardDetailsIds[model.id]
                                                           ? 'block'
                                                           : 'hidden md:block'
@@ -3197,7 +3254,7 @@ export function PublicPage({
                                                             {translatedDesc}
                                                           </p>
                                                           <p
-                                                            className={`mt-0.5 font-mono text-[11px] leading-snug text-ink/75 ${
+                                                            className={`part-code-mono mt-0.5 leading-snug ${
                                                               expandedCardDetailsIds[model.id]
                                                                 ? 'block'
                                                                 : 'hidden md:block'
@@ -3266,6 +3323,14 @@ export function PublicPage({
                                           },
                                           data.tracking_config
                                         );
+                                        if (!activeHtmlEditMode) {
+                                          trackClickAnalyticsEvent({
+                                            eventType: 'whatsapp_click',
+                                            modelId: model.id,
+                                            modelName: `Honda ${model.name}`,
+                                            revisionNumber: selectedRevision,
+                                          });
+                                        }
                                         setScheduleTarget({
                                           model,
                                           summary,
@@ -3306,7 +3371,7 @@ export function PublicPage({
                       disabled={!canNextModel}
                       aria-label={dict.nextModel}
                       title={dict.nextModel}
-                      className="hidden md:flex absolute right-0 top-1/2 z-20 h-11 w-11 -translate-y-1/2 cursor-pointer items-center justify-center rounded-full border border-border bg-card text-ink shadow-md transition-all hover:border-brand hover:text-brand-text disabled:cursor-not-allowed disabled:opacity-30"
+                      className="glass-card hidden md:flex absolute right-0 top-1/2 z-20 h-11 w-11 -translate-y-1/2 cursor-pointer items-center justify-center rounded-full border text-ink transition-all hover:border-brand hover:text-brand-text disabled:cursor-not-allowed disabled:opacity-30"
                     >
                       <ChevronRight className="h-5 w-5" />
                     </button>
@@ -3319,7 +3384,7 @@ export function PublicPage({
                         type="button"
                         onClick={() => stepCarouselBy(-1)}
                         disabled={!canPrevModel}
-                        className="inline-flex cursor-pointer items-center gap-1 rounded-xl border border-border bg-card px-3 py-1.5 text-xs font-semibold text-ink transition-colors hover:border-brand hover:text-brand-text disabled:cursor-not-allowed disabled:opacity-35"
+                        className="glass-pill inline-flex cursor-pointer items-center gap-1 rounded-xl border px-3 py-1.5 text-xs font-semibold text-ink transition-colors hover:border-brand hover:text-brand-text disabled:cursor-not-allowed disabled:opacity-35"
                       >
                         <ChevronLeft className="h-3.5 w-3.5" />
                         <span>{dict.previousLabel}</span>
@@ -3329,12 +3394,23 @@ export function PublicPage({
                         <div className="hidden items-center gap-1.5 sm:flex" aria-hidden="true">
                           {dotIndices.map((dotIdx) => {
                             const isCurrent = dotIdx === safeCarouselIndex;
+                            const dotModel = visibleModels[dotIdx]?.model;
                             return (
                               <button
                                 key={dotIdx}
                                 type="button"
                                 tabIndex={-1}
-                                onClick={() => scrollCarouselToIndex(dotIdx, 'smooth')}
+                                onClick={() => {
+                                  if (dotModel && !isEditMode && !activeHtmlEditMode && dotIdx !== safeCarouselIndex) {
+                                    trackClickAnalyticsEvent({
+                                      eventType: 'model_view',
+                                      modelId: dotModel.id,
+                                      modelName: `Honda ${dotModel.name}`,
+                                      revisionNumber: selectedRevision,
+                                    });
+                                  }
+                                  scrollCarouselToIndex(dotIdx, 'smooth');
+                                }}
                                 className={`h-2 cursor-pointer rounded-full transition-all duration-150 ${
                                   isCurrent
                                     ? 'w-5 bg-brand'
@@ -3353,7 +3429,7 @@ export function PublicPage({
                         type="button"
                         onClick={() => stepCarouselBy(1)}
                         disabled={!canNextModel}
-                        className="inline-flex cursor-pointer items-center gap-1 rounded-xl border border-border bg-card px-3 py-1.5 text-xs font-semibold text-ink transition-colors hover:border-brand hover:text-brand-text disabled:cursor-not-allowed disabled:opacity-35"
+                        className="glass-pill inline-flex cursor-pointer items-center gap-1 rounded-xl border px-3 py-1.5 text-xs font-semibold text-ink transition-colors hover:border-brand hover:text-brand-text disabled:cursor-not-allowed disabled:opacity-35"
                       >
                         <span>{dict.nextLabel}</span>
                         <ChevronRight className="h-3.5 w-3.5" />
@@ -3373,9 +3449,9 @@ export function PublicPage({
         const noticeOil = getLocalizedContent('notice_oil_condition');
         return (
           <>
-            <div className="w-full border-t border-border/60 bg-surface pt-4 pb-1">
+            <div className="w-full border-t border-border/60 bg-transparent pt-4 pb-1">
               <div className="mx-auto w-full max-w-7xl px-4 sm:px-6 lg:px-8">
-                <div className="flex items-start gap-2.5 rounded-xl border border-border bg-card/90 px-4 py-2.5 text-xs leading-relaxed text-ink-muted sm:items-center">
+                <div className="glass-soft flex items-start gap-2.5 rounded-xl border px-4 py-2.5 text-xs leading-relaxed text-ink-muted sm:items-center">
                   <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-brand-text sm:mt-0" />
                   <EditableText
                     as="p"
@@ -3401,6 +3477,15 @@ export function PublicPage({
               calculatorSettings={normalizedCalcSettings}
               logoUrl={effectiveLogoUrl}
               logoAlt={data.seo.logo_alt || 'RODALEVE'}
+              onSelectModel={(modelId, modelName) => {
+                if (isEditMode || activeHtmlEditMode) return;
+                trackClickAnalyticsEvent({
+                  eventType: 'model_view',
+                  modelId,
+                  modelName,
+                  revisionNumber: selectedRevision,
+                });
+              }}
               onOpenScheduleModal={(model, revNum, summary, calculatorContext) => {
                 const matched = (data.revision_tabs || []).find(
                   (t) => t.revision_number === revNum
@@ -3417,6 +3502,17 @@ export function PublicPage({
                   calculatorContext?.revisionSubtitle || matched?.subtitle || fallbackSub,
                   language
                 );
+                if (!isEditMode && !activeHtmlEditMode) {
+                  trackClickAnalyticsEvent({
+                    eventType: 'whatsapp_click',
+                    modelId: model.id > 0 ? model.id : null,
+                    modelName:
+                      model.id > 0
+                        ? `Honda ${model.name}`
+                        : calculatorContext?.modelLabel || 'Modelo Honda Genérico',
+                    revisionNumber: revNum,
+                  });
+                }
                 setScheduleTarget({
                   model,
                   summary,
@@ -3545,10 +3641,10 @@ export function PublicPage({
           <section
             id="perguntas-frequentes"
             aria-labelledby="faq-section-heading"
-            className="w-full scroll-mt-24 border-t border-border/60 bg-surface py-10 sm:py-14"
+            className="w-full scroll-mt-24 border-t border-border/60 bg-transparent py-10 sm:py-14"
           >
             <div className="mx-auto w-full max-w-7xl px-4 sm:px-6 lg:px-8">
-            <div className="mb-7 flex flex-col gap-4 border-b border-border/80 pb-5 md:flex-row md:items-end md:justify-between">
+            <div className="mb-7 flex flex-col gap-4 border-b border-border/70 pb-5 md:flex-row md:items-end md:justify-between">
               <div id="faq-section-heading" className="min-w-0 flex-1">
                 <EditableText
                   as="h2"
@@ -3575,7 +3671,7 @@ export function PublicPage({
                 <label htmlFor="faq-search-input" className="sr-only">
                   {faqSearchPlaceholder}
                 </label>
-                <div className="flex items-center gap-2 rounded-full border border-border bg-card px-4 py-2.5 shadow-xs transition-all focus-within:border-brand focus-within:ring-2 focus-within:ring-brand/15">
+                <div className="glass-card flex items-center gap-2 rounded-full border px-4 py-2.5 transition-all focus-within:border-brand focus-within:ring-2 focus-within:ring-brand/15">
                   <Search className="h-4 w-4 shrink-0 text-gray-600 dark:text-gray-300" />
                   <input
                     id="faq-search-input"
@@ -3600,14 +3696,14 @@ export function PublicPage({
             </div>
 
             {visibleFaqs.length === 0 ? (
-              <div className="rounded-2xl border border-border bg-card p-6 text-center">
+              <div className="glass-card rounded-2xl border p-6 text-center">
                 <p className="text-sm font-normal text-gray-600 dark:text-gray-300">
                   {faqEmptyText}
                 </p>
                 <button
                   type="button"
                   onClick={() => setFaqSearchQuery('')}
-                  className="mt-3 inline-flex items-center gap-1.5 rounded-full border border-border bg-surface px-4 py-2 text-sm font-semibold text-ink transition-colors hover:border-brand hover:text-brand-text"
+                  className="glass-pill mt-3 inline-flex items-center gap-1.5 rounded-full border px-4 py-2 text-sm font-semibold text-ink transition-colors hover:border-brand hover:text-brand-text"
                 >
                   {faqClearSearchText}
                 </button>
@@ -3645,10 +3741,10 @@ export function PublicPage({
                     return (
                       <article
                         key={faq.id}
-                        className={`rounded-2xl border transition-all duration-200 ${
+                        className={`glass-card rounded-2xl border transition-all duration-200 ${
                           isOpen
-                            ? 'faq-item-active bg-card'
-                            : 'border-border bg-card hover:border-brand/45 hover:bg-[#FAF8F5] dark:hover:bg-[#1D212B]'
+                            ? 'faq-item-active'
+                            : 'hover:border-brand/45'
                         }`}
                       >
                         <h3 className="m-0">
@@ -3769,7 +3865,7 @@ export function PublicPage({
                 <button
                   type="button"
                   onClick={() => setShowAllFaqs((prev) => !prev)}
-                  className="inline-flex items-center gap-2 whitespace-nowrap rounded-full border border-border bg-card px-5 py-2.5 text-sm font-semibold text-ink shadow-xs transition-colors hover:border-brand hover:text-brand-text"
+                  className="glass-pill inline-flex items-center gap-2 whitespace-nowrap rounded-full border px-5 py-2.5 text-sm font-semibold text-ink shadow-xs transition-colors hover:border-brand hover:text-brand-text"
                 >
                   <span>{showAllFaqs ? faqShowLessLabel : faqShowMoreLabel}</span>
                   <ChevronDown
@@ -3796,7 +3892,7 @@ export function PublicPage({
                 fallback={
                   <section
                     id="unidades"
-                    className="min-h-[540px] border-t border-border bg-card py-16"
+                    className="min-h-[540px] border-t border-border/60 bg-transparent py-16"
                   />
                 }
               >
@@ -3805,6 +3901,13 @@ export function PublicPage({
                   mapsActive={data.maps_config?.active ?? true}
                   mapsApiKey={data.maps_config?.api_key || ''}
                   language={language}
+                  onTrackUnitsClick={(detail) => {
+                    if (isEditMode || activeHtmlEditMode) return;
+                    trackClickAnalyticsEvent({
+                      eventType: 'units_click',
+                      modelName: detail ? `Unidades (${detail})` : 'Unidades e Mapa',
+                    });
+                  }}
                   renderEyebrow={() => (
                     <EditableText
                       as="p"
@@ -3843,7 +3946,7 @@ export function PublicPage({
             ) : (
               <section
                 id="unidades"
-                className="w-full min-h-[540px] border-t border-border bg-card py-16"
+                className="w-full min-h-[540px] border-t border-border/60 bg-transparent py-16"
               >
                 <div className="mx-auto w-full max-w-7xl px-4 sm:px-6 lg:px-8">
                   <p className="text-xs font-bold uppercase tracking-widest text-brand-text">
@@ -3876,7 +3979,7 @@ export function PublicPage({
           .map((u) => `${u.city || u.name}: CNPJ ${u.cnpj.trim()}`)
           .join(' · ');
         return (
-          <footer className="w-full border-t border-border bg-surface text-ink-muted">
+          <footer className="w-full border-t border-border/70 bg-card/55 backdrop-blur-md text-ink-muted">
             <div className="mx-auto w-full max-w-7xl px-4 pt-12 pb-24 sm:px-6 sm:pb-20 lg:px-8">
               <div className="grid grid-cols-1 gap-8 md:grid-cols-3">
                 {/* Coluna 1: Logo + Redes + Tema escuro */}
@@ -4058,15 +4161,21 @@ export function PublicPage({
                         href={buildWhatsAppUrl(primaryWhatsAppNumber)}
                         target="_blank"
                         rel="noopener noreferrer"
-                        onClick={() =>
+                        onClick={() => {
                           trackAllPixelsLeadContact(
                             data.seo,
                             {
                               content_name: 'WhatsApp Rodapé',
                             },
                             data.tracking_config
-                          )
-                        }
+                          );
+                          if (!isEditMode && !activeHtmlEditMode) {
+                            trackClickAnalyticsEvent({
+                              eventType: 'top_whatsapp_click',
+                              modelName: 'WhatsApp Rodapé',
+                            });
+                          }
+                        }}
                         className="tabular-nums text-brand-text hover:underline"
                       >
                         {primaryWhatsAppNumber}
@@ -4202,15 +4311,15 @@ export function PublicPage({
         const isGray = custom.theme === 'gray';
         const customSectionHtml = vbConfig.htmlOverrides?.[`section_html_${block.id}`]?.trim();
         return (
-          <section className="w-full bg-surface py-6">
+          <section className="w-full bg-transparent py-6">
             <div className="mx-auto w-full max-w-7xl px-4 sm:px-6 lg:px-8">
               <div
               className={`overflow-hidden rounded-2xl border p-6 sm:p-8 ${
                 isRed
                   ? 'border-brand bg-brand text-on-brand'
                   : isGray
-                    ? 'border-border bg-surface-neutral text-ink'
-                    : 'border-border bg-card text-ink'
+                    ? 'glass-soft text-ink'
+                    : 'glass-card text-ink'
               }`}
             >
               <div className="flex flex-col items-start justify-between gap-6 md:flex-row md:items-center">
@@ -4344,12 +4453,18 @@ export function PublicPage({
       }}
     >
       <div
-        className={`min-h-screen transition-colors ${
+        className={`relative min-h-screen transition-colors ${
           isEditMode || activeHtmlEditMode
             ? 'bg-surface-neutral pt-[54px]'
             : 'bg-surface text-ink'
         }`}
       >
+        {/* Halos ambientais suaves Glass Board */}
+        <div className="pointer-events-none fixed inset-0 z-0 overflow-hidden" aria-hidden="true">
+          <div className="absolute -top-28 -left-24 h-80 w-80 rounded-full bg-brand/[0.045] blur-[110px]" />
+          <div className="absolute top-1/3 right-[-6rem] h-80 w-80 rounded-full bg-sky-400/[0.045] blur-[110px]" />
+          <div className="absolute bottom-[-6rem] left-1/3 h-72 w-72 rounded-full bg-amber-300/[0.035] blur-[110px]" />
+        </div>
         {/* Visual Editor Fixed Top Toolbar */}
         {isEditMode && (
           <Suspense fallback={null}>
@@ -4426,15 +4541,15 @@ export function PublicPage({
       <div
         className={
           isEditMode && viewport === 'mobile'
-            ? 'mx-auto my-6 max-w-[390px] overflow-x-hidden rounded-[28px] border-4 border-ink bg-surface text-ink shadow-2xl'
-            : 'min-h-screen bg-surface text-ink'
+            ? 'relative z-10 mx-auto my-6 max-w-[390px] overflow-x-hidden rounded-[28px] border-4 border-ink bg-surface text-ink shadow-2xl'
+            : 'relative z-10 min-h-screen bg-transparent text-ink'
         }
       >
         {/* 1. Cabeçalho fixo no topo com Glassmorphism */}
         <header
           className={`${
             isEditMode ? 'relative' : 'sticky top-0'
-          } z-50 w-full border-b border-border bg-card/85 backdrop-blur-md transition-shadow duration-200 ${
+          } glass-header z-50 w-full border-b transition-shadow duration-200 ${
             isScrolled && !isEditMode ? 'shadow-sm' : ''
           }`}
         >
@@ -4619,6 +4734,12 @@ export function PublicPage({
                     },
                     data.tracking_config
                   );
+                  if (!activeHtmlEditMode) {
+                    trackClickAnalyticsEvent({
+                      eventType: 'top_whatsapp_click',
+                      modelName: 'WhatsApp Header',
+                    });
+                  }
                 }}
                 className="inline-flex shrink-0 items-center gap-2 whitespace-nowrap rounded-full bg-gradient-to-r from-brand to-brand-hover px-3.5 py-2 text-xs font-bold text-on-brand shadow-sm transition-all hover:from-brand-hover hover:to-brand-hover sm:px-5 sm:py-2.5 sm:text-sm"
               >
@@ -4828,15 +4949,21 @@ export function PublicPage({
         isEditMode={isEditMode}
         ariaLabel={dict.floatingWhatsAppAria}
         titleText={dict.floatingWhatsAppTitle}
-        onTrackClick={() =>
+        onTrackClick={() => {
           trackAllPixelsLeadContact(
             data.seo,
             {
               content_name: 'Botão Flutuante WhatsApp',
             },
             data.tracking_config
-          )
-        }
+          );
+          if (!isEditMode && !activeHtmlEditMode) {
+            trackClickAnalyticsEvent({
+              eventType: 'top_whatsapp_click',
+              modelName: 'WhatsApp Flutuante',
+            });
+          }
+        }}
       />
 
       {/* Modal rápido de escolha de unidade para agendamento via WhatsApp */}

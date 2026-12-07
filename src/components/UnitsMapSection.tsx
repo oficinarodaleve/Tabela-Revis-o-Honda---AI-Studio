@@ -36,6 +36,7 @@ interface UnitsMapSectionProps {
   renderEyebrow?: () => React.ReactNode;
   renderTitle?: () => React.ReactNode;
   renderSubtitle?: () => React.ReactNode;
+  onTrackUnitsClick?: (detail?: string) => void;
 }
 
 interface RouteOverlayProps {
@@ -961,6 +962,7 @@ export function UnitsMapSection({
   renderEyebrow,
   renderTitle,
   renderSubtitle,
+  onTrackUnitsClick,
 }: UnitsMapSectionProps) {
   const dict = UI_TRANSLATIONS[language];
   const [selectedTab, setSelectedTab] = useState<string>(units[0]?.id || 'vitoria-da-conquista');
@@ -1051,6 +1053,7 @@ export function UnitsMapSection({
 
   const handleUseMyLocation = () => {
     setShouldLoadMaps(true);
+    onTrackUnitsClick?.('use_location');
     if (!navigator.geolocation) {
       setRouteError(dict.geoUnsupported);
       return;
@@ -1075,6 +1078,7 @@ export function UnitsMapSection({
   const handleTraceRoute = (e: React.FormEvent) => {
     e.preventDefault();
     setShouldLoadMaps(true);
+    onTrackUnitsClick?.(`trace_route:${activeUnit?.id || ''}`);
     if (!originInput.trim()) {
       setRouteError(dict.originRequiredError);
       return;
@@ -1132,13 +1136,13 @@ export function UnitsMapSection({
           {/* Route Card */}
           <form
             onSubmit={handleTraceRoute}
-            className="rounded-2xl border border-border bg-surface p-5"
+            className="glass-card rounded-2xl border p-5"
           >
             <div className="flex items-center justify-between gap-3">
               <h3 className="text-sm font-bold text-ink">
                 {dict.unitsRouteTitle(activeUnit?.city || activeUnit?.name || '')}
               </h3>
-              <div className="inline-flex rounded-lg border border-border bg-card p-0.5">
+              <div className="glass-pill inline-flex rounded-lg border p-0.5">
                 <button
                   type="button"
                   onClick={() => setTravelMode('moto')}
@@ -1242,7 +1246,7 @@ export function UnitsMapSection({
               return (
                 <div
                   key={unit.id}
-                  className="rounded-2xl border border-border bg-card p-5 transition-shadow hover:shadow-sm"
+                  className="glass-card rounded-2xl border p-5 transition-shadow hover:shadow-md"
                 >
                   <div className="flex items-start justify-between gap-2.5">
                     <h4 className="text-base font-bold text-ink">{unit.name}</h4>
@@ -1300,6 +1304,7 @@ export function UnitsMapSection({
                       href={buildDirectionsUrl(unit)}
                       target="_blank"
                       rel="noopener noreferrer"
+                      onClick={() => onTrackUnitsClick?.(`directions:${unit.id}`)}
                       className="inline-flex items-center gap-1.5 rounded-xl border border-brand/30 bg-brand-soft px-3 py-2 text-xs font-bold text-brand-text transition-colors hover:bg-brand hover:text-on-brand"
                     >
                       <Navigation className="h-3.5 w-3.5" />
@@ -1309,6 +1314,7 @@ export function UnitsMapSection({
                       href={resolveUnitMapsHref(unit)}
                       target="_blank"
                       rel="noopener noreferrer"
+                      onClick={() => onTrackUnitsClick?.(`open_maps:${unit.id}`)}
                       className="inline-flex items-center gap-1.5 rounded-xl bg-ink px-3 py-2 text-xs font-semibold text-on-ink transition-opacity hover:opacity-90"
                     >
                       <ExternalLink className="h-3.5 w-3.5" />
@@ -1334,11 +1340,11 @@ export function UnitsMapSection({
         </div>
 
         {/* Right Column: Interactive Google Map */}
-        <div className="relative flex min-h-[420px] flex-col overflow-hidden rounded-2xl border border-border bg-surface-neutral lg:col-span-7">
+        <div className="glass-card relative flex min-h-[420px] flex-col overflow-hidden rounded-2xl border lg:col-span-7">
           {mapMode === 'ready' ? (
             <>
               {/* Map/Satellite switcher */}
-              <div className="absolute left-3 top-3 z-10 inline-flex rounded-xl border border-border bg-card/95 p-1 shadow-sm backdrop-blur">
+              <div className="glass-card absolute left-3 top-3 z-10 inline-flex rounded-xl border p-1 shadow-sm">
                 <button
                   type="button"
                   onClick={() => setMapTypeId('roadmap')}
@@ -1433,6 +1439,7 @@ export function UnitsMapSection({
                 href={resolveUnitMapsHref(activeUnit)}
                 target="_blank"
                 rel="noopener noreferrer"
+                onClick={() => onTrackUnitsClick?.(`open_maps:${activeUnit.id}`)}
                 className="mt-4 inline-flex items-center gap-2 rounded-xl border border-border bg-card px-4 py-2 text-xs font-semibold text-ink transition-colors hover:bg-surface"
               >
                 <ExternalLink className="h-3.5 w-3.5" />
@@ -1459,6 +1466,7 @@ export function UnitsMapSection({
                   href={buildDirectionsUrl(activeUnit)}
                   target="_blank"
                   rel="noopener noreferrer"
+                  onClick={() => onTrackUnitsClick?.(`directions:${activeUnit.id}`)}
                   className="inline-flex items-center gap-2 rounded-xl border border-border bg-card px-4 py-2.5 text-sm font-semibold text-ink transition-colors hover:bg-surface"
                 >
                   <Navigation className="h-4 w-4 text-brand-text" />
@@ -1468,6 +1476,7 @@ export function UnitsMapSection({
                   href={resolveUnitMapsHref(activeUnit)}
                   target="_blank"
                   rel="noopener noreferrer"
+                  onClick={() => onTrackUnitsClick?.(`open_maps:${activeUnit.id}`)}
                   className="inline-flex items-center gap-2 rounded-xl border border-border bg-card px-4 py-2.5 text-sm font-semibold text-ink transition-colors hover:bg-surface"
                 >
                   <ExternalLink className="h-4 w-4" />
@@ -1487,6 +1496,7 @@ export function UnitsMapSection({
                   href={buildDirectionsUrl(activeUnit)}
                   target="_blank"
                   rel="noopener noreferrer"
+                  onClick={() => onTrackUnitsClick?.(`directions:${activeUnit.id}`)}
                   className="inline-flex items-center gap-2 rounded-xl bg-brand px-5 py-2.5 text-sm font-semibold text-on-brand transition-colors hover:bg-brand-hover"
                 >
                   <Navigation className="h-4 w-4" />
@@ -1496,6 +1506,7 @@ export function UnitsMapSection({
                   href={resolveUnitMapsHref(activeUnit)}
                   target="_blank"
                   rel="noopener noreferrer"
+                  onClick={() => onTrackUnitsClick?.(`open_maps:${activeUnit.id}`)}
                   className="inline-flex items-center gap-2 rounded-xl border border-border bg-card px-4 py-2.5 text-sm font-semibold text-ink transition-colors hover:bg-surface"
                 >
                   <ExternalLink className="h-4 w-4" />
@@ -1513,7 +1524,7 @@ export function UnitsMapSection({
     <section
       id="unidades"
       ref={sectionRef}
-      className="w-full border-t border-border bg-card py-16"
+      className="w-full border-t border-border/60 bg-transparent py-16"
     >
       <div className="mx-auto w-full max-w-7xl px-4 sm:px-6 lg:px-8">
         <div className="flex flex-col gap-4 md:flex-row md:items-end md:justify-between">
@@ -1541,7 +1552,7 @@ export function UnitsMapSection({
             )}
           </div>
 
-          <div className="inline-flex flex-wrap items-center gap-1.5 rounded-xl bg-surface p-1">
+          <div className="glass-soft inline-flex flex-wrap items-center gap-1.5 rounded-xl border p-1">
             {safeUnits.map((u) => {
               const shortCity = u.city || u.name;
               const active = selectedTab === u.id;

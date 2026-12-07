@@ -1683,3 +1683,379 @@ test('29) normalizePublicBootstrapData preserva descricao_recomendacao em parts'
   );
 });
 
+test('30) Galeria 360°: sanitização de URLs, deduplicação em ordem, ordenação natural de arquivos e bootstrap', async () => {
+  const {
+    isValidModel360Input,
+    parseModel360Images,
+    sanitizeModel360Url,
+    serializeModel360Images,
+    sortFilesNaturallyByName,
+  } = await import('../src/utils/model360.ts');
+  const { normalizePublicBootstrapData } = await import('../src/utils/bootstrapNormalize.ts');
+
+  assert.equal(sanitizeModel360Url('uploads/pop-110i-360/01.png'), '/uploads/pop-110i-360/01.png');
+  assert.equal(sanitizeModel360Url('/uploads/pop-110i-360/02.png'), '/uploads/pop-110i-360/02.png');
+  assert.equal(sanitizeModel360Url('https://cdn.exemplo.com/03.png'), 'https://cdn.exemplo.com/03.png');
+  assert.equal(sanitizeModel360Url('javascript:alert(1)'), '');
+  assert.equal(sanitizeModel360Url('data:text/html,<script>alert(1)</script>'), '');
+  assert.equal(sanitizeModel360Url('//evil.example/01.png'), '');
+
+  assert.equal(isValidModel360Input(''), true);
+  assert.equal(isValidModel360Input('/uploads/01.png\nhttps://cdn.exemplo.com/02.png'), true);
+  assert.equal(isValidModel360Input('/uploads/01.png\njavascript:alert(1)'), false);
+
+  const parsed = parseModel360Images(
+    'uploads/01.png\n/uploads/02.png\n/uploads/01.png\njavascript:alert(1)\nhttps://cdn.exemplo.com/03.png'
+  );
+  assert.deepEqual(parsed, [
+    '/uploads/01.png',
+    '/uploads/02.png',
+    'https://cdn.exemplo.com/03.png',
+  ]);
+
+  assert.deepEqual(
+    parseModel360Images(serializeModel360Images(['/uploads/a.png', '/uploads/b.png'])),
+    ['/uploads/a.png', '/uploads/b.png']
+  );
+
+  // Ordenação numérica natural: 1.png, 2.png, 10.png, 24.png
+  const fakeFiles = [
+    { name: '10.png' },
+    { name: '2.png' },
+    { name: '24.png' },
+    { name: '01.png' },
+  ] as File[];
+  assert.deepEqual(
+    sortFilesNaturallyByName(fakeFiles).map((f) => f.name),
+    ['01.png', '2.png', '10.png', '24.png']
+  );
+
+  const normalized = normalizePublicBootstrapData({
+    models: [
+      {
+        id: 1,
+        name: 'POP 110i',
+        segment_slug: 'cub_scooter',
+        image_url: '/uploads/pop.png',
+        imagens_360: ['/uploads/01.png', '/uploads/02.png', 'javascript:alert(1)'],
+        hidden: false,
+        sort_order: 1,
+      },
+    ],
+  });
+  assert.deepEqual(normalized.models[0].imagens_360, ['/uploads/01.png', '/uploads/02.png']);
+});
+
+test('31) Cliques & Origem: classificação de canais, extração de referrer e sanitização de payload', async () => {
+  const {
+    classifyTrafficChannel,
+    extractReferrerHost,
+    sanitizeIncomingAnalyticsPayload,
+  } = await import('../src/utils/clickAnalytics.ts');
+
+  assert.equal(
+    classifyTrafficChannel({ utmSource: 'instagram', utmMedium: 'cpc' }),
+    'Instagram / Facebook Ads'
+  );
+  assert.equal(
+    classifyTrafficChannel({ referrerHost: 'l.instagram.com', hasFbclid: true }),
+    'Instagram / Facebook Ads'
+  );
+  assert.equal(
+    classifyTrafficChannel({ referrerHost: 'instagram.com' }),
+    'Instagram / Facebook'
+  );
+  assert.equal(
+    classifyTrafficChannel({ utmSource: 'google', utmMedium: 'cpc', hasGclid: true }),
+    'Google Ads'
+  );
+  assert.equal(
+    classifyTrafficChannel({ referrerHost: 'google.com.br' }),
+    'Google'
+  );
+  assert.equal(
+    classifyTrafficChannel({ referrerHost: 'wa.me' }),
+    'WhatsApp'
+  );
+  assert.equal(
+    classifyTrafficChannel({}),
+    'Acesso Direto'
+  );
+  assert.equal(
+    classifyTrafficChannel({ referrerHost: 'moto.blog.br' }),
+    'Domínio Externo (moto.blog.br)'
+  );
+
+  assert.equal(
+    extractReferrerHost('https://www.instagram.com/rodalevehonda/', 'oficinarodaleve.ai.studio'),
+    'instagram.com'
+  );
+  assert.equal(
+    extractReferrerHost('https://oficinarodaleve.ai.studio/gestor', 'oficinarodaleve.ai.studio'),
+    ''
+  );
+
+  assert.equal(sanitizeIncomingAnalyticsPayload({ eventType: 'invalid_event' }), null);
+
+  const valid = sanitizeIncomingAnalyticsPayload({
+    sessionId: 'sess_123456',
+    eventType: 'whatsapp_click',
+    modelId: 7,
+    modelName: 'Honda POP 110i\n\r',
+    revisionNumber: 2,
+    channel: 'Instagram / Facebook Ads',
+    utmSource: 'ig',
+    utmMedium: 'paid_social',
+    utmCampaign: 'campanha_pop_110i',
+    utmContent: 'criativo_01',
+    referrerHost: 'l.instagram.com',
+    pagePath: '/',
+  });
+
+  assert.ok(valid);
+  assert.equal(valid.eventType, 'whatsapp_click');
+  assert.equal(valid.modelId, 7);
+  assert.equal(valid.modelName, 'Honda POP 110i');
+  assert.equal(valid.revisionNumber, 2);
+  assert.equal(valid.channel, 'Instagram / Facebook Ads');
+  assert.equal(valid.utmCampaign, 'campanha_pop_110i');
+});
+
+test('32) Cliques & Origem: agregação por modelo/canal/campanha, filtros e CSV seguro contra fórmulas', async () => {
+  const {
+    aggregateAnalyticsDashboard,
+    buildAnalyticsCsv,
+    neutralizeCsvCell,
+  } = await import('../src/utils/clickAnalytics.ts');
+
+  const events = [
+    {
+      id: 1,
+      sessionId: 's1',
+      eventType: 'model_view' as const,
+      modelId: 10,
+      modelName: 'Honda CG 160 Titan',
+      revisionNumber: 1,
+      channel: 'Instagram / Facebook Ads',
+      utmSource: 'ig',
+      utmMedium: 'cpc',
+      utmCampaign: 'camp_cg_titan',
+      utmContent: 'video1',
+      referrerHost: 'instagram.com',
+      pagePath: '/',
+      createdAt: '2026-12-07T12:00:00Z',
+    },
+    {
+      id: 2,
+      sessionId: 's1',
+      eventType: 'whatsapp_click' as const,
+      modelId: 10,
+      modelName: 'Honda CG 160 Titan',
+      revisionNumber: 1,
+      channel: 'Instagram / Facebook Ads',
+      utmSource: 'ig',
+      utmMedium: 'cpc',
+      utmCampaign: 'camp_cg_titan',
+      utmContent: 'video1',
+      referrerHost: 'instagram.com',
+      pagePath: '/',
+      createdAt: '2026-12-07T12:02:00Z',
+    },
+    {
+      id: 3,
+      sessionId: 's2',
+      eventType: 'model_view' as const,
+      modelId: 20,
+      modelName: 'Honda POP 110i',
+      revisionNumber: 1,
+      channel: 'Google Ads',
+      utmSource: 'google',
+      utmMedium: 'cpc',
+      utmCampaign: 'camp_pop',
+      utmContent: '',
+      referrerHost: 'google.com',
+      pagePath: '/',
+      createdAt: '2026-12-07T13:00:00Z',
+    },
+    {
+      id: 4,
+      sessionId: 's3',
+      eventType: 'units_click' as const,
+      modelId: null,
+      modelName: 'Unidades (directions:vitoria-da-conquista)',
+      revisionNumber: null,
+      channel: 'Acesso Direto',
+      utmSource: '',
+      utmMedium: '',
+      utmCampaign: '',
+      utmContent: '',
+      referrerHost: '',
+      pagePath: '/',
+      createdAt: '2026-12-07T14:00:00Z',
+    },
+  ];
+
+  const dashboard = aggregateAnalyticsDashboard(events, { period: '7d' });
+  assert.equal(dashboard.kpis.totalClicks, 4);
+  assert.equal(dashboard.kpis.modelClicks, 2);
+  assert.equal(dashboard.kpis.whatsappClicks, 1);
+  assert.equal(dashboard.kpis.unitsClicks, 1);
+
+  assert.equal(dashboard.modelRanking.length, 2);
+  assert.equal(dashboard.modelRanking[0].modelName, 'Honda CG 160 Titan');
+  assert.equal(dashboard.modelRanking[0].modelViews, 1);
+  assert.equal(dashboard.modelRanking[0].whatsappClicks, 1);
+  assert.equal(dashboard.modelRanking[0].conversionRate, 100);
+  assert.equal(dashboard.modelRanking[0].origins[0].channel, 'Instagram / Facebook Ads');
+  assert.equal(dashboard.modelRanking[0].origins[0].percentage, 100);
+  assert.equal(dashboard.modelRanking[0].topCampaigns[0].campaign, 'camp_cg_titan');
+
+  const filteredByChannel = aggregateAnalyticsDashboard(events, {
+    period: '7d',
+    channelFilter: 'Google Ads',
+  });
+  assert.equal(filteredByChannel.kpis.totalClicks, 1);
+  assert.equal(filteredByChannel.modelRanking[0].modelName, 'Honda POP 110i');
+
+  assert.equal(neutralizeCsvCell('=CMD()'), `"'=CMD()"`);
+  assert.equal(neutralizeCsvCell('+123'), `"'+123"`);
+  assert.equal(neutralizeCsvCell('-123'), `"'-123"`);
+  assert.equal(neutralizeCsvCell('@SUM'), `"'@SUM"`);
+
+  const csv = buildAnalyticsCsv(dashboard.recentEvents);
+  assert.match(csv, /Canal de Origem/);
+  assert.match(csv, /Honda CG 160 Titan/);
+  assert.match(csv, /Instagram \/ Facebook Ads/);
+});
+
+test('33) Schema.org @graph multi-unidades, openingHoursSpecification, Service/OfferCatalog e FAQPage', async () => {
+  const { INITIAL_SEO_SETTINGS } = await import('../src/server/seedData.ts');
+  const { buildJsonLdGraph, parseOpeningHoursSpecification } = await import(
+    '../src/utils/seoSchema.ts'
+  );
+
+  const specs = parseOpeningHoursSpecification('Mo-Fr 07:30-18:00, Sa 07:30-12:00');
+  assert.equal(specs.length, 2);
+  assert.deepEqual(specs[0].dayOfWeek, ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday']);
+  assert.equal(specs[0].opens, '07:30');
+  assert.equal(specs[0].closes, '18:00');
+  assert.deepEqual(specs[1].dayOfWeek, ['Saturday']);
+
+  const seoFixture = {
+    ...INITIAL_SEO_SETTINGS,
+    canonical_url: 'https://oficinarodaleve.ai.studio',
+    units: [
+      {
+        ...INITIAL_SEO_SETTINGS.units[0],
+        gmb_url: '',
+        lat: -14.8655,
+        lng: -40.8385,
+        hours: 'Mo-Fr 07:30-18:00, Sa 07:30-12:00',
+      },
+      {
+        ...INITIAL_SEO_SETTINGS.units[1],
+        gmb_url: 'https://maps.google.com/?q=Guanambi',
+        lat: -14.2156,
+        lng: -42.7758,
+      },
+    ],
+  };
+
+  const faqs = [
+    { id: 1, question: 'Qual a garantia da revisão?', answer: 'Garantia Honda de peças genuínas.', sort_order: 1 },
+    { id: 2, question: '   ', answer: 'Ignorada por estar vazia', sort_order: 2 },
+  ];
+
+  const models = [
+    {
+      id: 1,
+      name: 'POP 110i',
+      segment_slug: 'cub_scooter',
+      image_url: '/pop.png',
+      hidden: false,
+      sort_order: 1,
+    },
+    {
+      id: 2,
+      name: 'Modelo Oculto',
+      segment_slug: 'street',
+      image_url: '/hidden.png',
+      hidden: true,
+      sort_order: 2,
+    },
+  ];
+
+  const graphDoc = buildJsonLdGraph(seoFixture, faqs, models) as {
+    '@context': string;
+    '@graph': Array<Record<string, unknown>>;
+  };
+
+  assert.equal(graphDoc['@context'], 'https://schema.org');
+  assert.ok(Array.isArray(graphDoc['@graph']));
+
+  const dealers = graphDoc['@graph'].filter((n) => n['@type'] === 'MotorcycleDealer');
+  assert.equal(dealers.length, 2);
+  assert.match(String(dealers[0].hasMap), /-14\.8655,-40\.8385/);
+  assert.equal(dealers[1].hasMap, 'https://maps.google.com/?q=Guanambi');
+  assert.ok(Array.isArray(dealers[0].openingHoursSpecification));
+  assert.equal((dealers[0].geo as Record<string, unknown>).latitude, -14.8655);
+
+  const serviceNode = graphDoc['@graph'].find((n) => n['@type'] === 'Service') as Record<
+    string,
+    unknown
+  >;
+  assert.ok(serviceNode);
+  const offerCatalog = serviceNode.hasOfferCatalog as {
+    '@type': string;
+    itemListElement: Array<{ itemOffered: { name: string } }>;
+  };
+  assert.equal(offerCatalog['@type'], 'OfferCatalog');
+  assert.equal(offerCatalog.itemListElement.length, 1);
+  assert.equal(offerCatalog.itemListElement[0].itemOffered.name, 'Revisão Honda POP 110i');
+
+  const faqNode = graphDoc['@graph'].find((n) => n['@type'] === 'FAQPage') as {
+    mainEntity: Array<{ name: string }>;
+  };
+  assert.ok(faqNode);
+  assert.equal(faqNode.mainEntity.length, 1);
+  assert.equal(faqNode.mainEntity[0].name, 'Qual a garantia da revisão?');
+});
+
+test('34) Helpers SEO: alerta Base64 em og:image, sugestão otimizada e sincronização sitemap/robots', async () => {
+  const { INITIAL_SEO_SETTINGS } = await import('../src/server/seedData.ts');
+  const {
+    buildOptimizedSeoSuggestion,
+    buildSyncedRobotsTxt,
+    buildSyncedSitemapXml,
+    isBase64DataImage,
+  } = await import('../src/utils/seoSchema.ts');
+
+  assert.equal(isBase64DataImage('data:image/png;base64,iVBORw0KGgo='), true);
+  assert.equal(isBase64DataImage('https://oficinarodaleve.ai.studio/og.webp'), false);
+
+  const suggestion = buildOptimizedSeoSuggestion(INITIAL_SEO_SETTINGS);
+  assert.ok(suggestion.meta_title.length >= 50 && suggestion.meta_title.length <= 60);
+  assert.ok(
+    suggestion.meta_description.length >= 135 && suggestion.meta_description.length <= 155
+  );
+  assert.match(suggestion.meta_description, /Vitória da Conquista/);
+  assert.match(suggestion.meta_description, /Guanambi/);
+
+  const robots = buildSyncedRobotsTxt(
+    'https://oficinarodaleve.ai.studio',
+    'User-agent: *\nAllow: /\nSitemap: https://revisoes.rodaleve.com.br/sitemap.xml'
+  );
+  assert.match(robots, /Sitemap: https:\/\/oficinarodaleve\.ai\.studio\/sitemap\.xml/);
+  assert.doesNotMatch(robots, /revisoes\.rodaleve\.com\.br/);
+
+  const sitemap = buildSyncedSitemapXml(
+    'https://oficinarodaleve.ai.studio',
+    '<?xml version="1.0"?><urlset><url><loc>https://revisoes.rodaleve.com.br/</loc></url></urlset>'
+  );
+  assert.match(sitemap, /<loc>https:\/\/oficinarodaleve\.ai\.studio\/<\/loc>/);
+  assert.doesNotMatch(sitemap, /revisoes\.rodaleve\.com\.br/);
+});
+
+
+
+

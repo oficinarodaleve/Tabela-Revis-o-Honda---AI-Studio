@@ -1060,6 +1060,7 @@ export interface UpcomingModelTemplate {
   segment_slug: string;
   image_url: string;
   modelo_3d_url?: string;
+  imagens_360?: string[];
   oil_liters: number;
   oil_sale_mode: 'FRACIONADO' | 'LITRO';
   tmo_by_revision: number[];
@@ -1344,7 +1345,7 @@ export const INITIAL_SEO_SETTINGS = {
   meta_description: 'Consulte peças genuínas e valores estimados por modelo de cada revisão programada Honda na concessionária autorizada Rodaleve.',
   meta_keywords: 'revisão honda, tabela de revisão honda, rodaleve honda, vitória da conquista, guanambi, manutenção moto honda',
   author_brand: 'Rodaleve Honda',
-  canonical_url: 'https://revisoes.rodaleve.com.br',
+  canonical_url: 'https://oficinarodaleve.ai.studio',
   og_same_title: true,
   og_title: 'Rodaleve Honda – Tabela de Manutenção e Revisões',
   og_same_description: true,
@@ -1358,8 +1359,8 @@ export const INITIAL_SEO_SETTINGS = {
   youtube_url: 'https://youtube.com/@rodalevehonda',
   facebook_url: 'https://www.facebook.com/concessionariarodaleve/',
   robots_policy: 'index, follow' as const,
-  robots_txt: `User-agent: *\nAllow: /\nDisallow: /gestor\n\nSitemap: https://revisoes.rodaleve.com.br/sitemap.xml`,
-  sitemap_xml: `<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n  <url>\n    <loc>https://revisoes.rodaleve.com.br/</loc>\n    <changefreq>weekly</changefreq>\n    <priority>1.0</priority>\n  </url>\n</urlset>`,
+  robots_txt: `User-agent: *\nAllow: /\nDisallow: /gestor\n\nSitemap: https://oficinarodaleve.ai.studio/sitemap.xml`,
+  sitemap_xml: `<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n  <url>\n    <loc>https://oficinarodaleve.ai.studio/</loc>\n    <changefreq>weekly</changefreq>\n    <priority>1.0</priority>\n  </url>\n</urlset>`,
   head_scripts: '',
   body_scripts: '',
   meta_pixel: {
