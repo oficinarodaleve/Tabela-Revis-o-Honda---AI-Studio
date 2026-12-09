@@ -1,9 +1,9 @@
 import React, { Suspense, lazy, useCallback, useEffect, useRef, useState } from 'react';
-import { PublicBootstrapData } from './types';
+import { PublicBootstrapData, PublicPanelSeoConfig } from './types';
 import { adminFetch, clearAdminToken, getAdminToken } from './utils/adminAuth';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { PublicPage } from './components/PublicPage';
-import { SeoHeadSync } from './components/SeoHeadSync';
+import { PanelSeoHeadSync, SeoHeadSync } from './components/SeoHeadSync';
 import { fetchWithRetry, normalizePublicBootstrapData } from './utils/bootstrapNormalize';
 import {
   LANGUAGE_META,
@@ -166,6 +166,7 @@ export default function App() {
   const [panelUnlocked, setPanelUnlocked] = useState<boolean>(
     () => Boolean(getPanelToken()) || hasPanelUnlockedHint()
   );
+  const [panelModulesStatus, setPanelModulesStatus] = useState<PublicPanelSeoConfig | null>(null);
   const [isEditMode, setIsEditMode] = useState<boolean>(() => {
     if (typeof window === 'undefined') return false;
     return window.location.search.includes('visual_editor=1');
@@ -343,6 +344,9 @@ export default function App() {
       .then((status) => {
         if (!active) return;
         setPanelUnlocked(status.unlocked);
+        if (status.panelModules) {
+          setPanelModulesStatus(status.panelModules);
+        }
       })
       .catch(() => {
         // Mantém estado atual em caso de falha temporária de conexão
@@ -496,6 +500,10 @@ export default function App() {
     });
   }, []);
 
+  const panelModules = panelModulesStatus || publicData?.panel_modules || null;
+  const effectiveLockEnabled = panelModules?.lock_enabled !== false;
+  const isPanelUnlockedEffective = !effectiveLockEnabled || panelUnlocked;
+
   return (
     <>
       {!isBox && !isRelatorio && !isGestor && (
@@ -503,6 +511,16 @@ export default function App() {
           seo={publicData?.seo ?? null}
           faqs={publicData?.faqs ?? []}
           models={publicData?.models ?? []}
+        />
+      )}
+
+      {(isBox || isRelatorio) && (
+        <PanelSeoHeadSync
+          pageSeo={
+            isBox ? panelModules?.box_seo ?? null : panelModules?.relatorio_seo ?? null
+          }
+          seo={publicData?.seo ?? null}
+          routePath={normalizedRoute}
         />
       )}
 
@@ -525,7 +543,7 @@ export default function App() {
 
       {isRelatorio ? (
         <ErrorBoundary
-          screenName="Oficina — Relatório | Rodaleve"
+          screenName={panelModules?.relatorio_seo?.meta_title || 'Oficina — Relatório | Rodaleve'}
           onReset={() => {
             setError(null);
           }}
@@ -537,18 +555,20 @@ export default function App() {
               </div>
             }
           >
-            {panelUnlocked ? (
+            {isPanelUnlockedEffective ? (
               <RelatorioPage
                 logoUrl={panelLogoUrl}
                 isAdminLoggedIn={isAdminLoggedIn}
+                seoConfig={panelModules?.relatorio_seo}
                 onNavigate={navigate}
                 onPanelAuthExpired={handlePanelAuthExpired}
-                onLogoutPanel={handlePanelLogout}
+                onLogoutPanel={effectiveLockEnabled ? handlePanelLogout : undefined}
               />
             ) : (
               <PanelLockScreen
-                title="Painel de Relatório"
+                title={panelModules?.relatorio_title || 'Painel de Relatório'}
                 logoUrl={panelLogoUrl}
+                seoConfig={panelModules?.relatorio_seo}
                 onUnlocked={handlePanelUnlocked}
               />
             )}
@@ -556,7 +576,7 @@ export default function App() {
         </ErrorBoundary>
       ) : isBox ? (
         <ErrorBoundary
-          screenName="BOX | Rodaleve"
+          screenName={panelModules?.box_seo?.meta_title || 'BOX | Rodaleve'}
           onReset={() => {
             setError(null);
           }}
@@ -568,17 +588,19 @@ export default function App() {
               </div>
             }
           >
-            {panelUnlocked ? (
+            {isPanelUnlockedEffective ? (
               <BoxPage
                 logoUrl={panelLogoUrl}
+                seoConfig={panelModules?.box_seo}
                 onNavigate={navigate}
                 onPanelAuthExpired={handlePanelAuthExpired}
-                onLogoutPanel={handlePanelLogout}
+                onLogoutPanel={effectiveLockEnabled ? handlePanelLogout : undefined}
               />
             ) : (
               <PanelLockScreen
-                title="Painel BOX"
+                title={panelModules?.box_title || 'Painel BOX'}
                 logoUrl={panelLogoUrl}
+                seoConfig={panelModules?.box_seo}
                 onUnlocked={handlePanelUnlocked}
               />
             )}

@@ -172,6 +172,18 @@ export interface TikTokPixelConfig {
   custom_code?: string;
 }
 
+export type DomainType = 'root' | 'subdomain';
+export type DomainDnsStatus = 'connected' | 'propagating' | 'not_configured';
+
+export interface DomainConfig {
+  custom_domain: string;
+  domain_type: DomainType;
+  enabled: boolean;
+  last_checked_at?: string;
+  last_status?: DomainDnsStatus;
+  last_status_detail?: string;
+}
+
 export interface SeoSettings {
   favicon_url: string;
   logo_url: string;
@@ -185,6 +197,7 @@ export interface SeoSettings {
   meta_keywords: string;
   author_brand: string;
   canonical_url: string;
+  domain_config?: DomainConfig;
   og_same_title: boolean;
   og_title: string;
   og_same_description: boolean;
@@ -395,6 +408,94 @@ export interface CalculatorContextForWhatsApp {
   hasCatalogEstimate: boolean;
 }
 
+export type PanelHttpMethod = 'POST' | 'GET';
+
+export type PanelRobotsPolicy =
+  | 'index, follow'
+  | 'noindex, follow'
+  | 'index, nofollow'
+  | 'noindex, nofollow';
+
+export interface PanelPageSeoConfig {
+  meta_title: string;
+  meta_description: string;
+  meta_keywords: string;
+  robots_policy: PanelRobotsPolicy;
+  og_title: string;
+  og_description: string;
+  og_image: string;
+  canonical_url: string;
+}
+
+export interface PanelAccessConfig {
+  lock_enabled: boolean;
+  box_title: string;
+  relatorio_title: string;
+  password_configured: boolean;
+  has_db_password: boolean;
+  env_password_override: boolean;
+  password_updated_at: string;
+}
+
+export interface BoxModuleConfig {
+  enabled: boolean;
+  base_url: string;
+  schema: string;
+  company_id: string;
+  grid_url: string;
+  grid_method: PanelHttpMethod;
+  grid_headers_json: string;
+  grid_body_json: string;
+  os_detail_url: string;
+  os_detail_method: PanelHttpMethod;
+  os_detail_body_json: string;
+  apontamentos_url: string;
+  apontamentos_method: PanelHttpMethod;
+  consultores_url: string;
+  consultores_method: PanelHttpMethod;
+  consultores_body_json: string;
+  timeout_ms: number;
+}
+
+export interface RelatorioModuleConfig {
+  enabled: boolean;
+  api_url: string;
+  method: PanelHttpMethod;
+  headers_json: string;
+  body_json: string;
+  timeout_ms: number;
+}
+
+export interface PanelCredentialsMeta {
+  has_token: boolean;
+  token_masked: string;
+  has_cookie: boolean;
+  cookie_masked: string;
+  has_username: boolean;
+  username_masked: string;
+  has_password: boolean;
+  login_url: string;
+  token_source: 'gestor' | 'env' | 'none';
+  cookie_source: 'gestor' | 'env' | 'none';
+}
+
+export interface PanelModulesAdminConfig {
+  access: PanelAccessConfig;
+  box: BoxModuleConfig;
+  relatorio: RelatorioModuleConfig;
+  box_seo: PanelPageSeoConfig;
+  relatorio_seo: PanelPageSeoConfig;
+  credentials: PanelCredentialsMeta;
+}
+
+export interface PublicPanelSeoConfig {
+  lock_enabled: boolean;
+  box_title: string;
+  relatorio_title: string;
+  box_seo: PanelPageSeoConfig;
+  relatorio_seo: PanelPageSeoConfig;
+}
+
 export interface PublicBootstrapData {
   models: MotoModel[];
   segments: Segment[];
@@ -413,6 +514,7 @@ export interface PublicBootstrapData {
   tracking_config?: PublicTrackingConfig;
   visual_builder?: VisualBuilderConfig | null;
   calculator_settings?: CalculatorSettings | null;
+  panel_modules?: PublicPanelSeoConfig | null;
 }
 
 export interface AdminUser {

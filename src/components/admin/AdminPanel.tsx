@@ -13,8 +13,10 @@ import {
   Globe,
   HelpCircle,
   Layers,
+  Link2,
   LogOut,
   Menu,
+  Monitor,
   Paintbrush,
   PanelLeftClose,
   PanelLeftOpen,
@@ -34,6 +36,7 @@ import {
   FaqItem,
   IntegrationsData,
   MotoModel,
+  PanelModulesAdminConfig,
   Part,
   PriceSyncLogResult,
   RevisionPart,
@@ -69,9 +72,11 @@ import {
 import { normalizeCalculatorSettings } from '../../utils/revisionCalculator';
 import { ErrorBoundary } from '../ErrorBoundary';
 import { AdminLogin } from './AdminLogin';
+import { TabBoxRelatorio } from './TabBoxRelatorio';
 import { TabCalculator } from './TabCalculator';
 import { TabCategoriesTabs } from './TabCategoriesTabs';
 import { TabClicksOrigin } from './TabClicksOrigin';
+import { TabDomain } from './TabDomain';
 import { TabFaqs } from './TabFaqs';
 import { TabHtmlEditor } from './TabHtmlEditor';
 import { TabIntegrations } from './TabIntegrations';
@@ -90,7 +95,9 @@ type GestorTab =
   | 'faqs'
   | 'categorias'
   | 'seo'
+  | 'dominio'
   | 'integracoes'
+  | 'box_relatorio'
   | 'editor_html'
   | 'cliques_origem';
 
@@ -108,6 +115,7 @@ interface AdminBootstrap {
   last_price_sync_log?: PriceSyncLogResult | null;
   integrations: IntegrationsData;
   calculator_settings: CalculatorSettings;
+  panel_modules?: PanelModulesAdminConfig | null;
 }
 
 interface AdminPanelProps {
@@ -131,7 +139,9 @@ const TABS: Array<{ id: GestorTab; label: string; icon: React.ComponentType<{ cl
   { id: 'faqs', label: 'Perguntas frequentes', icon: HelpCircle },
   { id: 'categorias', label: 'Categorias e abas', icon: Layers },
   { id: 'seo', label: 'SEO & identidade', icon: Globe },
+  { id: 'dominio', label: 'Domínio', icon: Link2 },
   { id: 'integracoes', label: 'Integrações & API', icon: Plug },
+  { id: 'box_relatorio', label: 'BOX & Relatório', icon: Monitor },
   { id: 'editor_html', label: 'Editor HTML', icon: Code2 },
   { id: 'cliques_origem', label: 'Cliques & Origem', icon: BarChart3 },
 ];
@@ -245,6 +255,8 @@ export function AdminPanel({
   const [activeTab, setActiveTab] = useState<GestorTab>(() => {
     if (typeof window !== 'undefined') {
       const tabParam = new URLSearchParams(window.location.search).get('tab');
+      if (tabParam === 'dominio') return 'dominio';
+      if (tabParam === 'box_relatorio') return 'box_relatorio';
       if (tabParam === 'editor_html') return 'editor_html';
       if (tabParam === 'cliques_origem') return 'cliques_origem';
     }
@@ -330,6 +342,8 @@ export function AdminPanel({
             : null,
         integrations: normalizeIntegrationsData(raw?.integrations),
         calculator_settings: normalizeCalculatorSettings(raw?.calculator_settings),
+        panel_modules:
+          raw?.panel_modules && typeof raw.panel_modules === 'object' ? raw.panel_modules : null,
       };
       setAdminData(normalized);
     } catch (err) {
@@ -734,7 +748,7 @@ export function AdminPanel({
     );
   }
 
-  const isWideTab = activeTab === 'editor_html';
+  const isWideTab = activeTab === 'editor_html' || activeTab === 'box_relatorio';
   const activeTabMeta = TABS.find((t) => t.id === activeTab) || TABS[0];
 
   return (
@@ -1243,10 +1257,37 @@ export function AdminPanel({
                   onAutoSaveError={handleAutoSaveError}
                 />
               )}
+              {activeTab === 'dominio' && (
+                <TabDomain
+                  seo={adminData.seo}
+                  onSaved={handleSavedAndRefresh}
+                  onToast={showToast}
+                  onExportZip={handleExportZip}
+                  exportingZip={exportingZip}
+                  autoSaveEnabled={autoSaveEnabled}
+                  onDirtyChange={setTabDirty}
+                  onAutoSaveStart={handleAutoSaveStart}
+                  onAutoSaveComplete={handleAutoSaveComplete}
+                  onAutoSaveError={handleAutoSaveError}
+                />
+              )}
               {activeTab === 'integracoes' && (
                 <TabIntegrations
                   integrations={adminData.integrations}
                   onSaved={handleSavedAndRefresh}
+                  onToast={showToast}
+                  autoSaveEnabled={autoSaveEnabled}
+                  onDirtyChange={setTabDirty}
+                  onAutoSaveStart={handleAutoSaveStart}
+                  onAutoSaveComplete={handleAutoSaveComplete}
+                  onAutoSaveError={handleAutoSaveError}
+                />
+              )}
+              {activeTab === 'box_relatorio' && (
+                <TabBoxRelatorio
+                  initialConfig={adminData.panel_modules}
+                  onSaved={handleSavedAndRefresh}
+                  onNavigate={onNavigate}
                   onToast={showToast}
                   autoSaveEnabled={autoSaveEnabled}
                   onDirtyChange={setTabDirty}

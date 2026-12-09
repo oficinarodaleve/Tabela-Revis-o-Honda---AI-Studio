@@ -727,6 +727,10 @@ export async function getSeoSettings() {
     return {
       ...INITIAL_SEO_SETTINGS,
       ...parsed,
+      domain_config: {
+        ...INITIAL_SEO_SETTINGS.domain_config,
+        ...(parsed.domain_config || {}),
+      },
       meta_pixel: {
         ...INITIAL_SEO_SETTINGS.meta_pixel,
         ...(parsed.meta_pixel || {}),

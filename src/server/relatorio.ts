@@ -45,6 +45,16 @@ import {
   normalizeMicroWorkCompanyId,
   normalizeMicroWorkSchema,
 } from './microwork.ts';
+import {
+  appendJsonParamsToUrl,
+  interpolateJsonTemplate,
+  parseAndValidateHeadersJson,
+  validateSafeExternalPanelUrl,
+} from '../utils/panelModuleConfig.ts';
+import {
+  getStoredPanelModulesDocument,
+  getStoredPanelSecrets,
+} from './panelConfig.ts';
 
 const BRAZIL_OFFSET_MS = 3 * 60 * 60 * 1000;
 
@@ -917,7 +927,22 @@ export async function fetchMicroWorkRelatorio(params?: {
   const run = (async (): Promise<MicroWorkRelatorioResponse> => {
     try {
       await ensureDatabaseSeeded();
-      const row = await getIntegrationRow('microwork');
+      const [row, panelDoc, panelSecrets] = await Promise.all([
+        getIntegrationRow('microwork'),
+        getStoredPanelModulesDocument(),
+        getStoredPanelSecrets(),
+      ]);
+
+      if (panelDoc.customized && !panelDoc.relatorio.enabled) {
+        return {
+          ok: false,
+          status: 403,
+          code: 'MICROWORK_FORBIDDEN',
+          stage: 'config',
+          errorMessage: 'O módulo Relatório está desativado nas configurações do Gestor.',
+        };
+      }
+
       const config = safeJsonParse<StoredMicroWorkConfig>(row?.configJson, {
         endpoint_url: DEFAULT_MICROWORK_BASE_URL,
         schema: DEFAULT_MICROWORK_SCHEMA,
@@ -927,7 +952,9 @@ export async function fetchMicroWorkRelatorio(params?: {
       let baseUrl = DEFAULT_MICROWORK_BASE_URL;
       try {
         baseUrl = normalizeMicroWorkBaseUrl(
-          process.env.MICROWORK_BASE_URL?.trim() || config.endpoint_url
+          (panelDoc.customized ? panelDoc.box.base_url : '') ||
+            process.env.MICROWORK_BASE_URL?.trim() ||
+            config.endpoint_url
         );
       } catch (urlErr) {
         const msg = urlErr instanceof Error ? urlErr.message : 'URL base MicroWork inválida.';
@@ -942,10 +969,13 @@ export async function fetchMicroWorkRelatorio(params?: {
       }
 
       const envSchema = process.env.MICROWORK_SCHEMA?.trim() || '';
-      const rawSchema = envSchema || config.schema?.trim() || '';
+      const rawSchema =
+        (panelDoc.customized ? panelDoc.box.schema : '') || envSchema || config.schema?.trim() || '';
       const schema = normalizeMicroWorkSchema(rawSchema);
       const companyIdStr = normalizeMicroWorkCompanyId(
-        process.env.MICROWORK_COMPANY_ID?.trim() || config.company_id
+        (panelDoc.customized ? panelDoc.box.company_id : '') ||
+          process.env.MICROWORK_COMPANY_ID?.trim() ||
+          config.company_id
       );
       const companyIdNum = Number.parseInt(companyIdStr, 10) || 3;
 
@@ -953,20 +983,25 @@ export async function fetchMicroWorkRelatorio(params?: {
       const dbToken = normalizeBearerToken(row?.secretValue || '');
       const baseToken = dbToken || envToken;
       const token = getEffectiveMicroWorkToken(row?.secretValue);
-      const cookie = sanitizeMicroWorkCookie(process.env.MICROWORK_COOKIE);
-      const dedicatedRelatorioRaw = process.env.MICROWORK_RELATORIO_API_URL?.trim() || '';
+      const cookie = sanitizeMicroWorkCookie(
+        panelSecrets.cookie || process.env.MICROWORK_COOKIE
+      );
+      const dedicatedRelatorioRaw =
+        (panelDoc.customized ? panelDoc.relatorio.api_url : '') ||
+        process.env.MICROWORK_RELATORIO_API_URL?.trim() ||
+        panelDoc.relatorio.api_url ||
+        '';
 
       // Validação antecipada (sem disparar requisições externas antes da URL estar validada)
       const missingVars: string[] = [];
       if (!dedicatedRelatorioRaw) missingVars.push('MICROWORK_RELATORIO_API_URL');
       if (!rawSchema) missingVars.push('MICROWORK_SCHEMA');
-      if (!token) missingVars.push('MICROWORK_TOKEN');
-      if (!cookie) missingVars.push('MICROWORK_COOKIE');
+      if (!token && !cookie) missingVars.push('MICROWORK_TOKEN / COOKIE');
 
       if (!dedicatedRelatorioRaw || !rawSchema || (!token && !cookie)) {
         const msg = !dedicatedRelatorioRaw
-          ? 'MICROWORK_RELATORIO_API_URL não configurada no servidor (Settings → Secrets).'
-          : `Configuração do MicroWork incompleta no servidor. Variáveis ausentes: ${missingVars.join(', ')}.`;
+          ? 'URL da API do Relatório não configurada (configure em Gestor → BOX & Relatório ou nas variáveis de ambiente).'
+          : `Configuração do MicroWork incompleta no servidor. Campos ausentes: ${missingVars.join(', ')}.`;
         console.warn(`[RELATORIO SYNC] Etapa config falhou (HTTP 400): ${msg}`);
         return {
           ok: false,
@@ -978,38 +1013,45 @@ export async function fetchMicroWorkRelatorio(params?: {
         };
       }
 
-      let targetUrl: string;
-      try {
-        targetUrl = resolveValidatedDedicatedRelatorioUrl(dedicatedRelatorioRaw);
-      } catch (urlErr) {
-        const msg =
-          urlErr instanceof Error ? urlErr.message : 'MICROWORK_RELATORIO_API_URL inválida.';
-        console.error(`[RELATORIO SYNC] Etapa config URL inválida: ${msg}`);
+      const urlCheck = validateSafeExternalPanelUrl(dedicatedRelatorioRaw, {
+        allowEmpty: false,
+        fieldLabel: 'URL da API do Relatório',
+      });
+      if (!urlCheck.ok) {
+        console.error(`[RELATORIO SYNC] Etapa config URL inválida: ${urlCheck.error}`);
         return {
           ok: false,
           status: 400,
           code: 'MICROWORK_CONFIG_MISSING',
           stage: 'config',
-          errorMessage: msg,
+          errorMessage: urlCheck.error,
         };
       }
+      const baseTargetUrl = urlCheck.value;
+      const relMethod = panelDoc.customized ? panelDoc.relatorio.method : 'POST';
+      const relTimeoutMs = panelDoc.customized ? panelDoc.relatorio.timeout_ms : 30000;
+      const relHeadersCheck = panelDoc.customized
+        ? parseAndValidateHeadersJson(panelDoc.relatorio.headers_json, 'Cabeçalhos JSON do Relatório')
+        : null;
+      const customRelHeaders = relHeadersCheck?.ok ? relHeadersCheck.headers : {};
 
       const startRange = buildBrazilDayRangeIso(dataInicial);
       const endRange = buildBrazilDayRangeIso(dataFinal);
       const buildRelatorioHeaders = (bearerToken: string): Record<string, string> => {
         const h: Record<string, string> = {
           Accept: 'application/json, text/plain, */*',
-          'Content-Type': 'application/json; charset=UTF-8',
+          ...(relMethod === 'POST' ? { 'Content-Type': 'application/json; charset=UTF-8' } : {}),
           Origin: 'https://microworkcloud.com.br',
           Referer: 'https://microworkcloud.com.br/cloud/',
           'x-schema': schema,
+          ...customRelHeaders,
         };
         if (bearerToken) h.Authorization = `Bearer ${bearerToken}`;
         if (cookie) h.Cookie = cookie;
         return h;
       };
 
-      const bodyPayload = {
+      const defaultBodyPayload = {
         mes,
         dataInicial,
         dataFinal,
@@ -1021,17 +1063,38 @@ export async function fetchMicroWorkRelatorio(params?: {
         PeriodoFinal: endRange.periodoFinal,
       };
 
-      const serializedBody = JSON.stringify(bodyPayload);
+      let bodyPayload: unknown = defaultBodyPayload;
+      if (panelDoc.customized && panelDoc.relatorio.body_json.trim()) {
+        try {
+          bodyPayload = interpolateJsonTemplate(panelDoc.relatorio.body_json, {
+            mes,
+            dataInicial,
+            dataFinal,
+            consultor: consultor === 'TODOS' ? null : consultor,
+            tecnico: tecnico === 'TODOS' ? null : tecnico,
+            tipoOs: tipoOs === 'TODOS' ? null : tipoOs,
+            idEmpresa: companyIdNum,
+            periodoInicial: startRange.periodoInicial,
+            periodoFinal: endRange.periodoFinal,
+          });
+        } catch {
+          bodyPayload = defaultBodyPayload;
+        }
+      }
+
+      const targetUrl =
+        relMethod === 'GET' ? appendJsonParamsToUrl(baseTargetUrl, bodyPayload) : baseTargetUrl;
+      const serializedBody = relMethod === 'POST' ? JSON.stringify(bodyPayload) : undefined;
 
       const executeDedicatedRelatorioCall = async (overrideToken?: string) => {
         const queued = await executeQueuedMicroWorkRequest({
           url: targetUrl,
-          method: 'POST',
-          timeoutMs: 30000,
+          method: relMethod,
+          timeoutMs: relTimeoutMs,
           dbSecretValue: row?.secretValue,
           baseToken,
           logContext: 'relatorio-sync',
-          body: serializedBody,
+          ...(serializedBody !== undefined ? { body: serializedBody } : {}),
           buildHeaders: (effectiveToken) =>
             buildRelatorioHeaders(
               overrideToken !== undefined ? overrideToken : effectiveToken || token

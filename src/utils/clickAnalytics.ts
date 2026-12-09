@@ -1,10 +1,12 @@
 export type AnalyticsEventType =
+  | 'page_view'
   | 'model_view'
   | 'whatsapp_click'
   | 'units_click'
   | 'top_whatsapp_click';
 
 export const ALLOWED_ANALYTICS_EVENT_TYPES: readonly AnalyticsEventType[] = [
+  'page_view',
   'model_view',
   'whatsapp_click',
   'units_click',
@@ -12,6 +14,26 @@ export const ALLOWED_ANALYTICS_EVENT_TYPES: readonly AnalyticsEventType[] = [
 ];
 
 export type AnalyticsPeriod = 'today' | '7d' | '30d' | 'all';
+
+export interface StandardMarketingEventsSummary {
+  pageView: number;
+  viewContent: number;
+  leadContact: number;
+}
+
+export interface TelemetryProviderBadge {
+  key: 'gtm' | 'ga4' | 'meta_pixel' | 'google_ads' | 'tiktok_pixel';
+  label: string;
+  enabled: boolean;
+  id: string;
+}
+
+export interface TelemetryIntegrationStatus {
+  externalActive: boolean;
+  activeProviders: string[];
+  providers?: TelemetryProviderBadge[];
+  gestorExcluded: boolean;
+}
 
 export interface SessionAttribution {
   sessionId: string;
@@ -94,6 +116,8 @@ export interface ClickAnalyticsDashboardResponse {
     whatsappClicks: number;
     unitsClicks: number;
   };
+  standardEvents: StandardMarketingEventsSummary;
+  telemetryStatus?: TelemetryIntegrationStatus;
   modelRanking: ModelClickRankingItem[];
   channelDistribution: ChannelDistributionItem[];
   campaignBreakdown: CampaignBreakdownItem[];
@@ -103,6 +127,54 @@ export interface ClickAnalyticsDashboardResponse {
 }
 
 const ATTRIBUTION_STORAGE_KEY = 'rodaleve_attribution_v1';
+
+export function isRestrictedTelemetryPath(
+  pagePath?: string | null,
+  search?: string | null
+): boolean {
+  const path = String(pagePath || '').trim().toLowerCase();
+  if (
+    path === '/gestor' ||
+    path.startsWith('/gestor/') ||
+    path.startsWith('/gestor?') ||
+    path === '/box' ||
+    path.startsWith('/box/') ||
+    path === '/relatorio' ||
+    path.startsWith('/relatorio/')
+  ) {
+    return true;
+  }
+  const query = String(search || '').trim().toLowerCase();
+  if (
+    query.includes('visual_editor=1') ||
+    query.includes('html_editor=1') ||
+    path.includes('visual_editor=1') ||
+    path.includes('html_editor=1')
+  ) {
+    return true;
+  }
+  return false;
+}
+
+export function isAdminTelemetryBlocked(): boolean {
+  if (typeof window === 'undefined') return true;
+  try {
+    if (isRestrictedTelemetryPath(window.location.pathname, window.location.search)) {
+      return true;
+    }
+    const hasAdminToken = Boolean(window.localStorage?.getItem('rodaleve_admin_token'));
+    const hasAdminHint = window.localStorage?.getItem('rodaleve_admin_hint') === '1';
+    if (hasAdminToken || hasAdminHint) {
+      return true;
+    }
+  } catch {
+    // Ignore storage errors and keep route check
+    if (isRestrictedTelemetryPath(window.location?.pathname, window.location?.search)) {
+      return true;
+    }
+  }
+  return false;
+}
 
 function sanitizeShortString(value: unknown, maxLen = 120): string {
   if (typeof value !== 'string') return '';
@@ -294,15 +366,23 @@ const recentSentMap = new Map<string, number>();
 export function trackClickAnalyticsEvent(input: TrackAnalyticsInput): void {
   if (typeof window === 'undefined') return;
   if (!ALLOWED_ANALYTICS_EVENT_TYPES.includes(input.eventType)) return;
+  if (isAdminTelemetryBlocked()) return;
 
-  const dedupeKey = `${input.eventType}|${input.modelId ?? ''}|${input.revisionNumber ?? ''}`;
+  const resolvedPath = sanitizeShortString(input.pagePath || window.location.pathname || '/', 160);
+  if (isRestrictedTelemetryPath(resolvedPath, window.location.search)) return;
+
+  const dedupeKey =
+    input.eventType === 'page_view'
+      ? `page_view|${resolvedPath}`
+      : `${input.eventType}|${input.modelId ?? ''}|${input.revisionNumber ?? ''}|${sanitizeShortString(input.modelName, 40)}`;
+  const dedupeWindowMs = input.eventType === 'page_view' ? 10_000 : 650;
   const now = Date.now();
   const prev = recentSentMap.get(dedupeKey) ?? 0;
-  if (now - prev < 1200) {
+  if (now - prev < dedupeWindowMs) {
     return;
   }
   recentSentMap.set(dedupeKey, now);
-  if (recentSentMap.size > 100) {
+  if (recentSentMap.size > 150) {
     const oldestKey = recentSentMap.keys().next().value;
     if (oldestKey) recentSentMap.delete(oldestKey);
   }
@@ -323,7 +403,7 @@ export function trackClickAnalyticsEvent(input: TrackAnalyticsInput): void {
     utmCampaign: attr.utmCampaign,
     utmContent: attr.utmContent,
     referrerHost: attr.referrerHost,
-    pagePath: sanitizeShortString(input.pagePath || window.location.pathname || '/', 160),
+    pagePath: resolvedPath,
   };
 
   try {
@@ -397,10 +477,13 @@ export function aggregateAnalyticsDashboard(
     modelIdFilter?: number | null;
   }
 ): ClickAnalyticsDashboardResponse {
+  // Garante exclusão absoluta de rotas administrativas (/gestor, /box, /relatorio, modo editor)
+  const publicRows = allPeriodRows.filter((row) => !isRestrictedTelemetryPath(row.pagePath));
+
   const channelSet = new Set<string>();
   const modelMapForFilter = new Map<string, { modelId: number | null; modelName: string }>();
 
-  for (const row of allPeriodRows) {
+  for (const row of publicRows) {
     if (row.channel) channelSet.add(row.channel);
     if (row.modelId && row.modelName) {
       modelMapForFilter.set(String(row.modelId), {
@@ -416,7 +499,7 @@ export function aggregateAnalyticsDashboard(
       ? options.modelIdFilter
       : null;
 
-  const filtered = allPeriodRows.filter((row) => {
+  const filtered = publicRows.filter((row) => {
     if (channelFilter && channelFilter !== 'all' && row.channel !== channelFilter) {
       return false;
     }
@@ -426,6 +509,7 @@ export function aggregateAnalyticsDashboard(
     return true;
   });
 
+  let pageViewCount = 0;
   let modelClicks = 0;
   let whatsappClicks = 0;
   let unitsClicks = 0;
@@ -463,6 +547,10 @@ export function aggregateAnalyticsDashboard(
   const campaignAggMap = new Map<string, MutableCampaignAgg>();
 
   for (const row of filtered) {
+    if (row.eventType === 'page_view') {
+      pageViewCount += 1;
+      continue;
+    }
     if (row.eventType === 'model_view') modelClicks += 1;
     else if (row.eventType === 'whatsapp_click' || row.eventType === 'top_whatsapp_click') {
       whatsappClicks += 1;
@@ -540,7 +628,7 @@ export function aggregateAnalyticsDashboard(
     }
   }
 
-  const totalClicks = filtered.length;
+  const totalClicks = modelClicks + whatsappClicks + unitsClicks;
 
   const modelRanking: ModelClickRankingItem[] = Array.from(modelAggMap.values())
     .map((m) => {
@@ -614,6 +702,11 @@ export function aggregateAnalyticsDashboard(
       whatsappClicks,
       unitsClicks,
     },
+    standardEvents: {
+      pageView: pageViewCount,
+      viewContent: modelClicks,
+      leadContact: whatsappClicks + unitsClicks,
+    },
     modelRanking,
     channelDistribution,
     campaignBreakdown,
@@ -648,10 +741,11 @@ export function buildAnalyticsCsv(rows: AnalyticsEventRecord[]): string {
   ];
 
   const eventLabelMap: Record<AnalyticsEventType, string> = {
-    model_view: 'Visualização/Seleção de Modelo',
-    whatsapp_click: 'Clique WhatsApp (Modelo/Calculadora)',
-    top_whatsapp_click: 'Clique WhatsApp (Cabeçalho/Geral)',
-    units_click: 'Clique Unidades / Como Chegar',
+    page_view: 'Visualização de Página (PageView)',
+    model_view: 'Visualização/Seleção de Modelo (ViewContent)',
+    whatsapp_click: 'Clique WhatsApp (Lead / Contact)',
+    top_whatsapp_click: 'Clique WhatsApp Cabeçalho/Geral (Lead / Contact)',
+    units_click: 'Clique Como Chegar / Unidades (Lead / Contact)',
   };
 
   const lines = [headers.map(neutralizeCsvCell).join(';')];

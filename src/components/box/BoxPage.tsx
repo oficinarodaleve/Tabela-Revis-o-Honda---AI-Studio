@@ -32,11 +32,13 @@ import {
   parseTmoToMinutes,
   splitUniqueTecnicoNames,
 } from "../../utils/boxNormalize";
+import type { PanelPageSeoConfig } from "../../types";
 
 export type { OrdemServico, StatusOS };
 
 export interface BoxPageProps {
   logoUrl?: string;
+  seoConfig?: PanelPageSeoConfig | null;
   onNavigate?: (path: string) => void;
   onPanelAuthExpired?: () => void;
   onLogoutPanel?: () => void;
@@ -438,7 +440,7 @@ function getColumnSearchText(
   }
 }
 
-export function BoxPage({ logoUrl, onNavigate, onLogoutPanel }: BoxPageProps) {
+export function BoxPage({ logoUrl, seoConfig, onNavigate, onLogoutPanel }: BoxPageProps) {
   const [ordens, setOrdens] = useState<OrdemServico[]>([]);
   const [consultoresCatalog, setConsultoresCatalog] = useState<BoxConsultorItem[]>(() =>
     getFallbackConsultoresList()
@@ -796,14 +798,17 @@ export function BoxPage({ logoUrl, onNavigate, onLogoutPanel }: BoxPageProps) {
 
   useEffect(() => {
     mountedRef.current = true;
-    document.title = "BOX | Rodaleve";
+    document.title = seoConfig?.meta_title?.trim() || "BOX | Rodaleve";
     const metaDesc = document.querySelector('meta[name="description"]');
     if (metaDesc) {
-      metaDesc.setAttribute("content", "BOX — Previsão e acompanhamento da oficina Rodaleve.");
+      metaDesc.setAttribute(
+        "content",
+        seoConfig?.meta_description?.trim() || "BOX — Previsão e acompanhamento da oficina Rodaleve."
+      );
     }
     const metaRobots = document.querySelector('meta[name="robots"]');
     if (metaRobots) {
-      metaRobots.setAttribute("content", "noindex, nofollow");
+      metaRobots.setAttribute("content", seoConfig?.robots_policy || "noindex, nofollow");
     }
 
     const intervalo = setInterval(() => {
@@ -1527,16 +1532,19 @@ export function BoxPage({ logoUrl, onNavigate, onLogoutPanel }: BoxPageProps) {
           </select>
 
           <select
-            aria-label="Filtrar por tipo de atendimento"
+            aria-label="Filtrar por tipo de O.S."
+            title="Filtrar por Tipo de O.S."
             value={filtroTipo}
             onChange={(e) => setFiltroTipo(e.target.value)}
-            className={`h-9 rounded-md border px-3 text-xs font-medium focus:outline-none max-w-[200px] ${
+            className={`h-9 rounded-md border px-3 text-xs font-medium focus:outline-none max-w-[230px] ${
               filtroTipo === "GARANTIA"
                 ? "border-violet-300 bg-violet-50 text-violet-800"
-                : "border-slate-200 bg-white text-slate-700 focus:border-slate-400"
+                : filtroTipo !== "TODOS"
+                  ? "border-slate-400 bg-slate-50 text-slate-900"
+                  : "border-slate-200 bg-white text-slate-700 focus:border-slate-400"
             }`}
           >
-            <option value="TODOS">Tipo: Todos</option>
+            <option value="TODOS">Tipo de O.S.: Todos</option>
             {tipoOptions.map((opt) => (
               <option key={opt.value} value={opt.value}>
                 {opt.label} ({opt.count})

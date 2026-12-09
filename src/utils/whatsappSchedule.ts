@@ -24,6 +24,7 @@ export interface BuildWhatsAppMessageParams {
   unit?: UnitLocation;
   includeDownloadedImageNote?: boolean;
   calculatorContext?: CalculatorContextForWhatsApp;
+  siteUrl?: string;
 }
 
 function formatUnitAddress(unit?: UnitLocation): string {
@@ -47,6 +48,7 @@ export function buildWhatsAppScheduleMessage({
   unit,
   includeDownloadedImageNote = false,
   calculatorContext,
+  siteUrl,
 }: BuildWhatsAppMessageParams): string {
   const unitCity = unit?.city || unit?.name || 'Vitória da Conquista';
   const unitAddress = formatUnitAddress(unit);
@@ -164,6 +166,13 @@ export function buildWhatsAppScheduleMessage({
       ? '_Mão de obra gratuita: 1.ª e 2.ª revisão (conforme manual)._'
       : '_Mão de obra cobrada conforme tabela / manual. Solicito confirmação de horário para agendamento prévio._'
   );
+
+  const cleanSiteUrl = (siteUrl || '').trim().replace(/\/+$/, '');
+  if (cleanSiteUrl) {
+    const shareTarget =
+      model.id > 0 ? `${cleanSiteUrl}/#model-card-${model.id}` : `${cleanSiteUrl}/`;
+    lines.push(`🔗 *Tabela oficial:* ${shareTarget}`);
+  }
 
   if (includeDownloadedImageNote) {
     lines.push(

@@ -36,6 +36,7 @@ interface WhatsAppScheduleModalProps {
   language?: SiteLanguage;
   darkMode?: boolean;
   calculatorContext?: CalculatorContextForWhatsApp;
+  siteUrl?: string;
   onClose: () => void;
   onTrackLead?: (unitName: string) => void;
 }
@@ -52,6 +53,7 @@ export function WhatsAppScheduleModal({
   language = 'pt',
   darkMode = false,
   calculatorContext,
+  siteUrl,
   onClose,
   onTrackLead,
 }: WhatsAppScheduleModalProps) {
@@ -150,6 +152,7 @@ export function WhatsAppScheduleModal({
         selectedOptionalCodes: Array.from(selectedOptionalCodes),
         unit: unitSnapshot,
         calculatorContext,
+        siteUrl,
       });
     } catch {
       const fallbackMessage = buildWhatsAppScheduleMessage({
@@ -163,6 +166,7 @@ export function WhatsAppScheduleModal({
         unit: unitSnapshot,
         includeDownloadedImageNote: false,
         calculatorContext,
+        siteUrl,
       });
       openExternalLink(
         buildRodaleveApiWhatsAppUrl(fallbackMessage, getUnitWhatsAppNumber(unitSnapshot))

@@ -25,6 +25,16 @@ import {
   type OrdemServico,
   resolveConsultorInfo,
 } from '../utils/boxNormalize.ts';
+import {
+  appendJsonParamsToUrl,
+  interpolateJsonTemplate,
+  parseAndValidateHeadersJson,
+  validateSafeExternalPanelUrl,
+} from '../utils/panelModuleConfig.ts';
+import {
+  getStoredPanelModulesDocument,
+  getStoredPanelSecrets,
+} from './panelConfig.ts';
 
 export const DEFAULT_MICROWORK_BASE_URL = 'https://microworkcloud.com.br';
 export const DEFAULT_MICROWORK_SCHEMA = 'org000485';
@@ -123,10 +133,16 @@ export async function attemptMicroWorkAuthRecovery(ctx: {
     return { recovered: true, token: currentEffective, useCookieOnly: false };
   }
 
-  // 2. Se houver credenciais de login servidor-para-servidor configuradas, tenta renovar sessão
-  const username = process.env.MICROWORK_USERNAME?.trim() || '';
-  const password = process.env.MICROWORK_PASSWORD?.trim() || '';
-  const loginUrlRaw = process.env.MICROWORK_AUTH_URL?.trim() || process.env.MICROWORK_LOGIN_URL?.trim() || '';
+  // 2. Se houver credenciais de login servidor-para-servidor configuradas (Gestor ou env), tenta renovar sessão
+  const storedSecrets = await getStoredPanelSecrets().catch(() => null);
+  const username = storedSecrets?.username || process.env.MICROWORK_USERNAME?.trim() || '';
+  const password = storedSecrets?.password || process.env.MICROWORK_PASSWORD?.trim() || '';
+  const loginUrlRaw =
+    storedSecrets?.login_url ||
+    process.env.MICROWORK_AUTH_URL?.trim() ||
+    process.env.MICROWORK_LOGIN_URL?.trim() ||
+    '';
+  const recoveryCookie = sanitizeMicroWorkCookie(ctx.cookie || storedSecrets?.cookie);
 
   if (username && password) {
     try {
@@ -153,7 +169,7 @@ export async function attemptMicroWorkAuthRecovery(ctx: {
               Origin: 'https://microworkcloud.com.br',
               Referer: 'https://microworkcloud.com.br/cloud/',
               'x-schema': normalizeMicroWorkSchema(ctx.schema),
-              ...(ctx.cookie ? { Cookie: ctx.cookie } : {}),
+              ...(recoveryCookie ? { Cookie: recoveryCookie } : {}),
             },
             body: JSON.stringify({
               Usuario: username,
@@ -216,7 +232,7 @@ export async function attemptMicroWorkAuthRecovery(ctx: {
   }
 
   // 4. Se o cookie de sessão estiver presente e o Bearer enviado falhou, tenta 1 chamada apenas com Cookie
-  if (ctx.cookie && ctx.failedToken) {
+  if (recoveryCookie && ctx.failedToken) {
     return { recovered: true, token: '', useCookieOnly: true };
   }
 
@@ -2158,7 +2174,21 @@ export async function fetchMicroWorkBoxOsGrid(params?: {
   return runWithBoxSyncLock(trigger, async (lockCtx) => {
     await ensureDatabaseSeeded();
 
-    const row = await getIntegrationRow('microwork');
+    const [row, panelDoc, panelSecrets] = await Promise.all([
+      getIntegrationRow('microwork'),
+      getStoredPanelModulesDocument(),
+      getStoredPanelSecrets(),
+    ]);
+
+    if (panelDoc.customized && !panelDoc.box.enabled) {
+      return {
+        ok: false,
+        status: 403,
+        code: 'MICROWORK_FORBIDDEN',
+        errorMessage: 'O módulo BOX está desativado nas configurações do Gestor.',
+      };
+    }
+
     const config = safeJsonParse<StoredMicroWorkConfig>(row?.configJson, {
       endpoint_url: DEFAULT_MICROWORK_BASE_URL,
       schema: DEFAULT_MICROWORK_SCHEMA,
@@ -2166,17 +2196,47 @@ export async function fetchMicroWorkBoxOsGrid(params?: {
     });
 
     const baseUrl = normalizeMicroWorkBaseUrl(
-      process.env.MICROWORK_BASE_URL?.trim() || config.endpoint_url
+      (panelDoc.customized ? panelDoc.box.base_url : '') ||
+        process.env.MICROWORK_BASE_URL?.trim() ||
+        config.endpoint_url
     );
-    const targetUrl = resolveBoxGridTargetUrl(baseUrl);
-    const schema = normalizeMicroWorkSchema(process.env.MICROWORK_SCHEMA?.trim() || config.schema);
+    const gridUrlCheck =
+      panelDoc.customized && panelDoc.box.grid_url
+        ? validateSafeExternalPanelUrl(panelDoc.box.grid_url, {
+            allowEmpty: false,
+            fieldLabel: 'URL da Grade de O.S. (BOX)',
+          })
+        : null;
+    if (gridUrlCheck && !gridUrlCheck.ok) {
+      return {
+        ok: false,
+        status: 400,
+        code: 'MICROWORK_ERROR',
+        errorMessage: gridUrlCheck.error,
+      };
+    }
+    const baseTargetUrl = gridUrlCheck?.ok ? gridUrlCheck.value : resolveBoxGridTargetUrl(baseUrl);
+    const gridMethod = panelDoc.customized ? panelDoc.box.grid_method : 'POST';
+    const gridTimeoutMs = panelDoc.customized ? panelDoc.box.timeout_ms : BOX_SYNC_HTTP_TIMEOUT_MS;
+    const customHeadersCheck = panelDoc.customized
+      ? parseAndValidateHeadersJson(panelDoc.box.grid_headers_json, 'Cabeçalhos JSON do BOX')
+      : null;
+    const customGridHeaders = customHeadersCheck?.ok ? customHeadersCheck.headers : {};
+
+    const schema = normalizeMicroWorkSchema(
+      (panelDoc.customized ? panelDoc.box.schema : '') ||
+        process.env.MICROWORK_SCHEMA?.trim() ||
+        config.schema
+    );
     const companyIdStr = normalizeMicroWorkCompanyId(
-      process.env.MICROWORK_COMPANY_ID?.trim() || config.company_id
+      (panelDoc.customized ? panelDoc.box.company_id : '') ||
+        process.env.MICROWORK_COMPANY_ID?.trim() ||
+        config.company_id
     );
     const companyIdNum = Number.parseInt(companyIdStr, 10) || 3;
     const baseToken = normalizeBearerToken(process.env.MICROWORK_TOKEN || row?.secretValue || '');
     const token = getEffectiveMicroWorkToken(row?.secretValue);
-    const cookie = sanitizeMicroWorkCookie(process.env.MICROWORK_COOKIE);
+    const cookie = sanitizeMicroWorkCookie(panelSecrets.cookie || process.env.MICROWORK_COOKIE);
 
     if (!token && !cookie) {
       return {
@@ -2184,7 +2244,7 @@ export async function fetchMicroWorkBoxOsGrid(params?: {
         status: 503,
         code: 'MICROWORK_TOKEN_MISSING',
         errorMessage:
-          'Credenciais do MicroWork não configuradas no servidor (MICROWORK_TOKEN / MICROWORK_COOKIE ou Gestor → Integrações → MicroWork).',
+          'Credenciais do MicroWork não configuradas no servidor (MICROWORK_TOKEN / MICROWORK_COOKIE ou Gestor → BOX & Relatório).',
       };
     }
 
@@ -2203,21 +2263,7 @@ export async function fetchMicroWorkBoxOsGrid(params?: {
     const take =
       Number.isFinite(rawTake) && rawTake > 0 ? Math.min(Math.floor(rawTake), 200) : 100;
 
-    const headers: Record<string, string> = {
-      Accept: 'application/json, text/plain, */*',
-      'Content-Type': 'application/json; charset=UTF-8',
-      Origin: 'https://microworkcloud.com.br',
-      Referer: 'https://microworkcloud.com.br/cloud/',
-      'x-schema': schema,
-    };
-    if (token) {
-      headers.Authorization = `Bearer ${token}`;
-    }
-    if (cookie) {
-      headers.Cookie = cookie;
-    }
-
-    const requestBody = {
+    const defaultRequestBody = {
       Params: {},
       NumeroFrota: null,
       Prisma: null,
@@ -2244,24 +2290,46 @@ export async function fetchMicroWorkBoxOsGrid(params?: {
       NumeroColeta: null,
     };
 
+    let requestBodyPayload: unknown = defaultRequestBody;
+    if (panelDoc.customized && panelDoc.box.grid_body_json.trim()) {
+      try {
+        requestBodyPayload = interpolateJsonTemplate(panelDoc.box.grid_body_json, {
+          skip,
+          take,
+          idEmpresa: companyIdNum,
+          periodoInicial,
+          periodoFinal,
+        });
+      } catch {
+        requestBodyPayload = defaultRequestBody;
+      }
+    }
+
+    const targetUrl =
+      gridMethod === 'GET'
+        ? appendJsonParamsToUrl(baseTargetUrl, requestBodyPayload)
+        : baseTargetUrl;
+    const serializedGridBody = gridMethod === 'POST' ? JSON.stringify(requestBodyPayload) : undefined;
+
     try {
       const callGridWithAuth = async (authToken: string, useCookieOnly: boolean) => {
         const result = await executeQueuedMicroWorkRequest({
           url: targetUrl,
-          method: 'POST',
-          timeoutMs: BOX_SYNC_HTTP_TIMEOUT_MS,
+          method: gridMethod,
+          timeoutMs: gridTimeoutMs,
           dbSecretValue: row?.secretValue,
           baseToken,
           logContext: 'box-grid',
-          body: JSON.stringify(requestBody),
+          ...(serializedGridBody !== undefined ? { body: serializedGridBody } : {}),
           buildHeaders: (effectiveToken) => {
             const effective = useCookieOnly ? '' : effectiveToken || authToken;
             const reqHeaders: Record<string, string> = {
               Accept: 'application/json, text/plain, */*',
-              'Content-Type': 'application/json; charset=UTF-8',
+              ...(gridMethod === 'POST' ? { 'Content-Type': 'application/json; charset=UTF-8' } : {}),
               Origin: 'https://microworkcloud.com.br',
               Referer: 'https://microworkcloud.com.br/cloud/',
               'x-schema': schema,
+              ...customGridHeaders,
             };
             if (effective && !useCookieOnly) {
               reqHeaders.Authorization = `Bearer ${effective}`;
@@ -2365,6 +2433,16 @@ export async function fetchMicroWorkBoxOsGrid(params?: {
         dbSecretValue: row?.secretValue,
         baseToken,
         cookie,
+        customHeaders: customGridHeaders,
+        ...(panelDoc.customized
+          ? {
+              osDetailOverrideUrl: panelDoc.box.os_detail_url || null,
+              osDetailMethod: panelDoc.box.os_detail_method,
+              osDetailBodyJson: panelDoc.box.os_detail_body_json,
+              apontamentosUrlTemplate: panelDoc.box.apontamentos_url,
+              apontamentosMethod: panelDoc.box.apontamentos_method,
+            }
+          : {}),
       });
       const effectiveTokenAfterGrid = getEffectiveMicroWorkToken(row?.secretValue);
       const consultoresRes = await fetchMicroWorkConsultores(false);
@@ -2726,19 +2804,46 @@ function buildOsDetailRequestSpecs(
   safeBaseUrl: string,
   idOS: string,
   companyIdNum: number,
-  overrideTemplate: string | null
+  overrideTemplate: string | null,
+  overrideMethod: 'GET' | 'POST' = 'GET',
+  overrideBodyJson = ''
 ): Array<{ url: string; method: 'GET' | 'POST'; body?: string }> {
   if (overrideTemplate) {
-    if (overrideTemplate.includes('{idOS}') || overrideTemplate.includes('{id}')) {
-      const url = overrideTemplate
-        .replace(/\{idOS\}|\{id\}/g, encodeURIComponent(idOS))
-        .replace(/\{idEmpresa\}/g, encodeURIComponent(String(companyIdNum)));
-      return [{ url, method: 'GET' }];
+    const resolvedUrl =
+      overrideTemplate.includes('{idOS}') ||
+      overrideTemplate.includes('{id}') ||
+      overrideTemplate.includes('{idEmpresa}')
+        ? overrideTemplate
+            .replace(/\{idOS\}|\{id\}/g, encodeURIComponent(idOS))
+            .replace(/\{idEmpresa\}/g, encodeURIComponent(String(companyIdNum)))
+        : overrideTemplate;
+
+    if (overrideMethod === 'POST') {
+      let bodyPayload: unknown = { IdOS: Number(idOS) || idOS, IdEmpresa: companyIdNum };
+      if (overrideBodyJson.trim()) {
+        try {
+          bodyPayload = interpolateJsonTemplate(overrideBodyJson, {
+            idOS: Number(idOS) || idOS,
+            idEmpresa: companyIdNum,
+          });
+        } catch {
+          // fallback ao objeto padrão
+        }
+      }
+      return [{ url: resolvedUrl, method: 'POST', body: JSON.stringify(bodyPayload) }];
     }
-    const sep = overrideTemplate.includes('?') ? '&' : '?';
+
+    if (
+      overrideTemplate.includes('{idOS}') ||
+      overrideTemplate.includes('{id}') ||
+      overrideTemplate.includes('{idEmpresa}')
+    ) {
+      return [{ url: resolvedUrl, method: 'GET' }];
+    }
+    const sep = resolvedUrl.includes('?') ? '&' : '?';
     return [
       {
-        url: `${overrideTemplate}${sep}idOS=${encodeURIComponent(idOS)}&idEmpresa=${encodeURIComponent(
+        url: `${resolvedUrl}${sep}idOS=${encodeURIComponent(idOS)}&idEmpresa=${encodeURIComponent(
           String(companyIdNum)
         )}`,
         method: 'GET',
@@ -2788,6 +2893,9 @@ async function fetchSingleOrderApontamentos(
     dbSecretValue?: string | null;
     baseToken: string;
     cookie: string;
+    apontamentosUrlTemplate?: string;
+    apontamentosMethod?: 'GET' | 'POST';
+    customHeaders?: Record<string, string>;
   }
 ): Promise<{
   apontamentos: unknown[] | null;
@@ -2796,14 +2904,34 @@ async function fetchSingleOrderApontamentos(
   methodUnavailable: boolean;
   transientFailure: boolean;
 }> {
-  const endpointUrl = `${safeBaseUrl}/api/servico/os/apontamentos/obterapontamentos/${encodeURIComponent(
+  const defaultTemplate = `${safeBaseUrl}/api/servico/os/apontamentos/obterapontamentos/${encodeURIComponent(
     idOS
   )}/${encodeURIComponent(String(ctx.companyIdNum))}`;
+
+  let endpointUrl = defaultTemplate;
+  if (ctx.apontamentosUrlTemplate && ctx.apontamentosUrlTemplate.trim()) {
+    const check = validateSafeExternalPanelUrl(ctx.apontamentosUrlTemplate.trim(), {
+      allowEmpty: true,
+      allowTemplatePlaceholders: true,
+      fieldLabel: 'URL de Apontamentos da O.S. (BOX)',
+    });
+    if (check.ok && check.value) {
+      endpointUrl = check.value
+        .replace(/\{idOS\}|\{id\}/g, encodeURIComponent(idOS))
+        .replace(/\{idEmpresa\}/g, encodeURIComponent(String(ctx.companyIdNum)));
+    }
+  }
+  const method = ctx.apontamentosMethod || 'GET';
+  const serializedBody =
+    method === 'POST'
+      ? JSON.stringify({ IdOS: Number(idOS) || idOS, IdEmpresa: ctx.companyIdNum })
+      : undefined;
 
   try {
     const { resp, rawText } = await executeQueuedMicroWorkRequest({
       url: endpointUrl,
-      method: 'GET',
+      method,
+      ...(serializedBody !== undefined ? { body: serializedBody } : {}),
       timeoutMs: 8000,
       dbSecretValue: ctx.dbSecretValue,
       baseToken: ctx.baseToken,
@@ -2811,9 +2939,11 @@ async function fetchSingleOrderApontamentos(
       buildHeaders: (token) => {
         const headers: Record<string, string> = {
           Accept: 'application/json, text/plain, */*',
+          ...(method === 'POST' ? { 'Content-Type': 'application/json; charset=UTF-8' } : {}),
           Origin: 'https://microworkcloud.com.br',
           Referer: 'https://microworkcloud.com.br/cloud/',
           'x-schema': normalizeMicroWorkSchema(ctx.schema),
+          ...(ctx.customHeaders || {}),
         };
         if (token) headers.Authorization = `Bearer ${token}`;
         if (ctx.cookie) headers.Cookie = ctx.cookie;
@@ -2891,6 +3021,12 @@ async function enrichBoxOrdersWithDetails(
     dbSecretValue?: string | null;
     baseToken: string;
     cookie: string;
+    customHeaders?: Record<string, string>;
+    osDetailOverrideUrl?: string | null;
+    osDetailMethod?: 'GET' | 'POST';
+    osDetailBodyJson?: string;
+    apontamentosUrlTemplate?: string;
+    apontamentosMethod?: 'GET' | 'POST';
   }
 ): Promise<unknown[]> {
   if (!Array.isArray(rawRows) || rawRows.length === 0) return rawRows;
@@ -2910,7 +3046,18 @@ async function enrichBoxOrdersWithDetails(
   const apontEndpointKey = `${ctx.schema}:${safeBaseUrl}:${ctx.companyIdNum}`;
   let apontEndpointDisabled = (osApontamentosUnavailableCache.get(apontEndpointKey) || 0) > now;
 
-  const overrideTemplate = resolveValidatedOsDetailOverrideUrl();
+  let overrideTemplate = resolveValidatedOsDetailOverrideUrl();
+  if (ctx.osDetailOverrideUrl) {
+    const check = validateSafeExternalPanelUrl(ctx.osDetailOverrideUrl, {
+      allowEmpty: true,
+      allowTemplatePlaceholders: true,
+    });
+    if (check.ok && check.value) {
+      overrideTemplate = check.value;
+    }
+  }
+  const overrideMethod = ctx.osDetailMethod || 'GET';
+  const overrideBodyJson = ctx.osDetailBodyJson || '';
   const MAX_ENRICH_ROWS = 100;
   const BATCH_BUDGET_MS = 45_000;
   const batchStartedAt = Date.now();
@@ -3009,7 +3156,9 @@ async function enrichBoxOrdersWithDetails(
         safeBaseUrl,
         item.idOS,
         ctx.companyIdNum,
-        overrideTemplate
+        overrideTemplate,
+        overrideMethod,
+        overrideBodyJson
       );
       const indicesToTry =
         workingPatternIndex !== null && specs[workingPatternIndex]
@@ -3253,7 +3402,11 @@ export async function fetchMicroWorkOsDetailById(
 
   try {
     await ensureDatabaseSeeded();
-    const row = await getIntegrationRow('microwork');
+    const [row, panelDoc, panelSecrets] = await Promise.all([
+      getIntegrationRow('microwork'),
+      getStoredPanelModulesDocument(),
+      getStoredPanelSecrets(),
+    ]);
     const config = safeJsonParse<StoredMicroWorkConfig>(row?.configJson, {
       endpoint_url: DEFAULT_MICROWORK_BASE_URL,
       schema: DEFAULT_MICROWORK_SCHEMA,
@@ -3261,16 +3414,28 @@ export async function fetchMicroWorkOsDetailById(
     });
 
     const baseUrl = normalizeMicroWorkBaseUrl(
-      process.env.MICROWORK_BASE_URL?.trim() || config.endpoint_url
+      (panelDoc.customized ? panelDoc.box.base_url : '') ||
+        process.env.MICROWORK_BASE_URL?.trim() ||
+        config.endpoint_url
     );
-    const schema = normalizeMicroWorkSchema(process.env.MICROWORK_SCHEMA?.trim() || config.schema);
+    const schema = normalizeMicroWorkSchema(
+      (panelDoc.customized ? panelDoc.box.schema : '') ||
+        process.env.MICROWORK_SCHEMA?.trim() ||
+        config.schema
+    );
     const companyIdStr = normalizeMicroWorkCompanyId(
-      process.env.MICROWORK_COMPANY_ID?.trim() || config.company_id
+      (panelDoc.customized ? panelDoc.box.company_id : '') ||
+        process.env.MICROWORK_COMPANY_ID?.trim() ||
+        config.company_id
     );
     const companyIdNum = Number.parseInt(companyIdStr, 10) || 3;
     const baseToken = normalizeBearerToken(process.env.MICROWORK_TOKEN || row?.secretValue || '');
     const token = getEffectiveMicroWorkToken(row?.secretValue);
-    const cookie = sanitizeMicroWorkCookie(process.env.MICROWORK_COOKIE);
+    const cookie = sanitizeMicroWorkCookie(panelSecrets.cookie || process.env.MICROWORK_COOKIE);
+    const detailHeadersCheck = panelDoc.customized
+      ? parseAndValidateHeadersJson(panelDoc.box.grid_headers_json)
+      : null;
+    const detailCustomHeaders = detailHeadersCheck?.ok ? detailHeadersCheck.headers : {};
 
     const snapshotRow = await findCachedSnapshotRowForOs(cleanId, numeroOsHint);
     const resolvedOsId =
@@ -3354,7 +3519,19 @@ export async function fetchMicroWorkOsDetailById(
 
     const patternCacheKey = `${schema}:${baseUrl}`;
     const cachedPattern = osDetailEndpointPatternCache.get(patternCacheKey);
-    const overrideTemplate = resolveValidatedOsDetailOverrideUrl();
+    let overrideTemplate = resolveValidatedOsDetailOverrideUrl();
+    if (panelDoc.customized && panelDoc.box.os_detail_url) {
+      const check = validateSafeExternalPanelUrl(panelDoc.box.os_detail_url, {
+        allowEmpty: true,
+        allowTemplatePlaceholders: true,
+      });
+      if (check.ok && check.value) {
+        overrideTemplate = check.value;
+      }
+    }
+    const overrideDetailMethod = panelDoc.customized ? panelDoc.box.os_detail_method : 'GET';
+    const overrideDetailBodyJson = panelDoc.customized ? panelDoc.box.os_detail_body_json : '';
+
     const principalDisabled = Boolean(
       cachedPattern &&
         cachedPattern.expiresAt > now &&
@@ -3370,7 +3547,14 @@ export async function fetchMicroWorkOsDetailById(
     let abortedSession = false;
 
     if (!hasFreshDetailCache && !principalDisabled) {
-      const specs = buildOsDetailRequestSpecs(baseUrl, resolvedOsId, companyIdNum, overrideTemplate);
+      const specs = buildOsDetailRequestSpecs(
+        baseUrl,
+        resolvedOsId,
+        companyIdNum,
+        overrideTemplate,
+        overrideDetailMethod,
+        overrideDetailBodyJson
+      );
       const workingIdx =
         cachedPattern && cachedPattern.expiresAt > now && typeof cachedPattern.patternIndex === 'number'
           ? cachedPattern.patternIndex
@@ -3462,6 +3646,13 @@ export async function fetchMicroWorkOsDetailById(
         dbSecretValue: row?.secretValue,
         baseToken,
         cookie,
+        customHeaders: detailCustomHeaders,
+        ...(panelDoc.customized
+          ? {
+              apontamentosUrlTemplate: panelDoc.box.apontamentos_url,
+              apontamentosMethod: panelDoc.box.apontamentos_method,
+            }
+          : {}),
       });
       if (apontRes.authError || apontRes.conflict) {
         abortedSession = true;
@@ -3911,19 +4102,29 @@ export async function fetchMicroWorkConsultores(
 
     try {
       await ensureDatabaseSeeded();
-      const row = await getIntegrationRow('microwork');
+      const [row, panelDoc, panelSecrets] = await Promise.all([
+        getIntegrationRow('microwork'),
+        getStoredPanelModulesDocument(),
+        getStoredPanelSecrets(),
+      ]);
       const config = safeJsonParse<StoredMicroWorkConfig>(row?.configJson, {
         endpoint_url: DEFAULT_MICROWORK_BASE_URL,
         schema: DEFAULT_MICROWORK_SCHEMA,
       });
 
       const baseUrl = normalizeMicroWorkBaseUrl(
-        process.env.MICROWORK_BASE_URL?.trim() || config.endpoint_url
+        (panelDoc.customized ? panelDoc.box.base_url : '') ||
+          process.env.MICROWORK_BASE_URL?.trim() ||
+          config.endpoint_url
       );
-      const schema = normalizeMicroWorkSchema(process.env.MICROWORK_SCHEMA?.trim() || config.schema);
+      const schema = normalizeMicroWorkSchema(
+        (panelDoc.customized ? panelDoc.box.schema : '') ||
+          process.env.MICROWORK_SCHEMA?.trim() ||
+          config.schema
+      );
       const baseToken = normalizeBearerToken(process.env.MICROWORK_TOKEN || row?.secretValue || '');
       const token = getEffectiveMicroWorkToken(row?.secretValue);
-      const cookie = sanitizeMicroWorkCookie(process.env.MICROWORK_COOKIE);
+      const cookie = sanitizeMicroWorkCookie(panelSecrets.cookie || process.env.MICROWORK_COOKIE);
 
       if (!token && !cookie) {
         return buildFallbackResult(
@@ -3932,26 +4133,62 @@ export async function fetchMicroWorkConsultores(
       }
 
       const schemaHeader = schema;
+      const consultoresUrlCheck =
+        panelDoc.customized && panelDoc.box.consultores_url
+          ? validateSafeExternalPanelUrl(panelDoc.box.consultores_url, { allowEmpty: false })
+          : null;
+      const consultoresBaseUrl =
+        consultoresUrlCheck?.ok
+          ? consultoresUrlCheck.value
+          : `${baseUrl}/api/utilitario/pessoa/pesquisarpessoas`;
+      const consultoresMethod = panelDoc.customized ? panelDoc.box.consultores_method : 'POST';
+      const consultoresHeadersCheck = panelDoc.customized
+        ? parseAndValidateHeadersJson(panelDoc.box.grid_headers_json)
+        : null;
+      const consultoresCustomHeaders = consultoresHeadersCheck?.ok
+        ? consultoresHeadersCheck.headers
+        : {};
+
+      let consultoresPayload: unknown = {
+        Limite: 50,
+        Filtro: cleanFiltro || '',
+        ListaIdPessoaFuncionarioTipoAtuacao: [3],
+      };
+      if (panelDoc.customized && panelDoc.box.consultores_body_json.trim()) {
+        try {
+          consultoresPayload = interpolateJsonTemplate(panelDoc.box.consultores_body_json, {
+            filtro: cleanFiltro || '',
+          });
+        } catch {
+          // fallback ao objeto padrão
+        }
+      }
+
+      const consultoresTargetUrl =
+        consultoresMethod === 'GET'
+          ? appendJsonParamsToUrl(consultoresBaseUrl, consultoresPayload)
+          : consultoresBaseUrl;
+      const consultoresBody =
+        consultoresMethod === 'POST' ? JSON.stringify(consultoresPayload) : undefined;
 
       const { resp, rawText } = await executeQueuedMicroWorkRequest({
-        url: `${baseUrl}/api/utilitario/pessoa/pesquisarpessoas`,
-        method: 'POST',
+        url: consultoresTargetUrl,
+        method: consultoresMethod,
         timeoutMs: 10000,
         logContext: 'pesquisarpessoas:consultores',
         baseToken,
         dbSecretValue: row?.secretValue,
-        body: JSON.stringify({
-          Limite: 50,
-          Filtro: cleanFiltro || '',
-          ListaIdPessoaFuncionarioTipoAtuacao: [3],
-        }),
+        ...(consultoresBody !== undefined ? { body: consultoresBody } : {}),
         buildHeaders: (effectiveToken) => {
           const reqHeaders: Record<string, string> = {
             Accept: 'application/json, text/plain, */*',
-            'Content-Type': 'application/json; charset=UTF-8',
+            ...(consultoresMethod === 'POST'
+              ? { 'Content-Type': 'application/json; charset=UTF-8' }
+              : {}),
             Origin: 'https://microworkcloud.com.br',
             Referer: 'https://microworkcloud.com.br/cloud/',
             'x-schema': schemaHeader,
+            ...consultoresCustomHeaders,
           };
           const tok = effectiveToken || token;
           if (tok) reqHeaders.Authorization = `Bearer ${tok}`;

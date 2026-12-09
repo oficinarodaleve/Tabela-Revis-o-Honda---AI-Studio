@@ -5,10 +5,12 @@ import {
   fetchPanelStatus,
   unlockPanelWithPassword,
 } from "../utils/panelAuth";
+import type { PanelPageSeoConfig } from "../types";
 
 export interface PanelLockScreenProps {
   title: string;
   logoUrl?: string;
+  seoConfig?: PanelPageSeoConfig | null;
   onUnlocked: () => void;
 }
 
@@ -50,7 +52,7 @@ function RodaleveBrandFallback() {
   );
 }
 
-export function PanelLockScreen({ title, logoUrl, onUnlocked }: PanelLockScreenProps) {
+export function PanelLockScreen({ title, logoUrl, seoConfig, onUnlocked }: PanelLockScreenProps) {
   const [checking, setChecking] = useState(true);
   const [isSetupMode, setIsSetupMode] = useState(false);
   const [password, setPassword] = useState("");
@@ -67,7 +69,7 @@ export function PanelLockScreen({ title, logoUrl, onUnlocked }: PanelLockScreenP
 
   useEffect(() => {
     let active = true;
-    document.title = `${title} | Rodaleve`;
+    document.title = seoConfig?.meta_title?.trim() || `${title} | Rodaleve`;
 
     const check = async () => {
       try {
@@ -90,7 +92,7 @@ export function PanelLockScreen({ title, logoUrl, onUnlocked }: PanelLockScreenP
     return () => {
       active = false;
     };
-  }, [onUnlocked, title]);
+  }, [onUnlocked, seoConfig?.meta_title, title]);
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();

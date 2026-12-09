@@ -1,7 +1,21 @@
-import type { FaqItem, MotoModel, SeoSettings, UnitLocation } from '../types.ts';
+import type {
+  DomainConfig,
+  DomainDnsStatus,
+  DomainType,
+  FaqItem,
+  MotoModel,
+  SeoSettings,
+  UnitLocation,
+} from '../types.ts';
 
 export const DEFAULT_PUBLIC_ORIGIN = 'https://oficinarodaleve.ai.studio';
 export const LEGACY_CANONICAL_HOST = 'revisoes.rodaleve.com.br';
+
+export const DEFAULT_DOMAIN_CONFIG: DomainConfig = {
+  custom_domain: '',
+  domain_type: 'subdomain',
+  enabled: false,
+};
 
 const DAY_ORDER = ['Mo', 'Tu', 'We', 'Th', 'Fr', 'Sa', 'Su'] as const;
 const DAY_SCHEMA_MAP: Record<(typeof DAY_ORDER)[number], string> = {
@@ -13,6 +27,79 @@ const DAY_SCHEMA_MAP: Record<(typeof DAY_ORDER)[number], string> = {
   Sa: 'Saturday',
   Su: 'Sunday',
 };
+
+const BR_SECOND_LEVEL_TLDS = new Set([
+  'adm',
+  'adv',
+  'agr',
+  'am',
+  'arq',
+  'art',
+  'ato',
+  'b',
+  'bio',
+  'blog',
+  'bmd',
+  'cim',
+  'cng',
+  'cnt',
+  'com',
+  'coop',
+  'ecn',
+  'eco',
+  'edu',
+  'emp',
+  'eng',
+  'esp',
+  'etc',
+  'eti',
+  'far',
+  'flog',
+  'fm',
+  'fnd',
+  'fot',
+  'fst',
+  'g12',
+  'ggf',
+  'gov',
+  'imb',
+  'ind',
+  'inf',
+  'jor',
+  'jus',
+  'leg',
+  'lel',
+  'mat',
+  'med',
+  'mil',
+  'mp',
+  'mus',
+  'net',
+  'nom',
+  'not',
+  'ntr',
+  'odo',
+  'org',
+  'ppg',
+  'pro',
+  'psc',
+  'psi',
+  'qsl',
+  'radio',
+  'rec',
+  'slg',
+  'srv',
+  'taxi',
+  'teo',
+  'tmp',
+  'trd',
+  'tur',
+  'tv',
+  'vet',
+  'vlog',
+  'wiki',
+  'zlg',
+]);
 
 export interface OpeningHoursSpecificationNode {
   '@type': 'OpeningHoursSpecification';
@@ -26,10 +113,136 @@ export function isBase64DataImage(value?: string | null): boolean {
   return trimmed.startsWith('data:image/') || trimmed.startsWith('data:');
 }
 
+export function extractHostnameFromDomainInput(raw?: string | null): string {
+  const trimmed = String(raw || '').trim();
+  if (!trimmed) return '';
+  try {
+    const withProto = /^https?:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`;
+    const parsed = new URL(withProto);
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return '';
+    return parsed.hostname.toLowerCase().replace(/\.+$/, '');
+  } catch {
+    return '';
+  }
+}
+
+export function isValidPublicDomainHostname(hostname: string): boolean {
+  const host = String(hostname || '').trim().toLowerCase().replace(/\.+$/, '');
+  if (!host || host.length > 253) return false;
+  if (host === 'localhost' || host.includes(':')) return false;
+  if (/^\d{1,3}(?:\.\d{1,3}){3}$/.test(host)) return false;
+  if (
+    host.endsWith('.local') ||
+    host.endsWith('.internal') ||
+    host.endsWith('.localhost') ||
+    host.endsWith('.arpa') ||
+    host.endsWith('.lan') ||
+    host.endsWith('.home')
+  ) {
+    return false;
+  }
+
+  const labels = host.split('.');
+  if (labels.length < 2) return false;
+
+  for (const label of labels) {
+    if (!label || label.length > 63) return false;
+    if (!/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(label)) return false;
+  }
+
+  const tld = labels[labels.length - 1];
+  if (!(/^[a-z]{2,}$/.test(tld) || /^xn--[a-z0-9-]+$/.test(tld))) {
+    return false;
+  }
+
+  return true;
+}
+
+export function normalizeCustomDomainUrl(raw?: string | null): string {
+  const hostname = extractHostnameFromDomainInput(raw);
+  if (!hostname || !isValidPublicDomainHostname(hostname)) return '';
+  return `https://${hostname}`;
+}
+
+export function inferDomainType(rawOrHostname?: string | null): DomainType {
+  const hostname = extractHostnameFromDomainInput(rawOrHostname);
+  if (!hostname) return 'subdomain';
+  const parts = hostname.split('.');
+  if (parts.length <= 2) return 'root';
+  if (
+    parts.length === 3 &&
+    parts[2] === 'br' &&
+    BR_SECOND_LEVEL_TLDS.has(parts[1])
+  ) {
+    return 'root';
+  }
+  if (
+    parts.length === 3 &&
+    parts[2] === 'uk' &&
+    (parts[1] === 'co' || parts[1] === 'org' || parts[1] === 'gov')
+  ) {
+    return 'root';
+  }
+  return 'subdomain';
+}
+
+export function extractSubdomainHostLabel(
+  rawOrHostname?: string | null,
+  domainType?: DomainType
+): string {
+  const hostname = extractHostnameFromDomainInput(rawOrHostname);
+  const resolvedType = domainType || inferDomainType(hostname);
+  if (resolvedType === 'root') return '@';
+  if (!hostname) return 'revisao';
+
+  const parts = hostname.split('.');
+  const isTwoPartRegistry =
+    parts.length >= 3 &&
+    ((parts[parts.length - 1] === 'br' && BR_SECOND_LEVEL_TLDS.has(parts[parts.length - 2])) ||
+      (parts[parts.length - 1] === 'uk' &&
+        (parts[parts.length - 2] === 'co' || parts[parts.length - 2] === 'org')));
+
+  const rootLabelCount = isTwoPartRegistry ? 3 : 2;
+  if (parts.length <= rootLabelCount) return '@';
+  return parts.slice(0, parts.length - rootLabelCount).join('.');
+}
+
+export function normalizeDomainConfig(raw?: Partial<DomainConfig> | null): DomainConfig {
+  const customDomainRaw = typeof raw?.custom_domain === 'string' ? raw.custom_domain.trim() : '';
+  const normalizedUrl = normalizeCustomDomainUrl(customDomainRaw);
+  const domainType: DomainType =
+    raw?.domain_type === 'root' || raw?.domain_type === 'subdomain'
+      ? raw.domain_type
+      : inferDomainType(normalizedUrl || customDomainRaw);
+  const status: DomainDnsStatus | undefined =
+    raw?.last_status === 'connected' ||
+    raw?.last_status === 'propagating' ||
+    raw?.last_status === 'not_configured'
+      ? raw.last_status
+      : undefined;
+
+  return {
+    custom_domain: normalizedUrl || customDomainRaw,
+    domain_type: domainType,
+    enabled: Boolean(raw?.enabled),
+    last_checked_at: typeof raw?.last_checked_at === 'string' ? raw.last_checked_at : undefined,
+    last_status: status,
+    last_status_detail:
+      typeof raw?.last_status_detail === 'string' ? raw.last_status_detail : undefined,
+  };
+}
+
 export function resolveCanonicalBaseUrl(
-  seo?: Pick<SeoSettings, 'canonical_url'> | null,
+  seo?: Pick<SeoSettings, 'canonical_url' | 'domain_config'> | null,
   currentOrigin?: string
 ): string {
+  if (seo?.domain_config?.enabled && seo.domain_config.custom_domain) {
+    const officialCustom = normalizeCustomDomainUrl(seo.domain_config.custom_domain);
+    if (officialCustom) {
+      return officialCustom;
+    }
+  }
+
   const rawCanonical = (seo?.canonical_url || '').trim();
   if (rawCanonical) {
     try {
@@ -385,6 +598,48 @@ export function buildSyncedSitemapXml(
     '  </url>',
     '</urlset>',
   ].join('\n');
+}
+
+export function applyOfficialDomainToSeo(
+  seo: SeoSettings,
+  nextDomainConfig: DomainConfig,
+  fallbackOrigin?: string
+): SeoSettings {
+  const normalizedDomain = normalizeDomainConfig(nextDomainConfig);
+  const customOfficial = normalizedDomain.enabled
+    ? normalizeCustomDomainUrl(normalizedDomain.custom_domain)
+    : '';
+
+  const fallbackSafe =
+    fallbackOrigin &&
+    /^https?:\/\//i.test(fallbackOrigin) &&
+    !/^https?:\/\/(?:localhost|127\.0\.0\.1)(?::\d+)?$/i.test(fallbackOrigin)
+      ? fallbackOrigin.replace(/\/+$/, '')
+      : DEFAULT_PUBLIC_ORIGIN;
+
+  let nextCanonical = (seo.canonical_url || '').trim();
+  if (customOfficial) {
+    nextCanonical = customOfficial;
+  } else {
+    const prevCustom = normalizeCustomDomainUrl(seo.domain_config?.custom_domain || '');
+    const prevCanonical = normalizeCustomDomainUrl(seo.canonical_url || '');
+    if (!prevCanonical || (prevCustom && prevCanonical === prevCustom)) {
+      nextCanonical = fallbackSafe;
+    }
+  }
+
+  const effectiveBase = resolveCanonicalBaseUrl(
+    { canonical_url: nextCanonical, domain_config: normalizedDomain },
+    fallbackSafe
+  );
+
+  return {
+    ...seo,
+    domain_config: normalizedDomain,
+    canonical_url: nextCanonical,
+    robots_txt: buildSyncedRobotsTxt(effectiveBase, seo.robots_txt),
+    sitemap_xml: buildSyncedSitemapXml(effectiveBase, seo.sitemap_xml),
+  };
 }
 
 function formatCitiesPt(units: UnitLocation[]): string {

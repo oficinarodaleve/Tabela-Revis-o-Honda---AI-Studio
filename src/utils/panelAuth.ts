@@ -40,9 +40,13 @@ export function clearPanelToken(): void {
   setPanelUnlockedHint(false);
 }
 
+import type { PublicPanelSeoConfig } from '../types';
+
 export interface PanelStatusResponse {
   configured: boolean;
   unlocked: boolean;
+  lockEnabled?: boolean;
+  panelModules?: PublicPanelSeoConfig;
   token?: string;
 }
 

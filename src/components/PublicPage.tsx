@@ -85,16 +85,20 @@ import {
   saveLocalVisualConfig,
 } from '../utils/visualBuilder';
 import {
+  ensureEarlyTrackingQueues,
   initAllTrackingPixels,
   trackAllPixelsLeadContact,
+  trackAllPixelsPageView,
   trackAllPixelsViewContent,
 } from '../utils/metaPixel';
 import {
   captureSessionAttribution,
+  isAdminTelemetryBlocked,
   trackClickAnalyticsEvent,
 } from '../utils/clickAnalytics';
 import { classifyModel3dSource } from '../utils/model3d';
 import { parseModel360Images } from '../utils/model360';
+import { resolveCanonicalBaseUrl } from '../utils/seoSchema';
 import { CookieConsentBanner, triggerOpenCookieBanner } from './CookieConsentBanner';
 import { ErrorBoundary } from './ErrorBoundary';
 import { FloatingWhatsApp } from './FloatingWhatsApp';
@@ -504,14 +508,46 @@ export function PublicPage({
     return () => observer.disconnect();
   }, [shouldMountUnits]);
 
-  // Captura origem/UTM da sessão na entrada do visitante
+  // Captura origem/UTM da sessão na entrada do visitante e dispara PageView unificado
   useEffect(() => {
-    captureSessionAttribution();
-  }, []);
+    if (isEditMode || activeHtmlEditMode || isAdminLoggedIn || isAdminTelemetryBlocked()) return;
+    ensureEarlyTrackingQueues(data.seo, data.tracking_config);
+    const attr = captureSessionAttribution();
+    const resolvedPath =
+      currentPath || (typeof window !== 'undefined' ? window.location.pathname : '/') || '/';
+    trackAllPixelsPageView(
+      data.seo,
+      {
+        page_path: resolvedPath,
+        page_title: typeof document !== 'undefined' ? document.title : '',
+        utm_source: attr.utmSource,
+        utm_medium: attr.utmMedium,
+        utm_campaign: attr.utmCampaign,
+        utm_content: attr.utmContent,
+        traffic_channel: attr.channel,
+        referrer:
+          typeof document !== 'undefined' && document.referrer
+            ? document.referrer
+            : attr.referrerHost,
+      },
+      data.tracking_config
+    );
+    trackClickAnalyticsEvent({
+      eventType: 'page_view',
+      pagePath: resolvedPath,
+    });
+  }, [
+    currentPath,
+    data.seo,
+    data.tracking_config,
+    isEditMode,
+    activeHtmlEditMode,
+    isAdminLoggedIn,
+  ]);
 
   // Pixels, Tags (GTM, GA4, Google Ads, Meta Pixel, TikTok Pixel): adiado até 1ª interação ou pós-carga para priorizar LCP mobile
   useEffect(() => {
-    if (isEditMode) return;
+    if (isEditMode || activeHtmlEditMode || isAdminLoggedIn || isAdminTelemetryBlocked()) return;
     let triggered = false;
     let timerId: number | null = null;
     const cleanupListeners = () => {
@@ -547,7 +583,7 @@ export function PublicPage({
         window.clearTimeout(timerId);
       }
     };
-  }, [data.seo, data.tracking_config, isEditMode]);
+  }, [data.seo, data.tracking_config, isEditMode, activeHtmlEditMode, isAdminLoggedIn]);
 
   // Glassmorphism scroll shadow + scroll-spy batido via requestAnimationFrame (evita forced reflow)
   useEffect(() => {
@@ -1400,20 +1436,73 @@ export function PublicPage({
     [visibleRevisionTabs, activeRevisionIndex]
   );
 
+  const resolveModelRevisionValue = useCallback(
+    (model: MotoModel, revNum: number): number => {
+      const tmoMatch = (data.revision_tmo || []).find(
+        (row) => row.model_id === model.id && row.revision_number === revNum
+      );
+      const summary = computeModelRevision(
+        model.id,
+        revNum,
+        data.revision_parts || [],
+        partsMap,
+        model.labor_price,
+        {
+          oilLiters: model.oil_liters,
+          oilSaleMode: model.oil_sale_mode,
+          tmoHours: tmoMatch?.tmo_hours ?? null,
+        }
+      );
+      return summary.totalWithOptionals || summary.totalWithoutOptionals;
+    },
+    [data.revision_parts, data.revision_tmo, partsMap]
+  );
+
   const selectRevisionTab = useCallback(
     (tab: (typeof visibleRevisionTabs)[number]) => {
       setSelectedRevision(tab.revision_number);
       setIsRevisionDropdownOpen(false);
+      if (isEditMode || activeHtmlEditMode || isAdminLoggedIn || isAdminTelemetryBlocked()) {
+        return;
+      }
+      const activeModel =
+        (data.models || []).find((m) => m.id === lastActiveModelIdRef.current) ||
+        data.models?.[0];
+      const activeValue = activeModel
+        ? resolveModelRevisionValue(activeModel, tab.revision_number)
+        : undefined;
       trackAllPixelsViewContent(
         data.seo,
         {
-          content_name: tab.label,
-          content_category: 'Revisão Programada',
+          content_name: activeModel ? `Honda ${activeModel.name}` : tab.label,
+          content_category: tab.label,
+          revision_label: tab.label,
+          segment_name: activeModel
+            ? segmentNameMap[activeModel.segment_slug] || 'Revisão Programada'
+            : 'Revisão Programada',
+          ...(activeModel ? { content_ids: [String(activeModel.id)] } : {}),
+          ...(activeValue !== undefined ? { value: activeValue } : {}),
+          revision_number: tab.revision_number,
         },
         data.tracking_config
       );
+      trackClickAnalyticsEvent({
+        eventType: 'model_view',
+        modelId: activeModel?.id ?? null,
+        modelName: activeModel ? `Honda ${activeModel.name}` : tab.label,
+        revisionNumber: tab.revision_number,
+      });
     },
-    [data.seo, data.tracking_config]
+    [
+      data.seo,
+      data.tracking_config,
+      data.models,
+      segmentNameMap,
+      resolveModelRevisionValue,
+      isEditMode,
+      activeHtmlEditMode,
+      isAdminLoggedIn,
+    ]
   );
 
   const stepRevision = useCallback(
@@ -1595,6 +1684,48 @@ export function PublicPage({
     }
   }, [activeCarouselModelId]);
 
+  useEffect(() => {
+    const q = searchQuery.trim();
+    if (q.length < 2) return;
+    if (isEditMode || activeHtmlEditMode || isAdminLoggedIn || isAdminTelemetryBlocked()) return;
+    const matchedEntry = computedModels[0];
+    if (!matchedEntry) return;
+    const timer = window.setTimeout(() => {
+      const modelValue =
+        matchedEntry.summary.totalWithOptionals || matchedEntry.summary.totalWithoutOptionals;
+      trackAllPixelsViewContent(
+        data.seo,
+        {
+          content_name: `Honda ${matchedEntry.model.name}`,
+          content_category: revisionLabel,
+          revision_label: revisionLabel,
+          search_query: q,
+          content_ids: [String(matchedEntry.model.id)],
+          value: modelValue,
+          revision_number: selectedRevision,
+        },
+        data.tracking_config
+      );
+      trackClickAnalyticsEvent({
+        eventType: 'model_view',
+        modelId: matchedEntry.model.id,
+        modelName: `Honda ${matchedEntry.model.name}`,
+        revisionNumber: selectedRevision,
+      });
+    }, 650);
+    return () => window.clearTimeout(timer);
+  }, [
+    searchQuery,
+    computedModels,
+    revisionLabel,
+    selectedRevision,
+    data.seo,
+    data.tracking_config,
+    isEditMode,
+    activeHtmlEditMode,
+    isAdminLoggedIn,
+  ]);
+
   const scrollCarouselToIndex = useCallback(
     (idx: number, behavior: ScrollBehavior = 'smooth') => {
       const maxIdx = Math.max(0, computedModels.length - 1);
@@ -1617,8 +1748,31 @@ export function PublicPage({
     (direction: -1 | 1) => {
       if (computedModels.length <= 1) return;
       const nextIdx = Math.max(0, Math.min(computedModels.length - 1, safeCarouselIndex + direction));
-      const targetModel = computedModels[nextIdx]?.model;
-      if (targetModel && !isEditMode && !activeHtmlEditMode && nextIdx !== safeCarouselIndex) {
+      const targetEntry = computedModels[nextIdx];
+      const targetModel = targetEntry?.model;
+      if (
+        targetModel &&
+        nextIdx !== safeCarouselIndex &&
+        !isEditMode &&
+        !activeHtmlEditMode &&
+        !isAdminLoggedIn &&
+        !isAdminTelemetryBlocked()
+      ) {
+        const modelValue =
+          targetEntry.summary.totalWithOptionals || targetEntry.summary.totalWithoutOptionals;
+        trackAllPixelsViewContent(
+          data.seo,
+          {
+            content_name: `Honda ${targetModel.name}`,
+            content_category: revisionLabel,
+            revision_label: revisionLabel,
+            segment_name: segmentNameMap[targetModel.segment_slug] || 'Honda',
+            content_ids: [String(targetModel.id)],
+            value: modelValue,
+            revision_number: selectedRevision,
+          },
+          data.tracking_config
+        );
         trackClickAnalyticsEvent({
           eventType: 'model_view',
           modelId: targetModel.id,
@@ -1634,7 +1788,12 @@ export function PublicPage({
       scrollCarouselToIndex,
       isEditMode,
       activeHtmlEditMode,
+      isAdminLoggedIn,
       selectedRevision,
+      revisionLabel,
+      data.seo,
+      data.tracking_config,
+      segmentNameMap,
     ]
   );
 
@@ -1660,8 +1819,30 @@ export function PublicPage({
       );
       setActiveCarouselIndex((curr) => {
         if (curr !== nextIdx) {
-          const swipedModel = computedModels[nextIdx]?.model;
-          if (swipedModel && !isEditMode && !activeHtmlEditMode) {
+          const swipedEntry = computedModels[nextIdx];
+          const swipedModel = swipedEntry?.model;
+          if (
+            swipedModel &&
+            !isEditMode &&
+            !activeHtmlEditMode &&
+            !isAdminLoggedIn &&
+            !isAdminTelemetryBlocked()
+          ) {
+            const modelValue =
+              swipedEntry.summary.totalWithOptionals || swipedEntry.summary.totalWithoutOptionals;
+            trackAllPixelsViewContent(
+              data.seo,
+              {
+                content_name: `Honda ${swipedModel.name}`,
+                content_category: revisionLabel,
+                revision_label: revisionLabel,
+                segment_name: segmentNameMap[swipedModel.segment_slug] || 'Honda',
+                content_ids: [String(swipedModel.id)],
+                value: modelValue,
+                revision_number: selectedRevision,
+              },
+              data.tracking_config
+            );
             trackClickAnalyticsEvent({
               eventType: 'model_view',
               modelId: swipedModel.id,
@@ -1673,7 +1854,17 @@ export function PublicPage({
         return curr === nextIdx ? curr : nextIdx;
       });
     });
-  }, [computedModels, isEditMode, activeHtmlEditMode, selectedRevision]);
+  }, [
+    computedModels,
+    isEditMode,
+    activeHtmlEditMode,
+    isAdminLoggedIn,
+    selectedRevision,
+    revisionLabel,
+    data.seo,
+    data.tracking_config,
+    segmentNameMap,
+  ]);
 
   useEffect(() => {
     const syncSlidePosition = () => {
@@ -1738,24 +1929,33 @@ export function PublicPage({
       const id = Number(modelIdStr);
       if (!id) return;
       const matchedModel = orderedModels.find((m) => m.id === id);
-      if (matchedModel) {
+      if (
+        matchedModel &&
+        !isEditMode &&
+        !activeHtmlEditMode &&
+        !isAdminLoggedIn &&
+        !isAdminTelemetryBlocked()
+      ) {
+        const modelValue = resolveModelRevisionValue(matchedModel, selectedRevision);
         trackAllPixelsViewContent(
           data.seo,
           {
-            content_name: matchedModel.name,
-            content_category: segmentNameMap[matchedModel.segment_slug] || 'Honda',
+            content_name: `Honda ${matchedModel.name}`,
+            content_category: revisionLabel,
+            revision_label: revisionLabel,
+            segment_name: segmentNameMap[matchedModel.segment_slug] || 'Honda',
             content_ids: [String(matchedModel.id)],
+            value: modelValue,
+            revision_number: selectedRevision,
           },
           data.tracking_config
         );
-        if (!isEditMode && !activeHtmlEditMode) {
-          trackClickAnalyticsEvent({
-            eventType: 'model_view',
-            modelId: matchedModel.id,
-            modelName: `Honda ${matchedModel.name}`,
-            revisionNumber: selectedRevision,
-          });
-        }
+        trackClickAnalyticsEvent({
+          eventType: 'model_view',
+          modelId: matchedModel.id,
+          modelName: `Honda ${matchedModel.name}`,
+          revisionNumber: selectedRevision,
+        });
       }
       pendingJumpModelIdRef.current = id;
       setHeroTab('tabela');
@@ -1789,10 +1989,13 @@ export function PublicPage({
       data.seo,
       data.tracking_config,
       segmentNameMap,
+      resolveModelRevisionValue,
       scrollCarouselToIndex,
       isEditMode,
       activeHtmlEditMode,
+      isAdminLoggedIn,
       selectedRevision,
+      revisionLabel,
     ]
   );
 
@@ -1808,10 +2011,32 @@ export function PublicPage({
       setHeroTab('tabela');
       setTimeout(() => scrollToSection('perguntas-frequentes'), 40);
     } else if (target === 'unidades') {
-      if (!isEditMode && !activeHtmlEditMode) {
+      if (!isEditMode && !activeHtmlEditMode && !isAdminLoggedIn && !isAdminTelemetryBlocked()) {
+        const activeEntry = computedModels[safeCarouselIndex] ?? null;
+        const activeValue = activeEntry
+          ? activeEntry.summary.totalWithOptionals || activeEntry.summary.totalWithoutOptionals
+          : undefined;
+        trackAllPixelsLeadContact(
+          data.seo,
+          {
+            content_name: activeEntry
+              ? `Honda ${activeEntry.model.name}`
+              : 'Menu: Unidades e Como Chegar',
+            content_category: 'Unidades',
+            model_name: activeEntry ? `Honda ${activeEntry.model.name}` : 'Geral',
+            revision: revisionLabel,
+            revision_number: selectedRevision,
+            unit_name: data.seo?.units?.[0]?.name || 'Unidades Rodaleve',
+            ...(activeValue !== undefined ? { value: activeValue } : {}),
+            event_category: 'Como Chegar',
+          },
+          data.tracking_config
+        );
         trackClickAnalyticsEvent({
           eventType: 'units_click',
-          modelName: 'Menu: Unidades',
+          modelId: activeEntry?.model.id ?? null,
+          modelName: activeEntry ? `Honda ${activeEntry.model.name}` : 'Menu: Unidades',
+          revisionNumber: selectedRevision,
         });
       }
       scrollToSection('unidades');
@@ -2642,10 +2867,42 @@ export function PublicPage({
                       <button
                         type="button"
                         onClick={() => {
-                          if (!isEditMode && !activeHtmlEditMode) {
+                          if (
+                            !isEditMode &&
+                            !activeHtmlEditMode &&
+                            !isAdminLoggedIn &&
+                            !isAdminTelemetryBlocked()
+                          ) {
+                            const activeEntry = computedModels[safeCarouselIndex] ?? null;
+                            const activeValue = activeEntry
+                              ? activeEntry.summary.totalWithOptionals ||
+                                activeEntry.summary.totalWithoutOptionals
+                              : undefined;
+                            trackAllPixelsLeadContact(
+                              data.seo,
+                              {
+                                content_name: activeEntry
+                                  ? `Honda ${activeEntry.model.name}`
+                                  : 'Atalho: Unidades e Como Chegar',
+                                content_category: 'Unidades',
+                                model_name: activeEntry
+                                  ? `Honda ${activeEntry.model.name}`
+                                  : 'Geral',
+                                revision: revisionLabel,
+                                revision_number: selectedRevision,
+                                unit_name: data.seo?.units?.[0]?.name || 'Unidades Rodaleve',
+                                ...(activeValue !== undefined ? { value: activeValue } : {}),
+                                event_category: 'Como Chegar',
+                              },
+                              data.tracking_config
+                            );
                             trackClickAnalyticsEvent({
                               eventType: 'units_click',
-                              modelName: 'Atalho: Unidades e Como Chegar',
+                              modelId: activeEntry?.model.id ?? null,
+                              modelName: activeEntry
+                                ? `Honda ${activeEntry.model.name}`
+                                : 'Atalho: Unidades e Como Chegar',
+                              revisionNumber: selectedRevision,
                             });
                           }
                           scrollToSection('unidades');
@@ -2664,7 +2921,39 @@ export function PublicPage({
                   <div className="no-scrollbar flex max-w-full items-center gap-1.5 overflow-x-auto">
                     <button
                       type="button"
-                      onClick={() => setSelectedSegment('all')}
+                      onClick={() => {
+                        setSelectedSegment('all');
+                        if (
+                          !isEditMode &&
+                          !activeHtmlEditMode &&
+                          !isAdminLoggedIn &&
+                          !isAdminTelemetryBlocked()
+                        ) {
+                          const firstModel = orderedModels[0];
+                          const firstVal = firstModel
+                            ? resolveModelRevisionValue(firstModel, selectedRevision)
+                            : undefined;
+                          trackAllPixelsViewContent(
+                            data.seo,
+                            {
+                              content_name: firstModel ? `Honda ${firstModel.name}` : 'Todos os Modelos',
+                              content_category: revisionLabel,
+                              revision_label: revisionLabel,
+                              segment_name: 'Todos os Modelos',
+                              ...(firstModel ? { content_ids: [String(firstModel.id)] } : {}),
+                              ...(firstVal !== undefined ? { value: firstVal } : {}),
+                              revision_number: selectedRevision,
+                            },
+                            data.tracking_config
+                          );
+                          trackClickAnalyticsEvent({
+                            eventType: 'model_view',
+                            modelId: firstModel?.id ?? null,
+                            modelName: 'Categoria: Todos os modelos',
+                            revisionNumber: selectedRevision,
+                          });
+                        }
+                      }}
                       className={`shrink-0 whitespace-nowrap rounded-full px-3 py-1 text-xs font-semibold transition-colors ${
                         selectedSegment === 'all'
                           ? 'border border-ink bg-ink text-on-ink'
@@ -2685,14 +2974,42 @@ export function PublicPage({
                         type="button"
                         onClick={() => {
                           setSelectedSegment(seg.slug);
-                          trackAllPixelsViewContent(
-                            data.seo,
-                            {
-                              content_name: seg.name,
-                              content_category: 'Segmento',
-                            },
-                            data.tracking_config
-                          );
+                          if (
+                            !isEditMode &&
+                            !activeHtmlEditMode &&
+                            !isAdminLoggedIn &&
+                            !isAdminTelemetryBlocked()
+                          ) {
+                            const firstSegModel = orderedModels.find(
+                              (m) => m.segment_slug === seg.slug
+                            );
+                            const segValue = firstSegModel
+                              ? resolveModelRevisionValue(firstSegModel, selectedRevision)
+                              : undefined;
+                            trackAllPixelsViewContent(
+                              data.seo,
+                              {
+                                content_name: firstSegModel
+                                  ? `Honda ${firstSegModel.name}`
+                                  : seg.name,
+                                content_category: revisionLabel,
+                                revision_label: revisionLabel,
+                                segment_name: seg.name,
+                                ...(firstSegModel
+                                  ? { content_ids: [String(firstSegModel.id)] }
+                                  : {}),
+                                ...(segValue !== undefined ? { value: segValue } : {}),
+                                revision_number: selectedRevision,
+                              },
+                              data.tracking_config
+                            );
+                            trackClickAnalyticsEvent({
+                              eventType: 'model_view',
+                              modelId: firstSegModel?.id ?? null,
+                              modelName: `Categoria: ${seg.name}`,
+                              revisionNumber: selectedRevision,
+                            });
+                          }
                         }}
                         className={`shrink-0 whitespace-nowrap rounded-full px-3 py-1 text-xs font-semibold transition-colors ${
                           selectedSegment === seg.slug
@@ -3315,15 +3632,26 @@ export function PublicPage({
                                       type="button"
                                       onClick={() => {
                                         if (isEditMode) return;
-                                        trackAllPixelsLeadContact(
-                                          data.seo,
-                                          {
-                                            content_name: model.name,
-                                            content_category: revisionLabel,
-                                          },
-                                          data.tracking_config
-                                        );
-                                        if (!activeHtmlEditMode) {
+                                        if (
+                                          !activeHtmlEditMode &&
+                                          !isAdminLoggedIn &&
+                                          !isAdminTelemetryBlocked()
+                                        ) {
+                                          trackAllPixelsLeadContact(
+                                            data.seo,
+                                            {
+                                              content_name: `Honda ${model.name}`,
+                                              content_category: revisionLabel,
+                                              model_name: `Honda ${model.name}`,
+                                              revision: revisionLabel,
+                                              unit_name:
+                                                data.seo?.units?.[0]?.name || 'Unidades Rodaleve',
+                                              value: activeTotal,
+                                              event_category: 'WhatsApp',
+                                              revision_number: selectedRevision,
+                                            },
+                                            data.tracking_config
+                                          );
                                           trackClickAnalyticsEvent({
                                             eventType: 'whatsapp_click',
                                             modelId: model.id,
@@ -3401,7 +3729,32 @@ export function PublicPage({
                                 type="button"
                                 tabIndex={-1}
                                 onClick={() => {
-                                  if (dotModel && !isEditMode && !activeHtmlEditMode && dotIdx !== safeCarouselIndex) {
+                                  const dotEntry = visibleModels[dotIdx];
+                                  if (
+                                    dotModel &&
+                                    dotIdx !== safeCarouselIndex &&
+                                    !isEditMode &&
+                                    !activeHtmlEditMode &&
+                                    !isAdminLoggedIn &&
+                                    !isAdminTelemetryBlocked()
+                                  ) {
+                                    const dotValue =
+                                      dotEntry?.summary.totalWithOptionals ||
+                                      dotEntry?.summary.totalWithoutOptionals;
+                                    trackAllPixelsViewContent(
+                                      data.seo,
+                                      {
+                                        content_name: `Honda ${dotModel.name}`,
+                                        content_category: revisionLabel,
+                                        revision_label: revisionLabel,
+                                        segment_name:
+                                          segmentNameMap[dotModel.segment_slug] || 'Honda',
+                                        content_ids: [String(dotModel.id)],
+                                        ...(dotValue !== undefined ? { value: dotValue } : {}),
+                                        revision_number: selectedRevision,
+                                      },
+                                      data.tracking_config
+                                    );
                                     trackClickAnalyticsEvent({
                                       eventType: 'model_view',
                                       modelId: dotModel.id,
@@ -3478,7 +3831,33 @@ export function PublicPage({
               logoUrl={effectiveLogoUrl}
               logoAlt={data.seo.logo_alt || 'RODALEVE'}
               onSelectModel={(modelId, modelName) => {
-                if (isEditMode || activeHtmlEditMode) return;
+                if (
+                  isEditMode ||
+                  activeHtmlEditMode ||
+                  isAdminLoggedIn ||
+                  isAdminTelemetryBlocked()
+                ) {
+                  return;
+                }
+                const calcModel = orderedModels.find((m) => m.id === modelId);
+                const calcVal = calcModel
+                  ? resolveModelRevisionValue(calcModel, selectedRevision)
+                  : undefined;
+                trackAllPixelsViewContent(
+                  data.seo,
+                  {
+                    content_name: modelName,
+                    content_category: revisionLabel,
+                    revision_label: revisionLabel,
+                    segment_name: calcModel
+                      ? segmentNameMap[calcModel.segment_slug] || 'Calculadora de Revisões'
+                      : 'Calculadora de Revisões',
+                    content_ids: [String(modelId)],
+                    ...(calcVal !== undefined ? { value: calcVal } : {}),
+                    revision_number: selectedRevision,
+                  },
+                  data.tracking_config
+                );
                 trackClickAnalyticsEvent({
                   eventType: 'model_view',
                   modelId,
@@ -3502,14 +3881,36 @@ export function PublicPage({
                   calculatorContext?.revisionSubtitle || matched?.subtitle || fallbackSub,
                   language
                 );
-                if (!isEditMode && !activeHtmlEditMode) {
+                if (
+                  !isEditMode &&
+                  !activeHtmlEditMode &&
+                  !isAdminLoggedIn &&
+                  !isAdminTelemetryBlocked()
+                ) {
+                  const calcModelLabel =
+                    model.id > 0
+                      ? `Honda ${model.name}`
+                      : calculatorContext?.modelLabel || 'Modelo Honda Genérico';
+                  const calcLeadValue =
+                    summary.totalWithOptionals || summary.totalWithoutOptionals;
+                  trackAllPixelsLeadContact(
+                    data.seo,
+                    {
+                      content_name: calcModelLabel,
+                      content_category: revLab,
+                      model_name: calcModelLabel,
+                      revision: revLab,
+                      unit_name: data.seo?.units?.[0]?.name || 'Unidades Rodaleve',
+                      ...(calcLeadValue > 0 ? { value: calcLeadValue } : {}),
+                      event_category: 'WhatsApp Calculadora',
+                      revision_number: revNum,
+                    },
+                    data.tracking_config
+                  );
                   trackClickAnalyticsEvent({
                     eventType: 'whatsapp_click',
                     modelId: model.id > 0 ? model.id : null,
-                    modelName:
-                      model.id > 0
-                        ? `Honda ${model.name}`
-                        : calculatorContext?.modelLabel || 'Modelo Honda Genérico',
+                    modelName: calcModelLabel,
                     revisionNumber: revNum,
                   });
                 }
@@ -3529,16 +3930,25 @@ export function PublicPage({
                 }
                 handleQuickSelectModel(String(modelId));
               }}
-              onTrackLead={(name, cat) =>
+              onTrackLead={(name, cat) => {
+                if (
+                  isEditMode ||
+                  activeHtmlEditMode ||
+                  isAdminLoggedIn ||
+                  isAdminTelemetryBlocked()
+                ) {
+                  return;
+                }
                 trackAllPixelsLeadContact(
                   data.seo,
                   {
                     content_name: name,
                     content_category: cat || 'Calculadora de Revisões',
+                    event_category: 'WhatsApp',
                   },
                   data.tracking_config
-                )
-              }
+                );
+              }}
             />
           </>
         );
@@ -3902,10 +4312,50 @@ export function PublicPage({
                   mapsApiKey={data.maps_config?.api_key || ''}
                   language={language}
                   onTrackUnitsClick={(detail) => {
-                    if (isEditMode || activeHtmlEditMode) return;
+                    if (
+                      isEditMode ||
+                      activeHtmlEditMode ||
+                      isAdminLoggedIn ||
+                      isAdminTelemetryBlocked()
+                    ) {
+                      return;
+                    }
+                    const unitSlug = detail?.includes(':') ? detail.split(':')[1] : '';
+                    const matchedUnit = unitSlug
+                      ? (data.seo?.units || []).find((u) => u.id === unitSlug)
+                      : undefined;
+                    const activeEntry = computedModels[safeCarouselIndex] ?? null;
+                    const activeValue = activeEntry
+                      ? activeEntry.summary.totalWithOptionals ||
+                        activeEntry.summary.totalWithoutOptionals
+                      : undefined;
+                    trackAllPixelsLeadContact(
+                      data.seo,
+                      {
+                        content_name: matchedUnit
+                          ? `Como chegar - ${matchedUnit.name}`
+                          : detail
+                            ? `Unidades (${detail})`
+                            : 'Unidades e Como Chegar',
+                        content_category: matchedUnit?.city || 'Unidades',
+                        model_name: activeEntry ? `Honda ${activeEntry.model.name}` : 'Geral',
+                        revision: revisionLabel,
+                        revision_number: selectedRevision,
+                        unit_name: matchedUnit?.name || detail || 'Unidades',
+                        ...(activeValue !== undefined ? { value: activeValue } : {}),
+                        event_category: 'Como Chegar',
+                      },
+                      data.tracking_config
+                    );
                     trackClickAnalyticsEvent({
                       eventType: 'units_click',
-                      modelName: detail ? `Unidades (${detail})` : 'Unidades e Mapa',
+                      modelId: activeEntry?.model.id ?? null,
+                      modelName: matchedUnit
+                        ? `Como chegar: ${matchedUnit.name}`
+                        : detail
+                          ? `Unidades (${detail})`
+                          : 'Unidades e Mapa',
+                      revisionNumber: selectedRevision,
                     });
                   }}
                   renderEyebrow={() => (
@@ -4162,19 +4612,45 @@ export function PublicPage({
                         target="_blank"
                         rel="noopener noreferrer"
                         onClick={() => {
+                          if (
+                            isEditMode ||
+                            activeHtmlEditMode ||
+                            isAdminLoggedIn ||
+                            isAdminTelemetryBlocked()
+                          ) {
+                            return;
+                          }
+                          const activeEntry = computedModels[safeCarouselIndex] ?? null;
+                          const activeValue = activeEntry
+                            ? activeEntry.summary.totalWithOptionals ||
+                              activeEntry.summary.totalWithoutOptionals
+                            : undefined;
                           trackAllPixelsLeadContact(
                             data.seo,
                             {
-                              content_name: 'WhatsApp Rodapé',
+                              content_name: activeEntry
+                                ? `Honda ${activeEntry.model.name}`
+                                : 'WhatsApp Rodapé',
+                              content_category: revisionLabel,
+                              model_name: activeEntry
+                                ? `Honda ${activeEntry.model.name}`
+                                : 'WhatsApp Rodapé',
+                              revision: revisionLabel,
+                              revision_number: selectedRevision,
+                              unit_name: data.seo?.units?.[0]?.name || 'Unidades Rodaleve',
+                              ...(activeValue !== undefined ? { value: activeValue } : {}),
+                              event_category: 'WhatsApp',
                             },
                             data.tracking_config
                           );
-                          if (!isEditMode && !activeHtmlEditMode) {
-                            trackClickAnalyticsEvent({
-                              eventType: 'top_whatsapp_click',
-                              modelName: 'WhatsApp Rodapé',
-                            });
-                          }
+                          trackClickAnalyticsEvent({
+                            eventType: 'top_whatsapp_click',
+                            modelId: activeEntry?.model.id ?? null,
+                            modelName: activeEntry
+                              ? `Honda ${activeEntry.model.name}`
+                              : 'WhatsApp Rodapé',
+                            revisionNumber: selectedRevision,
+                          });
                         }}
                         className="tabular-nums text-brand-text hover:underline"
                       >
@@ -4727,17 +5203,37 @@ export function PublicPage({
                     e.preventDefault();
                     return;
                   }
-                  trackAllPixelsLeadContact(
-                    data.seo,
-                    {
-                      content_name: 'Botão Agendar Revisão (Header)',
-                    },
-                    data.tracking_config
-                  );
-                  if (!activeHtmlEditMode) {
+                  if (!activeHtmlEditMode && !isAdminLoggedIn && !isAdminTelemetryBlocked()) {
+                    const activeEntry = computedModels[safeCarouselIndex] ?? null;
+                    const activeValue = activeEntry
+                      ? activeEntry.summary.totalWithOptionals ||
+                        activeEntry.summary.totalWithoutOptionals
+                      : undefined;
+                    trackAllPixelsLeadContact(
+                      data.seo,
+                      {
+                        content_name: activeEntry
+                          ? `Honda ${activeEntry.model.name}`
+                          : 'Botão Agendar Revisão (Header)',
+                        content_category: revisionLabel,
+                        model_name: activeEntry
+                          ? `Honda ${activeEntry.model.name}`
+                          : 'Botão Agendar Revisão (Header)',
+                        revision: revisionLabel,
+                        revision_number: selectedRevision,
+                        unit_name: data.seo?.units?.[0]?.name || 'Unidades Rodaleve',
+                        ...(activeValue !== undefined ? { value: activeValue } : {}),
+                        event_category: 'WhatsApp',
+                      },
+                      data.tracking_config
+                    );
                     trackClickAnalyticsEvent({
                       eventType: 'top_whatsapp_click',
-                      modelName: 'WhatsApp Header',
+                      modelId: activeEntry?.model.id ?? null,
+                      modelName: activeEntry
+                        ? `Honda ${activeEntry.model.name}`
+                        : 'WhatsApp Header',
+                      revisionNumber: selectedRevision,
                     });
                   }
                 }}
@@ -4950,19 +5446,45 @@ export function PublicPage({
         ariaLabel={dict.floatingWhatsAppAria}
         titleText={dict.floatingWhatsAppTitle}
         onTrackClick={() => {
+          if (
+            isEditMode ||
+            activeHtmlEditMode ||
+            isAdminLoggedIn ||
+            isAdminTelemetryBlocked()
+          ) {
+            return;
+          }
+          const activeEntry = computedModels[safeCarouselIndex] ?? null;
+          const activeValue = activeEntry
+            ? activeEntry.summary.totalWithOptionals ||
+              activeEntry.summary.totalWithoutOptionals
+            : undefined;
           trackAllPixelsLeadContact(
             data.seo,
             {
-              content_name: 'Botão Flutuante WhatsApp',
+              content_name: activeEntry
+                ? `Honda ${activeEntry.model.name}`
+                : 'Botão Flutuante WhatsApp',
+              content_category: revisionLabel,
+              model_name: activeEntry
+                ? `Honda ${activeEntry.model.name}`
+                : 'Botão Flutuante WhatsApp',
+              revision: revisionLabel,
+              revision_number: selectedRevision,
+              unit_name: data.seo?.units?.[0]?.name || 'Unidades Rodaleve',
+              ...(activeValue !== undefined ? { value: activeValue } : {}),
+              event_category: 'WhatsApp',
             },
             data.tracking_config
           );
-          if (!isEditMode && !activeHtmlEditMode) {
-            trackClickAnalyticsEvent({
-              eventType: 'top_whatsapp_click',
-              modelName: 'WhatsApp Flutuante',
-            });
-          }
+          trackClickAnalyticsEvent({
+            eventType: 'top_whatsapp_click',
+            modelId: activeEntry?.model.id ?? null,
+            modelName: activeEntry
+              ? `Honda ${activeEntry.model.name}`
+              : 'WhatsApp Flutuante',
+            revisionNumber: selectedRevision,
+          });
         }}
       />
 
@@ -4981,19 +5503,48 @@ export function PublicPage({
             language={language}
             darkMode={darkMode}
             calculatorContext={scheduleTarget.calculatorContext}
+            siteUrl={resolveCanonicalBaseUrl(
+              data.seo,
+              typeof window !== 'undefined' ? window.location.origin : undefined
+            )}
             onClose={() => setScheduleTarget(null)}
-            onTrackLead={(unitName) =>
+            onTrackLead={(unitName) => {
+              if (
+                isEditMode ||
+                activeHtmlEditMode ||
+                isAdminLoggedIn ||
+                isAdminTelemetryBlocked()
+              ) {
+                return;
+              }
+              const modalValue = scheduleTarget.includeOptionals
+                ? scheduleTarget.summary.totalWithOptionals
+                : scheduleTarget.summary.totalWithoutOptionals;
+              const targetModelLabel =
+                scheduleTarget.calculatorContext?.modelLabel ||
+                `Honda ${scheduleTarget.model.name}`;
+              const targetRevLabel = scheduleTarget.revisionLabel ?? revisionLabel;
               trackAllPixelsLeadContact(
                 data.seo,
                 {
-                  content_name: `${
-                    scheduleTarget.calculatorContext?.modelLabel || scheduleTarget.model.name
-                  } - ${scheduleTarget.revisionLabel ?? revisionLabel}`,
+                  content_name: targetModelLabel,
                   content_category: unitName,
+                  model_name: targetModelLabel,
+                  revision: targetRevLabel,
+                  revision_number: scheduleTarget.revisionNumber ?? selectedRevision,
+                  unit_name: unitName,
+                  event_category: 'WhatsApp',
+                  ...(modalValue > 0 ? { value: modalValue } : {}),
                 },
                 data.tracking_config
-              )
-            }
+              );
+              trackClickAnalyticsEvent({
+                eventType: 'whatsapp_click',
+                modelId: scheduleTarget.model.id > 0 ? scheduleTarget.model.id : null,
+                modelName: targetModelLabel,
+                revisionNumber: scheduleTarget.revisionNumber ?? selectedRevision,
+              });
+            }}
           />
         </Suspense>
       )}

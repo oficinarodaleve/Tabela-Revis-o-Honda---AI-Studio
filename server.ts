@@ -42,18 +42,23 @@ import {
 } from './src/utils/pricing.ts';
 import {
   aggregateAnalyticsDashboard,
+  isRestrictedTelemetryPath,
   sanitizeIncomingAnalyticsPayload,
   type AnalyticsEventType,
   type AnalyticsPeriod,
 } from './src/utils/clickAnalytics.ts';
+import { resolveExternalTelemetryStatus } from './src/utils/metaPixel.ts';
 import { normalizeCalculatorSettings } from './src/utils/revisionCalculator.ts';
 import {
+  applyOfficialDomainToSeo,
   buildJsonLdGraph,
   buildSyncedRobotsTxt,
   buildSyncedSitemapXml,
   LEGACY_CANONICAL_HOST,
+  normalizeDomainConfig,
   resolveCanonicalBaseUrl,
 } from './src/utils/seoSchema.ts';
+import { verifyDomainConnection } from './src/server/domainCheck.ts';
 import {
   analyticsEvents,
   faqs,
@@ -73,10 +78,12 @@ import {
   DEFAULT_MICROWORK_BASE_URL,
   DEFAULT_MICROWORK_COMPANY_ID,
   DEFAULT_MICROWORK_SCHEMA,
+  executeQueuedMicroWorkRequest,
   fetchMicroWorkBoxOsGrid,
   fetchMicroWorkConsultores,
   fetchMicroWorkOsDetailById,
   getCachedBoxSnapshot,
+  getEffectiveMicroWorkToken,
   normalizeBearerToken,
   normalizeMicroWorkBaseUrl,
   normalizeMicroWorkCompanyId,
@@ -89,20 +96,42 @@ import {
 import { fetchMicroWorkRelatorio } from './src/server/relatorio.ts';
 import {
   claimInitialPanelPassword,
+  clearAdminPanelPassword,
   clearFailedAttempts,
   clearPanelSessionCookie,
   extractBearerFromRequest,
   extractPanelTokenFromRequest,
+  isPanelLockEnabled,
   isPanelPasswordConfigured,
   isRateLimited,
   isSameOriginOrCustomHeader,
   issuePanelToken,
   recordFailedAttempt,
   requirePanelAuth,
+  revokeAllPanelSessions,
+  setAdminPanelPassword,
   setPanelSessionCookie,
   verifyPanelPassword,
   verifyPanelToken,
 } from './src/server/panelAuth.ts';
+import {
+  getAdminPanelModulesConfig,
+  getPublicPanelSeoConfig,
+  getStoredPanelSecrets,
+  saveAdminPanelModulesConfig,
+} from './src/server/panelConfig.ts';
+import {
+  appendJsonParamsToUrl,
+  clampTimeoutMs,
+  interpolateJsonTemplate,
+  normalizeHttpMethod,
+  parseAndValidateHeadersJson,
+  SAMPLE_BOX_CONSULTORES_TEMPLATE_VARS,
+  SAMPLE_BOX_GRID_TEMPLATE_VARS,
+  SAMPLE_RELATORIO_TEMPLATE_VARS,
+  validateJsonBodyTemplate,
+  validateSafeExternalPanelUrl,
+} from './src/utils/panelModuleConfig.ts';
 import {
   INITIAL_SEO_SETTINGS,
   UPCOMING_APRIL_2026_MODEL_TEMPLATES,
@@ -438,10 +467,11 @@ app.get('/robots.txt', async (req, res) => {
         : undefined;
     const baseUrl = resolveCanonicalBaseUrl(seo, reqOrigin);
     const rawRobots = seo.robots_txt || INITIAL_SEO_SETTINGS.robots_txt;
-    const synced =
-      !seo.robots_txt || rawRobots.includes(LEGACY_CANONICAL_HOST)
-        ? buildSyncedRobotsTxt(baseUrl, rawRobots)
-        : rawRobots;
+    const mustSyncDomain =
+      !seo.robots_txt ||
+      rawRobots.includes(LEGACY_CANONICAL_HOST) ||
+      Boolean(seo.domain_config?.enabled && seo.domain_config?.custom_domain);
+    const synced = mustSyncDomain ? buildSyncedRobotsTxt(baseUrl, rawRobots) : rawRobots;
     res.type('text/plain').send(synced);
   } catch {
     res.type('text/plain').send(INITIAL_SEO_SETTINGS.robots_txt);
@@ -458,10 +488,11 @@ app.get('/sitemap.xml', async (req, res) => {
         : undefined;
     const baseUrl = resolveCanonicalBaseUrl(seo, reqOrigin);
     const rawSitemap = seo.sitemap_xml || INITIAL_SEO_SETTINGS.sitemap_xml;
-    const synced =
-      !seo.sitemap_xml || rawSitemap.includes(LEGACY_CANONICAL_HOST)
-        ? buildSyncedSitemapXml(baseUrl, rawSitemap)
-        : rawSitemap;
+    const mustSyncDomain =
+      !seo.sitemap_xml ||
+      rawSitemap.includes(LEGACY_CANONICAL_HOST) ||
+      Boolean(seo.domain_config?.enabled && seo.domain_config?.custom_domain);
+    const synced = mustSyncDomain ? buildSyncedSitemapXml(baseUrl, rawSitemap) : rawSitemap;
     res.type('application/xml').send(synced);
   } catch {
     res.type('application/xml').send(INITIAL_SEO_SETTINGS.sitemap_xml);
@@ -500,6 +531,7 @@ async function buildPublicBootstrapPayload() {
     trackingConfig,
     visualBuilder,
     calculatorSettings,
+    panelModules,
   ] = await Promise.all([
     listVisibleModelsOrdered(),
     listSegmentsOrdered(true),
@@ -515,6 +547,7 @@ async function buildPublicBootstrapPayload() {
     getPublicTrackingConfig(),
     getVisualBuilderConfig(),
     getCalculatorSettings(),
+    getPublicPanelSeoConfig(),
   ]);
 
   const mapsCfg = mapsRow ? JSON.parse(mapsRow.configJson) : { custom_api_key: '' };
@@ -554,6 +587,7 @@ async function buildPublicBootstrapPayload() {
     tracking_config: trackingConfig,
     visual_builder: visualBuilder,
     calculator_settings: calculatorSettings,
+    panel_modules: panelModules,
   };
 }
 
@@ -599,6 +633,32 @@ app.post('/api/analytics/track', async (req, res) => {
     res.status(400).json({ ok: false, error: 'Evento de clique inválido.' });
     return;
   }
+
+  let refererRestricted = false;
+  const refererHeader = req.get('referer');
+  if (refererHeader) {
+    try {
+      const refUrl = new URL(refererHeader);
+      refererRestricted = isRestrictedTelemetryPath(refUrl.pathname, refUrl.search);
+    } catch {
+      refererRestricted = isRestrictedTelemetryPath(refererHeader);
+    }
+  }
+
+  const isAdminSessionRequest =
+    req.body?.isAdmin === true ||
+    Boolean(req.headers.authorization) ||
+    Boolean(req.headers['x-admin-token']);
+
+  if (
+    isAdminSessionRequest ||
+    refererRestricted ||
+    isRestrictedTelemetryPath(sanitized.pagePath)
+  ) {
+    res.status(202).json({ ok: true, ignored: true });
+    return;
+  }
+
   try {
     await db.insert(analyticsEvents).values({
       sessionId: sanitized.sessionId,
@@ -624,17 +684,33 @@ app.post('/api/analytics/track', async (req, res) => {
 // Autenticação por senha dos painéis (/box e /relatorio)
 app.get('/api/panel/status', async (req, res) => {
   try {
-    const configured = await isPanelPasswordConfigured();
+    const [configured, lockEnabled, panelModules] = await Promise.all([
+      isPanelPasswordConfigured(),
+      isPanelLockEnabled(),
+      getPublicPanelSeoConfig(),
+    ]);
     const incomingToken = extractPanelTokenFromRequest(req);
-    const unlocked = configured && verifyPanelToken(incomingToken);
+    const tokenUnlocked = configured && verifyPanelToken(incomingToken);
+    const unlocked = !lockEnabled || tokenUnlocked;
     res.setHeader('Cache-Control', 'no-store');
-    if (unlocked) {
+    if (tokenUnlocked) {
       const refreshedToken = issuePanelToken();
       setPanelSessionCookie(res, refreshedToken);
-      res.json({ configured, unlocked: true, token: refreshedToken });
+      res.json({
+        configured,
+        unlocked: true,
+        lockEnabled,
+        panelModules,
+        token: refreshedToken,
+      });
       return;
     }
-    res.json({ configured, unlocked: false });
+    res.json({
+      configured,
+      unlocked,
+      lockEnabled,
+      panelModules,
+    });
   } catch (err) {
     console.error('Error in GET /api/panel/status:', err);
     res.status(500).json({ error: 'Falha ao verificar estado de acesso do painel.' });
@@ -995,18 +1071,22 @@ app.get('/api/admin/analytics/clicks', requireAuth, async (req: AuthRequest, res
     const modelIdFilter = Number.isInteger(rawModelId) && rawModelId > 0 ? rawModelId : null;
 
     const startDate = resolveAnalyticsPeriodStart(period);
-    const dbRows = startDate
-      ? await db
-          .select()
-          .from(analyticsEvents)
-          .where(gte(analyticsEvents.createdAt, startDate))
-          .orderBy(desc(analyticsEvents.createdAt))
-          .limit(10000)
-      : await db
-          .select()
-          .from(analyticsEvents)
-          .orderBy(desc(analyticsEvents.createdAt))
-          .limit(10000);
+    const [dbRows, trackingConfig, seo] = await Promise.all([
+      startDate
+        ? db
+            .select()
+            .from(analyticsEvents)
+            .where(gte(analyticsEvents.createdAt, startDate))
+            .orderBy(desc(analyticsEvents.createdAt))
+            .limit(10000)
+        : db
+            .select()
+            .from(analyticsEvents)
+            .orderBy(desc(analyticsEvents.createdAt))
+            .limit(10000),
+      getPublicTrackingConfig(),
+      getSeoSettings(),
+    ]);
 
     const normalized = dbRows.map((r) => ({
       id: r.id,
@@ -1030,6 +1110,14 @@ app.get('/api/admin/analytics/clicks', requireAuth, async (req: AuthRequest, res
       channelFilter,
       modelIdFilter,
     });
+
+    const externalStatus = resolveExternalTelemetryStatus(seo, trackingConfig);
+    dashboard.telemetryStatus = {
+      externalActive: externalStatus.externalActive,
+      activeProviders: externalStatus.activeProviders,
+      providers: externalStatus.providers,
+      gestorExcluded: true,
+    };
 
     res.setHeader('Cache-Control', 'no-store');
     res.json(dashboard);
@@ -1069,6 +1157,7 @@ app.get('/api/admin/bootstrap', requireAuth, async (_req: AuthRequest, res: Resp
       customRow,
       trackingPixels,
       calculatorSettings,
+      panelModules,
     ] = await Promise.all([
       listAllModelsOrdered(),
       listSegmentsOrdered(false),
@@ -1085,6 +1174,7 @@ app.get('/api/admin/bootstrap', requireAuth, async (_req: AuthRequest, res: Resp
       getIntegrationRow('custom_integrations'),
       getAdminTrackingPixelsConfig(),
       getCalculatorSettings(),
+      getAdminPanelModulesConfig(),
     ]);
 
     const mapsCfg = mapsRow ? JSON.parse(mapsRow.configJson) : { custom_api_key: '' };
@@ -1198,6 +1288,7 @@ app.get('/api/admin/bootstrap', requireAuth, async (_req: AuthRequest, res: Resp
         custom_integrations: customIntegrations,
         tracking_pixels: trackingPixels,
       },
+      panel_modules: panelModules,
     });
   } catch (err) {
     console.error('Error in /api/admin/bootstrap:', err);
@@ -2254,7 +2345,7 @@ app.put('/api/admin/categories', requireAuth, async (req: AuthRequest, res: Resp
   }
 });
 
-// Aba 6: SEO & Identidade
+// Aba 6: SEO & Identidade + Domínio Oficial
 app.put('/api/admin/seo', requireAuth, async (req: AuthRequest, res: Response) => {
   const seoPayload = req.body;
   if (!seoPayload || typeof seoPayload !== 'object') {
@@ -2263,12 +2354,26 @@ app.put('/api/admin/seo', requireAuth, async (req: AuthRequest, res: Response) =
   }
 
   try {
+    const currentSeo = await getSeoSettings();
     const incomingPixel = (seoPayload as { meta_pixel?: Record<string, unknown> }).meta_pixel;
     const incomingGoogleTag = (seoPayload as { google_tag?: Record<string, unknown> }).google_tag;
     const incomingTikTok = (seoPayload as { tiktok_pixel?: Record<string, unknown> }).tiktok_pixel;
-    const mergedSeo = {
+    const incomingDomain = (seoPayload as { domain_config?: Record<string, unknown> })
+      .domain_config;
+
+    const normalizedDomain = normalizeDomainConfig(
+      incomingDomain
+        ? {
+            ...currentSeo.domain_config,
+            ...incomingDomain,
+          }
+        : currentSeo.domain_config
+    );
+
+    let mergedSeo = {
       ...INITIAL_SEO_SETTINGS,
       ...seoPayload,
+      domain_config: normalizedDomain,
       meta_pixel: {
         ...INITIAL_SEO_SETTINGS.meta_pixel,
         ...(incomingPixel || {}),
@@ -2298,11 +2403,40 @@ app.put('/api/admin/seo', requireAuth, async (req: AuthRequest, res: Response) =
         : INITIAL_SEO_SETTINGS.units,
     };
 
+    const wasEnabled = Boolean(currentSeo.domain_config?.enabled);
+    const isNowEnabled = Boolean(normalizedDomain.enabled);
+    if (isNowEnabled || (wasEnabled && !isNowEnabled)) {
+      const hostHeader = req.get('host');
+      const reqOrigin =
+        hostHeader && !/^localhost(?::|$)|^127\.0\.0\.1(?::|$)/i.test(hostHeader)
+          ? `https://${hostHeader}`
+          : undefined;
+      mergedSeo = applyOfficialDomainToSeo(mergedSeo, normalizedDomain, reqOrigin);
+    }
+
     await upsertSettingValue('seo', JSON.stringify(mergedSeo));
     res.json({ ok: true, seo: mergedSeo });
   } catch (err) {
     console.error('Error saving SEO settings:', err);
     res.status(500).json({ error: 'Falha ao salvar configurações de SEO.' });
+  }
+});
+
+// Verificador de Status DNS & HTTPS do Domínio Personalizado
+app.post('/api/admin/domain/check', requireAuth, async (req: AuthRequest, res: Response) => {
+  const { domain, domain_type } = (req.body || {}) as {
+    domain?: string;
+    domain_type?: 'root' | 'subdomain';
+  };
+  try {
+    const result = await verifyDomainConnection(
+      domain,
+      domain_type === 'root' ? 'root' : 'subdomain'
+    );
+    res.json(result);
+  } catch (err) {
+    console.error('Error verifying custom domain:', err);
+    res.status(500).json({ error: 'Falha ao testar conexão DNS do domínio.' });
   }
 });
 
@@ -3398,6 +3532,261 @@ app.post('/api/admin/integrations/test', requireAuth, async (req: AuthRequest, r
   }
 });
 
+// Aba BOX & Relatório: Configurações, Acesso, Senha e SEO
+app.get(
+  '/api/admin/box-relatorio-config',
+  requireAuth,
+  async (_req: AuthRequest, res: Response) => {
+    try {
+      res.setHeader('Cache-Control', 'no-store');
+      const config = await getAdminPanelModulesConfig();
+      res.json(config);
+    } catch (err) {
+      console.error('Error in GET /api/admin/box-relatorio-config:', err);
+      res.status(500).json({ error: 'Falha ao carregar configurações de BOX e Relatório.' });
+    }
+  }
+);
+
+app.put(
+  '/api/admin/box-relatorio-config',
+  requireAuth,
+  async (req: AuthRequest, res: Response) => {
+    try {
+      res.setHeader('Cache-Control', 'no-store');
+      const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<
+        string,
+        unknown
+      >;
+      const result = await saveAdminPanelModulesConfig(body);
+      if (!result.ok) {
+        res.status(400).json({ error: result.error });
+        return;
+      }
+      res.json({ ok: true, config: result.config });
+    } catch (err) {
+      console.error('Error in PUT /api/admin/box-relatorio-config:', err);
+      res.status(500).json({ error: 'Falha ao salvar configurações de BOX e Relatório.' });
+    }
+  }
+);
+
+app.post(
+  '/api/admin/box-relatorio-config/password',
+  requireAuth,
+  async (req: AuthRequest, res: Response) => {
+    try {
+      res.setHeader('Cache-Control', 'no-store');
+      const { action, new_password } = (req.body || {}) as {
+        action?: 'set' | 'clear' | 'revoke';
+        new_password?: string;
+      };
+
+      if (action === 'set') {
+        const result = await setAdminPanelPassword(
+          typeof new_password === 'string' ? new_password : ''
+        );
+        if (!result.ok) {
+          res.status(400).json({ error: result.error });
+          return;
+        }
+        clearPanelSessionCookie(res);
+        const config = await getAdminPanelModulesConfig();
+        res.json({
+          ok: true,
+          message: 'Senha de acesso de /box e /relatorio atualizada e sessões anteriores encerradas.',
+          config,
+        });
+        return;
+      }
+
+      if (action === 'clear') {
+        await clearAdminPanelPassword();
+        clearPanelSessionCookie(res);
+        const config = await getAdminPanelModulesConfig();
+        res.json({
+          ok: true,
+          message: 'Senha personalizada removida do banco de dados.',
+          config,
+        });
+        return;
+      }
+
+      if (action === 'revoke') {
+        await revokeAllPanelSessions();
+        clearPanelSessionCookie(res);
+        const config = await getAdminPanelModulesConfig();
+        res.json({
+          ok: true,
+          message: 'Todas as sessões ativas de /box e /relatorio foram encerradas.',
+          config,
+        });
+        return;
+      }
+
+      res.status(400).json({ error: 'Ação de senha inválida.' });
+    } catch (err) {
+      console.error('Error in POST /api/admin/box-relatorio-config/password:', err);
+      res.status(500).json({ error: 'Falha ao atualizar a senha de acesso do painel.' });
+    }
+  }
+);
+
+app.post(
+  '/api/admin/box-relatorio-config/test',
+  requireAuth,
+  async (req: AuthRequest, res: Response) => {
+    try {
+      res.setHeader('Cache-Control', 'no-store');
+      const {
+        target = 'box_grid',
+        url,
+        method,
+        headers_json,
+        body_json,
+        schema,
+        company_id,
+        timeout_ms,
+      } = (req.body || {}) as {
+        target?: 'box_grid' | 'box_consultores' | 'relatorio';
+        url?: string;
+        method?: string;
+        headers_json?: string;
+        body_json?: string;
+        schema?: string;
+        company_id?: string | number;
+        timeout_ms?: number;
+      };
+
+      const urlCheck = validateSafeExternalPanelUrl(url, {
+        allowEmpty: false,
+        fieldLabel: target === 'relatorio' ? 'URL da API do Relatório' : 'URL do endpoint BOX',
+      });
+      if (!urlCheck.ok) {
+        res.status(400).json({ ok: false, error: urlCheck.error });
+        return;
+      }
+
+      const headersCheck = parseAndValidateHeadersJson(headers_json || '{}');
+      if (!headersCheck.ok) {
+        res.status(400).json({ ok: false, error: headersCheck.error });
+        return;
+      }
+
+      const cleanMethod = normalizeHttpMethod(method, 'POST');
+      const cleanSchema = normalizeMicroWorkSchema(schema || DEFAULT_MICROWORK_SCHEMA);
+      const companyIdNum =
+        Number.parseInt(normalizeMicroWorkCompanyId(company_id || DEFAULT_MICROWORK_COMPANY_ID), 10) ||
+        3;
+
+      const sampleVars =
+        target === 'relatorio'
+          ? { ...SAMPLE_RELATORIO_TEMPLATE_VARS, idEmpresa: companyIdNum }
+          : target === 'box_consultores'
+            ? SAMPLE_BOX_CONSULTORES_TEMPLATE_VARS
+            : { ...SAMPLE_BOX_GRID_TEMPLATE_VARS, idEmpresa: companyIdNum };
+
+      const bodyCheck = validateJsonBodyTemplate(body_json || '{}', sampleVars);
+      if (!bodyCheck.ok) {
+        res.status(400).json({ ok: false, error: bodyCheck.error });
+        return;
+      }
+
+      const payloadObj = interpolateJsonTemplate(bodyCheck.formatted, sampleVars);
+      const finalUrl =
+        cleanMethod === 'GET' ? appendJsonParamsToUrl(urlCheck.value, payloadObj) : urlCheck.value;
+      const serializedBody = cleanMethod === 'POST' ? JSON.stringify(payloadObj) : undefined;
+
+      const [mwRow, panelSecrets] = await Promise.all([
+        getIntegrationRow('microwork'),
+        getStoredPanelSecrets(),
+      ]);
+      const baseToken = normalizeBearerToken(process.env.MICROWORK_TOKEN || mwRow?.secretValue || '');
+      const token = getEffectiveMicroWorkToken(mwRow?.secretValue);
+      const cookie = (panelSecrets.cookie || process.env.MICROWORK_COOKIE || '')
+        .replace(/[\r\n]/g, '')
+        .trim();
+
+      const startedAt = Date.now();
+      const { resp, rawText } = await executeQueuedMicroWorkRequest({
+        url: finalUrl,
+        method: cleanMethod,
+        timeoutMs: Math.min(clampTimeoutMs(timeout_ms, 15000), 20000),
+        dbSecretValue: mwRow?.secretValue,
+        baseToken,
+        logContext: `admin-test:${target}`,
+        ...(serializedBody !== undefined ? { body: serializedBody } : {}),
+        buildHeaders: (effectiveToken) => {
+          const reqHeaders: Record<string, string> = {
+            Accept: 'application/json, text/plain, */*',
+            ...(cleanMethod === 'POST' ? { 'Content-Type': 'application/json; charset=UTF-8' } : {}),
+            Origin: 'https://microworkcloud.com.br',
+            Referer: 'https://microworkcloud.com.br/cloud/',
+            'x-schema': cleanSchema,
+            ...headersCheck.headers,
+          };
+          const tok = effectiveToken || token;
+          if (tok) reqHeaders.Authorization = `Bearer ${tok}`;
+          if (cookie) reqHeaders.Cookie = cookie;
+          return reqHeaders;
+        },
+      });
+      const latencyMs = Date.now() - startedAt;
+      const contentType = resp.headers.get('content-type') || 'desconhecido';
+      const looksHtml = /<!doctype|<html/i.test(rawText);
+
+      let recordCount: number | null = null;
+      let preview = rawText.trim().slice(0, 420);
+      if (!looksHtml && rawText.trim()) {
+        try {
+          const parsed = JSON.parse(rawText) as unknown;
+          if (Array.isArray(parsed)) {
+            recordCount = parsed.length;
+          } else if (parsed && typeof parsed === 'object') {
+            const obj = parsed as Record<string, unknown>;
+            const arr =
+              (Array.isArray(obj.data) && obj.data) ||
+              (Array.isArray(obj.items) && obj.items) ||
+              (Array.isArray(obj.registros) && obj.registros) ||
+              (Array.isArray(obj.Data) && obj.Data) ||
+              null;
+            if (arr) recordCount = arr.length;
+          }
+          preview = JSON.stringify(parsed, null, 2).slice(0, 420);
+        } catch {
+          // mantem preview em texto
+        }
+      }
+
+      res.json({
+        ok: resp.ok && !looksHtml,
+        status: resp.status,
+        latencyMs,
+        method: cleanMethod,
+        url: finalUrl,
+        contentType,
+        recordCount,
+        preview,
+        message: resp.ok
+          ? looksHtml
+            ? `Endpoint respondeu HTTP ${resp.status} em HTML (verifique autenticação/URL).`
+            : `Conexão validada com sucesso (HTTP ${resp.status} em ${latencyMs}ms).`
+          : `Endpoint retornou HTTP ${resp.status} (${resp.statusText || 'erro'}).`,
+      });
+    } catch (err) {
+      const isTimeout = err instanceof Error && err.name === 'AbortError';
+      res.status(200).json({
+        ok: false,
+        status: isTimeout ? 504 : 502,
+        latencyMs: 0,
+        message: isTimeout
+          ? 'Tempo limite excedido ao testar o endpoint.'
+          : `Falha ao testar endpoint: ${err instanceof Error ? err.message : 'erro de rede'}`,
+      });
+    }
+  }
+);
+
 // File upload for model photos, favicon, logo, og:image, gestor logo (persisted in Cloud SQL + disk cache)
 app.post('/api/upload', requireAuth, (req: AuthRequest, res: Response) => {
   upload.single('file')(req, res, (err: unknown) => {
@@ -3527,12 +3916,15 @@ function upsertHtmlJsonLd(html: string, jsonLdObj: unknown): string {
   return html.replace(/<\/head>/i, `    ${scriptTag}\n  </head>`);
 }
 
-function resolvePublicOrigin(canonicalUrl: string | undefined, hostHeader: string | undefined): string {
+function resolvePublicOrigin(
+  seo: Parameters<typeof resolveCanonicalBaseUrl>[0],
+  hostHeader: string | undefined
+): string {
   const reqOrigin =
     hostHeader && !/^localhost(?::|$)|^127\.0\.0\.1(?::|$)/i.test(hostHeader)
       ? `https://${hostHeader}`
       : undefined;
-  return resolveCanonicalBaseUrl({ canonical_url: canonicalUrl || '' }, reqOrigin);
+  return resolveCanonicalBaseUrl(seo, reqOrigin);
 }
 
 function getKnownOgDimensions(urlOrPath: string): { width?: string; height?: string } {
@@ -3681,14 +4073,16 @@ async function startServer() {
           const payload = await buildPublicBootstrapPayload().catch(() => null);
           const seo = payload?.seo || INITIAL_SEO_SETTINGS;
           const tracking = payload?.tracking_config || null;
-          const publicOrigin = resolvePublicOrigin(seo.canonical_url, req.get('host'));
+          const publicOrigin = resolvePublicOrigin(seo, req.get('host'));
           const pageTitle = seo.meta_title || 'Rodaleve Honda – Tabela de Manutenção e Revisões';
           const pageDesc =
             seo.meta_description ||
             'Consulte peças genuínas e valores estimados por modelo de cada revisão programada Honda na concessionária autorizada Rodaleve.';
           const ogTitle = seo.og_same_title ? pageTitle : seo.og_title || pageTitle;
           const ogDesc = seo.og_same_description ? pageDesc : seo.og_description || pageDesc;
-          const ogUrl = seo.canonical_url?.trim() || `${publicOrigin}/`;
+          const ogUrl = seo.domain_config?.enabled
+            ? `${publicOrigin}/`
+            : seo.canonical_url?.trim() || `${publicOrigin}/`;
           const { url: ogImageUrl, mime: ogImageMime, width: ogWidth, height: ogHeight } =
             await resolvePublicOgImageUrl(seo.og_image, publicOrigin, distDir);
 

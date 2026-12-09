@@ -1,5 +1,5 @@
 import { useEffect } from 'react';
-import { FaqItem, MotoModel, SeoSettings } from '../types';
+import { FaqItem, MotoModel, PanelPageSeoConfig, SeoSettings } from '../types';
 import {
   buildJsonLdGraph,
   isBase64DataImage,
@@ -65,7 +65,9 @@ export function SeoHeadSync({
           ? window.location.origin
           : undefined;
       const baseOrigin = resolveCanonicalBaseUrl(seo, currentOrigin);
-      const canonicalUrl = seo.canonical_url?.trim() || `${baseOrigin}${window.location.pathname}`;
+      const canonicalUrl = seo.domain_config?.enabled
+        ? `${baseOrigin}${window.location.pathname === '/' ? '/' : window.location.pathname}`
+        : seo.canonical_url?.trim() || `${baseOrigin}${window.location.pathname}`;
       const ogTitle = seo.og_same_title ? seo.meta_title : seo.og_title || seo.meta_title;
       const ogDesc = seo.og_same_description
         ? seo.meta_description
@@ -167,3 +169,79 @@ export function SeoHeadSync({
 
   return null;
 }
+
+export function PanelSeoHeadSync({
+  pageSeo,
+  seo,
+  routePath,
+}: {
+  pageSeo: PanelPageSeoConfig | null;
+  seo?: SeoSettings | null;
+  routePath: string;
+}) {
+  useEffect(() => {
+    if (!pageSeo) return;
+    try {
+      const currentOrigin =
+        typeof window !== 'undefined' && window.location?.origin
+          ? window.location.origin
+          : undefined;
+      const baseOrigin = seo ? resolveCanonicalBaseUrl(seo, currentOrigin) : currentOrigin || '';
+      const canonicalUrl =
+        pageSeo.canonical_url?.trim() || (baseOrigin ? `${baseOrigin}${routePath}` : '');
+
+      const title = pageSeo.meta_title?.trim() || 'Rodaleve Honda';
+      const desc = pageSeo.meta_description?.trim() || '';
+      const ogTitle = pageSeo.og_title?.trim() || title;
+      const ogDesc = pageSeo.og_description?.trim() || desc;
+
+      document.title = title;
+      upsertMeta('name', 'description', desc);
+      upsertMeta('name', 'keywords', pageSeo.meta_keywords?.trim() || '');
+      upsertMeta('name', 'robots', pageSeo.robots_policy || 'noindex, nofollow');
+
+      upsertMeta('property', 'og:type', 'website');
+      if (canonicalUrl) upsertMeta('property', 'og:url', canonicalUrl);
+      upsertMeta('property', 'og:title', ogTitle);
+      upsertMeta('property', 'og:description', ogDesc);
+
+      const safeOgSource =
+        pageSeo.og_image && !isBase64DataImage(pageSeo.og_image)
+          ? pageSeo.og_image
+          : seo?.og_image && !isBase64DataImage(seo.og_image)
+            ? seo.og_image
+            : '';
+      const resolvedOgImage = safeOgSource
+        ? resolveAbsoluteMediaUrl(safeOgSource, canonicalUrl, currentOrigin)
+        : '';
+      if (resolvedOgImage) {
+        upsertMeta('property', 'og:image', resolvedOgImage);
+        upsertMeta('name', 'twitter:image', resolvedOgImage);
+      } else {
+        removeMeta('property', 'og:image');
+        removeMeta('name', 'twitter:image');
+      }
+
+      upsertMeta('name', 'twitter:card', 'summary_large_image');
+      upsertMeta('name', 'twitter:title', ogTitle);
+      upsertMeta('name', 'twitter:description', ogDesc);
+
+      let canonicalLink = document.head.querySelector('link[rel="canonical"]') as HTMLLinkElement | null;
+      if (canonicalUrl) {
+        if (!canonicalLink) {
+          canonicalLink = document.createElement('link');
+          canonicalLink.rel = 'canonical';
+          document.head.appendChild(canonicalLink);
+        }
+        canonicalLink.href = canonicalUrl;
+      } else if (canonicalLink) {
+        canonicalLink.remove();
+      }
+    } catch {
+      // Ignora erros transitórios ao atualizar head
+    }
+  }, [pageSeo, routePath, seo]);
+
+  return null;
+}
+

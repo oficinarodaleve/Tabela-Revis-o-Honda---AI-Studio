@@ -15,6 +15,7 @@ import {
 } from '../types';
 import { normalizeCalculatorSettings } from './revisionCalculator';
 import { parseModel360Images } from './model360';
+import { normalizePublicPanelSeoConfig } from './panelModuleConfig';
 
 export const DEFAULT_SEO_FALLBACK: SeoSettings = {
   meta_title: 'Rodaleve Honda – Tabela de Manutenção e Revisões',
@@ -22,6 +23,11 @@ export const DEFAULT_SEO_FALLBACK: SeoSettings = {
     'Consulte peças genuínas e valores estimados por modelo de cada revisão programada Honda na concessionária autorizada Rodaleve.',
   meta_keywords: 'revisão honda, tabela revisão honda, rodaleve',
   canonical_url: '',
+  domain_config: {
+    custom_domain: '',
+    domain_type: 'subdomain',
+    enabled: false,
+  },
   robots_policy: 'index, follow',
   author_brand: 'Rodaleve Honda',
   favicon_url: '',
@@ -128,6 +134,25 @@ export function normalizeSeoSettings(raw: unknown): SeoSettings {
     meta_description: String(s.meta_description ?? DEFAULT_SEO_FALLBACK.meta_description),
     meta_keywords: String(s.meta_keywords ?? DEFAULT_SEO_FALLBACK.meta_keywords),
     canonical_url: String(s.canonical_url ?? ''),
+    domain_config: {
+      custom_domain: String(s.domain_config?.custom_domain ?? ''),
+      domain_type: s.domain_config?.domain_type === 'root' ? 'root' : 'subdomain',
+      enabled: Boolean(s.domain_config?.enabled),
+      last_checked_at:
+        typeof s.domain_config?.last_checked_at === 'string'
+          ? s.domain_config.last_checked_at
+          : undefined,
+      last_status:
+        s.domain_config?.last_status === 'connected' ||
+        s.domain_config?.last_status === 'propagating' ||
+        s.domain_config?.last_status === 'not_configured'
+          ? s.domain_config.last_status
+          : undefined,
+      last_status_detail:
+        typeof s.domain_config?.last_status_detail === 'string'
+          ? s.domain_config.last_status_detail
+          : undefined,
+    },
     robots_policy: normalizeRobotsPolicy(s.robots_policy),
     author_brand: String(s.author_brand || DEFAULT_SEO_FALLBACK.author_brand),
     favicon_url: String(s.favicon_url ?? ''),
@@ -312,6 +337,7 @@ export function normalizePublicBootstrapData(raw: unknown): PublicBootstrapData 
     visual_builder:
       r.visual_builder && typeof r.visual_builder === 'object' ? r.visual_builder : null,
     calculator_settings: normalizeCalculatorSettings(r.calculator_settings),
+    panel_modules: r.panel_modules ? normalizePublicPanelSeoConfig(r.panel_modules) : null,
   };
 }
 

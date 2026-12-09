@@ -1346,6 +1346,11 @@ export const INITIAL_SEO_SETTINGS = {
   meta_keywords: 'revisão honda, tabela de revisão honda, rodaleve honda, vitória da conquista, guanambi, manutenção moto honda',
   author_brand: 'Rodaleve Honda',
   canonical_url: 'https://oficinarodaleve.ai.studio',
+  domain_config: {
+    custom_domain: '',
+    domain_type: 'subdomain' as const,
+    enabled: false,
+  },
   og_same_title: true,
   og_title: 'Rodaleve Honda – Tabela de Manutenção e Revisões',
   og_same_description: true,

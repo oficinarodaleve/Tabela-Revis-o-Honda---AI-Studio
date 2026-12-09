@@ -2,15 +2,26 @@ import crypto from 'node:crypto';
 import type { NextFunction, Request, Response } from 'express';
 import { eq } from 'drizzle-orm';
 import { db } from '../db/index.ts';
-import { ensureDatabaseSeeded, getSettingValue, hashPassword } from '../db/repository.ts';
+import {
+  ensureDatabaseSeeded,
+  getSettingValue,
+  hashPassword,
+  upsertSettingValue,
+} from '../db/repository.ts';
 import { siteSettings } from '../db/schema.ts';
 
 const PANEL_HASH_SETTING_KEY = 'panel_access_password_hash';
+const PANEL_PASSWORD_UPDATED_AT_KEY = 'panel_access_password_updated_at';
+const PANEL_SESSION_VERSION_KEY = 'panel_access_session_version';
+const PANEL_LOCK_CONFIG_KEY = 'panel_box_relatorio_config';
 const PANEL_TOKEN_TTL_MS = 30 * 24 * 60 * 60 * 1000;
 export const PANEL_SESSION_COOKIE_NAME = 'rodaleve_panel_session';
 
 // Chave de assinatura HMAC mantida exclusivamente em memória (ou PANEL_SESSION_SECRET do ambiente)
 const EPHEMERAL_SIGNING_SECRET = crypto.randomBytes(32).toString('hex');
+
+let cachedSessionVersion = 1;
+let sessionVersionLoaded = false;
 
 function getSigningSecret(): string {
   const envSecret = process.env.PANEL_SESSION_SECRET?.trim();
@@ -19,6 +30,34 @@ function getSigningSecret(): string {
 
 function getEnvPanelPassword(): string {
   return (process.env.PANEL_ACCESS_PASSWORD || '').trim();
+}
+
+export function normalizePanelAccessTitle(raw: unknown, fallback: string): string {
+  const trimmed = typeof raw === 'string' ? raw.replace(/[\r\n\0]/g, '').trim().slice(0, 80) : '';
+  return trimmed || fallback;
+}
+
+async function getCurrentSessionVersion(): Promise<number> {
+  if (sessionVersionLoaded) return cachedSessionVersion;
+  try {
+    const raw = await getSettingValue(PANEL_SESSION_VERSION_KEY);
+    const parsed = raw ? Number.parseInt(raw, 10) : 1;
+    cachedSessionVersion = Number.isFinite(parsed) && parsed >= 1 ? parsed : 1;
+  } catch {
+    cachedSessionVersion = 1;
+  }
+  sessionVersionLoaded = true;
+  return cachedSessionVersion;
+}
+
+export async function revokeAllPanelSessions(): Promise<number> {
+  await ensureDatabaseSeeded();
+  const current = await getCurrentSessionVersion();
+  const next = current + 1;
+  cachedSessionVersion = next;
+  sessionVersionLoaded = true;
+  await upsertSettingValue(PANEL_SESSION_VERSION_KEY, String(next));
+  return next;
 }
 
 function constantTimeCompareStrings(a: string, b: string): boolean {
@@ -72,22 +111,53 @@ export function clearFailedAttempts(ip: string): void {
   failedAttemptsByIp.delete(ip);
 }
 
-export async function isPanelPasswordConfigured(): Promise<boolean> {
-  if (getEnvPanelPassword()) {
+export async function isPanelLockEnabled(): Promise<boolean> {
+  try {
+    const raw = await getSettingValue(PANEL_LOCK_CONFIG_KEY);
+    if (!raw) return true;
+    const parsed = JSON.parse(raw) as { lock_enabled?: unknown };
+    return parsed?.lock_enabled !== false;
+  } catch {
     return true;
   }
-  const storedHash = await getSettingValue(PANEL_HASH_SETTING_KEY);
-  return Boolean(storedHash && storedHash.includes(':'));
+}
+
+export async function getPanelPasswordMeta(): Promise<{
+  configured: boolean;
+  hasDbPassword: boolean;
+  envConfigured: boolean;
+  updatedAt: string;
+}> {
+  const [storedHash, updatedAt] = await Promise.all([
+    getSettingValue(PANEL_HASH_SETTING_KEY),
+    getSettingValue(PANEL_PASSWORD_UPDATED_AT_KEY),
+  ]);
+  await getCurrentSessionVersion();
+  const hasDbPassword = Boolean(storedHash && storedHash.includes(':'));
+  const envConfigured = Boolean(getEnvPanelPassword());
+  return {
+    configured: hasDbPassword || envConfigured,
+    hasDbPassword,
+    envConfigured,
+    updatedAt: (updatedAt || '').trim(),
+  };
+}
+
+export async function isPanelPasswordConfigured(): Promise<boolean> {
+  const meta = await getPanelPasswordMeta();
+  return meta.configured;
 }
 
 export async function verifyPanelPassword(candidate: string): Promise<boolean> {
+  const storedHash = await getSettingValue(PANEL_HASH_SETTING_KEY);
+  if (storedHash && storedHash.includes(':')) {
+    return verifyScryptHash(candidate, storedHash);
+  }
   const envPass = getEnvPanelPassword();
   if (envPass) {
     return constantTimeCompareStrings(candidate, envPass);
   }
-  const storedHash = await getSettingValue(PANEL_HASH_SETTING_KEY);
-  if (!storedHash) return false;
-  return verifyScryptHash(candidate, storedHash);
+  return false;
 }
 
 export async function claimInitialPanelPassword(
@@ -112,6 +182,7 @@ export async function claimInitialPanelPassword(
 
   await ensureDatabaseSeeded();
   const saltedHash = hashPassword(trimmed);
+  const nowIso = new Date().toISOString();
 
   const inserted = await db.transaction(async (tx) => {
     const existing = await tx
@@ -125,6 +196,13 @@ export async function claimInitialPanelPassword(
       .insert(siteSettings)
       .values({ key: PANEL_HASH_SETTING_KEY, value: saltedHash })
       .onConflictDoNothing();
+    await tx
+      .insert(siteSettings)
+      .values({ key: PANEL_PASSWORD_UPDATED_AT_KEY, value: nowIso })
+      .onConflictDoUpdate({
+        target: siteSettings.key,
+        set: { value: nowIso },
+      });
     return true;
   });
 
@@ -139,10 +217,37 @@ export async function claimInitialPanelPassword(
   return { ok: true };
 }
 
+export async function setAdminPanelPassword(
+  password: string
+): Promise<{ ok: true; updatedAt: string } | { ok: false; error: string }> {
+  const trimmed = password.trim();
+  if (trimmed.length < 6 || trimmed.length > 128) {
+    return { ok: false, error: 'A senha do painel deve ter entre 6 e 128 caracteres.' };
+  }
+  await ensureDatabaseSeeded();
+  const saltedHash = hashPassword(trimmed);
+  const nowIso = new Date().toISOString();
+  await Promise.all([
+    upsertSettingValue(PANEL_HASH_SETTING_KEY, saltedHash),
+    upsertSettingValue(PANEL_PASSWORD_UPDATED_AT_KEY, nowIso),
+  ]);
+  await revokeAllPanelSessions();
+  return { ok: true, updatedAt: nowIso };
+}
+
+export async function clearAdminPanelPassword(): Promise<{ ok: true }> {
+  await ensureDatabaseSeeded();
+  await db.delete(siteSettings).where(eq(siteSettings.key, PANEL_HASH_SETTING_KEY));
+  await db.delete(siteSettings).where(eq(siteSettings.key, PANEL_PASSWORD_UPDATED_AT_KEY));
+  await revokeAllPanelSessions();
+  return { ok: true };
+}
+
 export function issuePanelToken(): string {
   const now = Date.now();
   const payloadObj = {
     scope: 'panel_access',
+    ver: cachedSessionVersion,
     iat: now,
     exp: now + PANEL_TOKEN_TTL_MS,
   };
@@ -180,10 +285,12 @@ export function verifyPanelToken(rawToken?: string | null): boolean {
   try {
     const decoded = JSON.parse(Buffer.from(payloadB64, 'base64url').toString('utf8')) as {
       scope?: unknown;
+      ver?: unknown;
       exp?: unknown;
     };
     if (decoded.scope !== 'panel_access') return false;
     if (typeof decoded.exp !== 'number' || decoded.exp <= Date.now()) return false;
+    if (typeof decoded.ver === 'number' && decoded.ver !== cachedSessionVersion) return false;
     return true;
   } catch {
     return false;
@@ -266,7 +373,18 @@ export function isSameOriginOrCustomHeader(req: Request): boolean {
   }
 }
 
-export function requirePanelAuth(req: Request, res: Response, next: NextFunction): void {
+export async function requirePanelAuth(
+  req: Request,
+  res: Response,
+  next: NextFunction
+): Promise<void> {
+  await getCurrentSessionVersion();
+  const lockEnabled = await isPanelLockEnabled();
+  if (!lockEnabled) {
+    next();
+    return;
+  }
+
   const bearerToken = extractBearerFromRequest(req);
   if (bearerToken && verifyPanelToken(bearerToken)) {
     next();

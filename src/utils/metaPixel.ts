@@ -1,10 +1,15 @@
-import {
+import type {
   GoogleTagConfig,
   MetaPixelConfig,
   PublicTrackingConfig,
   SeoSettings,
   TikTokPixelConfig,
-} from '../types';
+} from '../types.ts';
+import {
+  isAdminTelemetryBlocked,
+  isRestrictedTelemetryPath,
+  type TelemetryProviderBadge,
+} from './clickAnalytics.ts';
 
 interface TikTokQueue {
   methods?: string[];
@@ -37,6 +42,141 @@ declare global {
     TiktokAnalyticsObject?: string;
     ttq?: TikTokQueue & unknown[];
     _rodaleveTikTokInitId?: string;
+    _rodalevePageViewPushedPath?: string;
+    _rodalevePixelPageViewPath?: string;
+  }
+}
+
+export function isExternalTelemetryBlocked(): boolean {
+  if (typeof window === 'undefined') return true;
+  if (isAdminTelemetryBlocked()) return true;
+  if (isRestrictedTelemetryPath(window.location?.pathname, window.location?.search)) {
+    return true;
+  }
+  return false;
+}
+
+export function resolveExternalTelemetryStatus(
+  seo?: SeoSettings | null,
+  trackingConfig?: PublicTrackingConfig | null
+): {
+  externalActive: boolean;
+  activeProviders: string[];
+  providers: TelemetryProviderBadge[];
+} {
+  const providersList: TelemetryProviderBadge[] = [];
+  const activeLabels: string[] = [];
+
+  const gtmId = trackingConfig?.gtm?.enabled ? sanitizeGtmId(trackingConfig.gtm.container_id) : '';
+  const gtmActive = Boolean(gtmId && /^GTM-[A-Z0-9]{4,16}$/.test(gtmId));
+  providersList.push({
+    key: 'gtm',
+    label: 'Google Tag Manager',
+    enabled: gtmActive,
+    id: gtmId,
+  });
+  if (gtmActive) activeLabels.push('Google Tag Manager');
+
+  const gtagCfg = resolveEffectiveGoogleTagConfig(seo, trackingConfig);
+  const ga4Id = gtagCfg?.enabled ? sanitizeGoogleTagId(gtagCfg.ga4_id) : '';
+  const ga4Active = Boolean(ga4Id && /^G-[A-Z0-9]{4,20}$/.test(ga4Id));
+  providersList.push({
+    key: 'ga4',
+    label: 'GA4',
+    enabled: ga4Active,
+    id: ga4Id,
+  });
+  if (ga4Active) activeLabels.push('GA4');
+
+  const metaCfg = resolveEffectiveMetaConfig(seo, trackingConfig);
+  const metaId = metaCfg?.enabled ? sanitizePixelId(metaCfg.pixel_id) : '';
+  const metaActive = Boolean(metaId && /^\d{5,25}$/.test(metaId));
+  providersList.push({
+    key: 'meta_pixel',
+    label: 'Meta Pixel',
+    enabled: metaActive,
+    id: metaId,
+  });
+  if (metaActive) activeLabels.push('Meta Pixel');
+
+  const adsId = gtagCfg?.enabled ? sanitizeGoogleTagId(gtagCfg.ads_id) : '';
+  const adsActive = Boolean(adsId && /^AW-[A-Z0-9]{5,20}$/.test(adsId));
+  if (adsActive) {
+    providersList.push({
+      key: 'google_ads',
+      label: 'Google Ads',
+      enabled: true,
+      id: adsId,
+    });
+    activeLabels.push('Google Ads');
+  }
+
+  const ttCfg = resolveEffectiveTikTokConfig(seo, trackingConfig);
+  const ttId = ttCfg?.enabled ? sanitizeTikTokPixelId(ttCfg.pixel_id) : '';
+  const ttActive = Boolean(ttId);
+  if (ttActive) {
+    providersList.push({
+      key: 'tiktok_pixel',
+      label: 'TikTok Pixel',
+      enabled: true,
+      id: ttId,
+    });
+    activeLabels.push('TikTok Pixel');
+  }
+
+  return {
+    externalActive: activeLabels.length > 0,
+    activeProviders: activeLabels,
+    providers: providersList,
+  };
+}
+
+function pushDataLayerEvent(eventName: string, params: Record<string, unknown>): void {
+  if (typeof window === 'undefined' || isExternalTelemetryBlocked()) return;
+  try {
+    window.dataLayer = window.dataLayer || [];
+    window.dataLayer.push({
+      event: eventName,
+      ...params,
+    });
+  } catch {
+    // Ignore dataLayer push issues
+  }
+}
+
+export function ensureEarlyTrackingQueues(
+  seo?: SeoSettings | null,
+  trackingConfig?: PublicTrackingConfig | null
+): void {
+  if (typeof window === 'undefined' || isExternalTelemetryBlocked()) return;
+  const status = resolveExternalTelemetryStatus(seo, trackingConfig);
+  if (!status.externalActive) return;
+
+  window.dataLayer = window.dataLayer || [];
+
+  const gtagCfg = resolveEffectiveGoogleTagConfig(seo, trackingConfig);
+  if (gtagCfg?.enabled && (gtagCfg.ga4_id || gtagCfg.ads_id) && !window.gtag) {
+    window.gtag = function gtagQueueProxy() {
+      // eslint-disable-next-line prefer-rest-params
+      window.dataLayer?.push(arguments);
+    };
+  }
+
+  const metaCfg = resolveEffectiveMetaConfig(seo, trackingConfig);
+  if (metaCfg?.enabled && sanitizePixelId(metaCfg.pixel_id) && !window.fbq) {
+    const n: NonNullable<Window['fbq']> = function (...args: unknown[]) {
+      if (n.callMethod) {
+        n.callMethod(...args);
+      } else {
+        n.queue?.push(args);
+      }
+    };
+    n.push = n;
+    n.loaded = false;
+    n.version = '2.0';
+    n.queue = [];
+    window.fbq = n;
+    if (!window._fbq) window._fbq = n;
   }
 }
 
@@ -202,20 +342,24 @@ export function initMetaPixel(config?: MetaPixelConfig): void {
     n.queue = [];
     window.fbq = n;
     if (!window._fbq) window._fbq = n;
+  } else {
+    window.fbq.loaded = true;
+  }
 
-    if (!document.querySelector('script[data-rodaleve-pixel="true"]')) {
-      const script = document.createElement('script');
-      script.async = true;
-      script.src = 'https://connect.facebook.net/en_US/fbevents.js';
-      script.setAttribute('data-rodaleve-pixel', 'true');
-      document.head.appendChild(script);
-    }
+  if (!document.querySelector('script[data-rodaleve-pixel="true"]')) {
+    const script = document.createElement('script');
+    script.async = true;
+    script.src = 'https://connect.facebook.net/en_US/fbevents.js';
+    script.setAttribute('data-rodaleve-pixel', 'true');
+    document.head.appendChild(script);
   }
 
   window.fbq('init', pixelId);
   window._rodalevePixelInitId = pixelId;
 
-  if (config.events?.page_view !== false) {
+  const currentPath = window.location.pathname || '/';
+  if (config.events?.page_view !== false && window._rodalevePixelPageViewPath !== currentPath) {
+    window._rodalevePixelPageViewPath = currentPath;
     window.fbq('track', 'PageView');
   }
 
@@ -262,7 +406,9 @@ export function initGoogleTag(config?: GoogleTagConfig): void {
   }
 
   window.gtag('js', new Date());
-  const sendPageView = config.events?.page_view !== false;
+  const currentPath = window.location.pathname || '/';
+  const alreadySentPageView = window._rodalevePageViewPushedPath === currentPath;
+  const sendPageView = config.events?.page_view !== false && !alreadySentPageView;
   if (ga4Id) {
     window.gtag('config', ga4Id, { send_page_view: sendPageView });
   }
@@ -453,11 +599,87 @@ function resolveEffectiveTikTokConfig(
   return seo?.tiktok_pixel;
 }
 
+export function trackAllPixelsPageView(
+  seo: SeoSettings | undefined,
+  params: Record<string, unknown>,
+  trackingConfig?: PublicTrackingConfig | null
+): void {
+  if (typeof window === 'undefined' || isExternalTelemetryBlocked()) return;
+  ensureEarlyTrackingQueues(seo, trackingConfig);
+
+  const currentPath =
+    (typeof params.page_path === 'string' && params.page_path) || window.location.pathname || '/';
+  if (window._rodalevePageViewPushedPath === currentPath) return;
+
+  const status = resolveExternalTelemetryStatus(seo, trackingConfig);
+  if (!status.externalActive) return;
+
+  window._rodalevePageViewPushedPath = currentPath;
+
+  const pageViewPayload: Record<string, unknown> = {
+    page_path: currentPath,
+    page_title: typeof document !== 'undefined' ? document.title : '',
+    ...params,
+  };
+
+  const gtmActive = Boolean(
+    trackingConfig?.gtm?.enabled && sanitizeGtmId(trackingConfig.gtm.container_id)
+  );
+  const metaCfg = resolveEffectiveMetaConfig(seo, trackingConfig);
+  const gtagCfg = resolveEffectiveGoogleTagConfig(seo, trackingConfig);
+  const ttCfg = resolveEffectiveTikTokConfig(seo, trackingConfig);
+
+  if (
+    gtmActive ||
+    metaCfg?.events?.page_view !== false ||
+    gtagCfg?.events?.page_view !== false ||
+    ttCfg?.events?.page_view !== false
+  ) {
+    pushDataLayerEvent('page_view', {
+      standard_event: 'PageView',
+      ...pageViewPayload,
+    });
+  }
+
+  if (
+    metaCfg?.enabled &&
+    metaCfg.events?.page_view !== false &&
+    sanitizePixelId(metaCfg.pixel_id) &&
+    window.fbq &&
+    window._rodalevePixelPageViewPath !== currentPath
+  ) {
+    window._rodalevePixelPageViewPath = currentPath;
+    window.fbq('track', 'PageView', pageViewPayload);
+  }
+
+  if (
+    gtagCfg?.enabled &&
+    gtagCfg.events?.page_view !== false &&
+    (sanitizeGoogleTagId(gtagCfg.ga4_id) || sanitizeGoogleTagId(gtagCfg.ads_id)) &&
+    window.gtag
+  ) {
+    window.gtag('event', 'page_view', pageViewPayload);
+  }
+
+  if (
+    ttCfg?.enabled &&
+    ttCfg.events?.page_view !== false &&
+    sanitizeTikTokPixelId(ttCfg.pixel_id) &&
+    window.ttq?.page
+  ) {
+    window.ttq.page();
+  }
+}
+
 export function initAllTrackingPixels(
   seo?: SeoSettings | null,
   trackingConfig?: PublicTrackingConfig | null
 ): void {
   if (!seo && !trackingConfig) return;
+  if (typeof window === 'undefined') return;
+  if (isExternalTelemetryBlocked()) return;
+
+  ensureEarlyTrackingQueues(seo, trackingConfig);
 
   if (trackingConfig?.meta_pixel?.enabled && trackingConfig.meta_pixel.domain_verification) {
     syncMetaDomainVerification(trackingConfig.meta_pixel.domain_verification);
@@ -470,6 +692,7 @@ export function initAllTrackingPixels(
   );
 
   const runThirdPartyInits = () => {
+    if (isExternalTelemetryBlocked()) return;
     try {
       if (trackingConfig?.gtm?.enabled && trackingConfig.gtm.container_id) {
         initGtm(trackingConfig.gtm.container_id);
@@ -482,7 +705,6 @@ export function initAllTrackingPixels(
     }
   };
 
-  if (typeof window === 'undefined') return;
   const win = window as Window & {
     requestIdleCallback?: (cb: () => void, opts?: { timeout: number }) => number;
   };
@@ -497,7 +719,7 @@ export function trackPixelViewContent(
   config: MetaPixelConfig | undefined,
   params: Record<string, unknown>
 ): void {
-  if (typeof window === 'undefined') return;
+  if (typeof window === 'undefined' || isExternalTelemetryBlocked()) return;
   if (!config?.enabled || !config.events?.view_content) return;
   const pixelId = sanitizePixelId(config.pixel_id);
   if (!pixelId || !window.fbq) return;
@@ -508,7 +730,7 @@ export function trackPixelLeadContact(
   config: MetaPixelConfig | undefined,
   params: Record<string, unknown>
 ): void {
-  if (typeof window === 'undefined') return;
+  if (typeof window === 'undefined' || isExternalTelemetryBlocked()) return;
   if (!config?.enabled || !config.events?.lead_contact) return;
   const pixelId = sanitizePixelId(config.pixel_id);
   if (!pixelId || !window.fbq) return;
@@ -516,16 +738,49 @@ export function trackPixelLeadContact(
   window.fbq('track', 'Contact', params);
 }
 
+function normalizeMonetaryValue(raw: unknown): number | undefined {
+  if (typeof raw !== 'number' || !Number.isFinite(raw) || raw < 0) return undefined;
+  return Number(raw.toFixed(2));
+}
+
 export function trackAllPixelsViewContent(
   seo: SeoSettings | undefined,
   params: Record<string, unknown>,
   trackingConfig?: PublicTrackingConfig | null
 ): void {
-  if (typeof window === 'undefined') return;
-  const metaCfg = resolveEffectiveMetaConfig(seo, trackingConfig);
-  trackPixelViewContent(metaCfg, params);
+  if (typeof window === 'undefined' || isExternalTelemetryBlocked()) return;
+  ensureEarlyTrackingQueues(seo, trackingConfig);
 
+  const numericValue = normalizeMonetaryValue(params.value);
+  const enrichedParams: Record<string, unknown> = {
+    ...params,
+    currency: (typeof params.currency === 'string' && params.currency) || 'BRL',
+    ...(numericValue !== undefined ? { value: numericValue } : {}),
+  };
+
+  const status = resolveExternalTelemetryStatus(seo, trackingConfig);
+  const gtmActive = Boolean(
+    trackingConfig?.gtm?.enabled && sanitizeGtmId(trackingConfig.gtm.container_id)
+  );
+  const metaCfg = resolveEffectiveMetaConfig(seo, trackingConfig);
   const gtagCfg = resolveEffectiveGoogleTagConfig(seo, trackingConfig);
+  const ttCfg = resolveEffectiveTikTokConfig(seo, trackingConfig);
+
+  if (
+    status.externalActive &&
+    (gtmActive ||
+      metaCfg?.events?.view_content !== false ||
+      gtagCfg?.events?.view_content !== false ||
+      ttCfg?.events?.view_content !== false)
+  ) {
+    pushDataLayerEvent('view_content', {
+      standard_event: 'ViewContent',
+      ...enrichedParams,
+    });
+  }
+
+  trackPixelViewContent(metaCfg, enrichedParams);
+
   if (
     gtagCfg?.enabled &&
     gtagCfg.events?.view_content &&
@@ -533,20 +788,32 @@ export function trackAllPixelsViewContent(
     window.gtag
   ) {
     window.gtag('event', 'view_item', {
-      item_name: params.content_name,
-      item_category: params.content_category,
-      ...params,
+      item_name: enrichedParams.content_name,
+      item_category: enrichedParams.content_category,
+      currency: 'BRL',
+      ...(numericValue !== undefined
+        ? {
+            value: numericValue,
+            items: [
+              {
+                item_name: enrichedParams.content_name,
+                item_category: enrichedParams.content_category,
+                price: numericValue,
+              },
+            ],
+          }
+        : {}),
+      ...enrichedParams,
     });
   }
 
-  const ttCfg = resolveEffectiveTikTokConfig(seo, trackingConfig);
   if (
     ttCfg?.enabled &&
     ttCfg.events?.view_content &&
     sanitizeTikTokPixelId(ttCfg.pixel_id) &&
     window.ttq?.track
   ) {
-    window.ttq.track('ViewContent', params);
+    window.ttq.track('ViewContent', enrichedParams);
   }
 }
 
@@ -555,40 +822,72 @@ export function trackAllPixelsLeadContact(
   params: Record<string, unknown>,
   trackingConfig?: PublicTrackingConfig | null
 ): void {
-  if (typeof window === 'undefined') return;
-  const metaCfg = resolveEffectiveMetaConfig(seo, trackingConfig);
-  trackPixelLeadContact(metaCfg, params);
+  if (typeof window === 'undefined' || isExternalTelemetryBlocked()) return;
+  ensureEarlyTrackingQueues(seo, trackingConfig);
 
+  const numericValue = normalizeMonetaryValue(params.value);
+  const enrichedParams: Record<string, unknown> = {
+    ...params,
+    currency: (typeof params.currency === 'string' && params.currency) || 'BRL',
+    ...(numericValue !== undefined ? { value: numericValue } : {}),
+  };
+
+  const status = resolveExternalTelemetryStatus(seo, trackingConfig);
+  const gtmActive = Boolean(
+    trackingConfig?.gtm?.enabled && sanitizeGtmId(trackingConfig.gtm.container_id)
+  );
+  const metaCfg = resolveEffectiveMetaConfig(seo, trackingConfig);
   const gtagCfg = resolveEffectiveGoogleTagConfig(seo, trackingConfig);
+  const ttCfg = resolveEffectiveTikTokConfig(seo, trackingConfig);
+
+  if (
+    status.externalActive &&
+    (gtmActive ||
+      metaCfg?.events?.lead_contact !== false ||
+      gtagCfg?.events?.lead_contact !== false ||
+      ttCfg?.events?.lead_contact !== false)
+  ) {
+    pushDataLayerEvent('lead_contact', {
+      standard_event: 'Lead',
+      ...enrichedParams,
+    });
+  }
+
+  trackPixelLeadContact(metaCfg, enrichedParams);
+
   const ga4Id = sanitizeGoogleTagId(gtagCfg?.ga4_id);
   const adsId = sanitizeGoogleTagId(gtagCfg?.ads_id);
   if (gtagCfg?.enabled && gtagCfg.events?.lead_contact && (ga4Id || adsId) && window.gtag) {
     window.gtag('event', 'generate_lead', {
-      event_category: 'WhatsApp',
-      event_label: params.content_name,
-      ...params,
+      event_category: enrichedParams.event_category || 'WhatsApp',
+      event_label: enrichedParams.content_name,
+      currency: 'BRL',
+      ...(numericValue !== undefined ? { value: numericValue } : {}),
+      ...enrichedParams,
     });
     window.gtag('event', 'contact', {
-      event_category: 'WhatsApp',
-      event_label: params.content_name,
-      ...params,
+      event_category: enrichedParams.event_category || 'WhatsApp',
+      event_label: enrichedParams.content_name,
+      currency: 'BRL',
+      ...(numericValue !== undefined ? { value: numericValue } : {}),
+      ...enrichedParams,
     });
     const convLabel = sanitizeGoogleConversionLabel(gtagCfg.conversion_label);
     if (adsId && convLabel) {
       window.gtag('event', 'conversion', {
         send_to: `${adsId}/${convLabel}`,
+        ...(numericValue !== undefined ? { value: numericValue, currency: 'BRL' } : {}),
       });
     }
   }
 
-  const ttCfg = resolveEffectiveTikTokConfig(seo, trackingConfig);
   if (
     ttCfg?.enabled &&
     ttCfg.events?.lead_contact &&
     sanitizeTikTokPixelId(ttCfg.pixel_id) &&
     window.ttq?.track
   ) {
-    window.ttq.track('SubmitForm', params);
-    window.ttq.track('Contact', params);
+    window.ttq.track('SubmitForm', enrichedParams);
+    window.ttq.track('Contact', enrichedParams);
   }
 }

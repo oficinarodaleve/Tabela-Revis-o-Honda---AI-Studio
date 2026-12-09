@@ -2633,7 +2633,21 @@ function extractNestedServicosFallback(obj: Record<string, unknown>): {
         }
       }
 
-      const tipoVal = pickString(item, ['tipo_os', 'tipoos', 'descricaotipoos', 'tipo', 'tiposervico']);
+      const tipoVal = pickString(
+        item,
+        [
+          'tipo_os',
+          'tipoos',
+          'descricaotipoos',
+          'ostipotexto',
+          'tipoostexto',
+          'ostipo',
+          'descricaoostipo',
+          'tipo',
+          'tiposervico',
+        ],
+        { preferredNestedKeys: ['Texto', 'DescricaoTipoOS', 'Descricao', 'Nome'] }
+      );
       if (tipoVal) tipos.push(tipoVal);
 
       if (!situacaoApontamento) {
@@ -2836,23 +2850,39 @@ export function parseSingleBoxRow(
   ]);
 
   const tipo =
-    pickString(obj, [
-      'tipo_os',
-      'tipoos',
-      'descricaotipoos',
-      'ostipo',
-      'tipobase',
-      'ostipobase',
-      'tipo',
-      'tipo_servico',
-      'tiposervico',
-      'descricaorecepcaotipo',
-      'recepcaotipo',
-      'tipo_revisao',
-      'servico',
-      'servicos',
-      'categoria',
-    ]) || nestedFallback.tipo;
+    pickString(
+      obj,
+      [
+        'tipo_os',
+        'tipoos',
+        'descricaotipoos',
+        'ostipotexto',
+        'tipoostexto',
+        'ostipo',
+        'descricaoostipo',
+        'autocompleteostipo',
+        'autocompletetipoos',
+        'ostipobasetexto',
+        'descricaoostipobase',
+        'tipobase',
+        'ostipobase',
+        'osrecepcaotipotexto',
+        'recepcaotipotexto',
+        'descricaorecepcaotipo',
+        'descricaotiporecepcao',
+        'osrecepcaotipo',
+        'recepcaotipo',
+        'tiporecepcao',
+        'tipo',
+        'tipo_servico',
+        'tiposervico',
+        'tipo_revisao',
+        'servico',
+        'servicos',
+        'categoria',
+      ],
+      { preferredNestedKeys: ['Texto', 'DescricaoTipoOS', 'Descricao', 'Nome'] }
+    ) || nestedFallback.tipo;
 
   const clienteRaw = pickString(
     obj,

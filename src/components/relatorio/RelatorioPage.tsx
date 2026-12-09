@@ -11,10 +11,12 @@ import {
   syncRelatorioFromServer,
 } from "../../utils/relatorioSync";
 import { getTodayBahiaIsoDate, isAllowedTecnico, isValidIsoDateString } from "../../utils/boxNormalize";
+import type { PanelPageSeoConfig } from "../../types";
 
 export interface RelatorioPageProps {
   logoUrl?: string;
   isAdminLoggedIn?: boolean;
+  seoConfig?: PanelPageSeoConfig | null;
   onNavigate: (path: string) => void;
   onPanelAuthExpired?: () => void;
   onLogoutPanel?: () => void;
@@ -224,6 +226,7 @@ function DailyBarChart({ title, subtitle, data, mode, accentColor }: DailyBarCha
 
 export function RelatorioPage({
   logoUrl,
+  seoConfig,
   onNavigate,
   onLogoutPanel,
 }: RelatorioPageProps) {
@@ -360,17 +363,18 @@ export function RelatorioPage({
 
   useEffect(() => {
     mountedRef.current = true;
-    document.title = "Oficina — Relatório | Rodaleve";
+    document.title = seoConfig?.meta_title?.trim() || "Oficina — Relatório | Rodaleve";
     const metaDesc = document.querySelector('meta[name="description"]');
     if (metaDesc) {
       metaDesc.setAttribute(
         "content",
-        "Oficina Rodaleve — Performance da oficina, serviços, mercadorias e rentabilidade de peças."
+        seoConfig?.meta_description?.trim() ||
+          "Oficina Rodaleve — Performance da oficina, serviços, mercadorias e rentabilidade de peças."
       );
     }
     const metaRobots = document.querySelector('meta[name="robots"]');
     if (metaRobots) {
-      metaRobots.setAttribute("content", "noindex, nofollow");
+      metaRobots.setAttribute("content", seoConfig?.robots_policy || "noindex, nofollow");
     }
 
     void executarSync(filtersRef.current);

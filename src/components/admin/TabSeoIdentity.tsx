@@ -27,6 +27,7 @@ import {
   buildSyncedSitemapXml,
   isBase64DataImage,
   LEGACY_CANONICAL_HOST,
+  normalizeDomainConfig,
   resolveCanonicalBaseUrl,
 } from '../../utils/seoSchema';
 import { buildJsonLd } from '../SeoHeadSync';
@@ -58,6 +59,7 @@ function normalizeSeoDraft(seo: SeoSettings): SeoSettings {
     meta_keywords: seo.meta_keywords || '',
     author_brand: seo.author_brand || 'Rodaleve Honda',
     canonical_url: seo.canonical_url || '',
+    domain_config: normalizeDomainConfig(seo.domain_config),
     og_same_title: seo.og_same_title ?? true,
     og_title: seo.og_title || '',
     og_same_description: seo.og_same_description ?? true,
@@ -1215,6 +1217,12 @@ export function TabSeoIdentity({
                   placeholder="https://oficinarodaleve.ai.studio"
                   className="mt-1 w-full rounded-xl border border-border bg-card/90 px-3 py-2 font-mono text-xs text-ink focus:border-brand focus:outline-none"
                 />
+                {draft.domain_config?.enabled && draft.domain_config?.custom_domain && (
+                  <p className="mt-1.5 text-[11px] font-medium text-emerald-700 dark:text-emerald-300">
+                    Sincronizado automaticamente com o domínio oficial configurado na aba Domínio:{' '}
+                    <span className="font-mono">{draft.domain_config.custom_domain}</span>.
+                  </p>
+                )}
                 {hasDomainDesync && (
                   <p className="mt-1.5 text-[11px] font-medium text-amber-800 dark:text-amber-300">
                     A URL Canônica difere do domínio configurado em robots.txt ou sitemap.xml. Clique em &ldquo;Sincronizar sitemap e robots&rdquo; para alinhar.

@@ -1,17 +1,22 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
+  Activity,
   AlertTriangle,
   BarChart3,
   Bike,
+  CheckCircle2,
   Download,
+  Eye,
   FileSpreadsheet,
   Filter,
   Globe,
   Info,
+  Layers,
   MapPin,
   MessageCircle,
   MousePointerClick,
   RefreshCw,
+  ShieldCheck,
   Tag,
   Trash2,
   TrendingUp,
@@ -327,6 +332,129 @@ export function TabClicksOrigin({ models, onToast }: TabClicksOriginProps) {
           </button>
         </div>
       )}
+
+      {/* Painel Superior: Status das Integrações & Eventos Padrão */}
+      <section className="glass-card rounded-2xl border p-5 sm:p-6">
+        <div className="flex flex-col justify-between gap-3 border-b border-border/60 pb-4 lg:flex-row lg:items-center">
+          <div>
+            <h3 className="flex items-center gap-2 font-display text-base font-extrabold text-ink sm:text-lg">
+              <Activity className="h-4.5 w-4.5 text-brand-text" />
+              Status das Integrações &amp; Eventos Padrão
+            </h3>
+            <p className="mt-0.5 text-xs text-ink-muted">
+              Tags ativas em Integrações &amp; API e contagem unificada de PageView, ViewContent e Lead / Contact no período filtrado.
+            </p>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            {(data?.telemetryStatus?.providers && data.telemetryStatus.providers.length > 0
+              ? data.telemetryStatus.providers
+              : [
+                  { key: 'gtm' as const, label: 'Google Tag Manager', enabled: false, id: '' },
+                  { key: 'ga4' as const, label: 'GA4', enabled: false, id: '' },
+                  { key: 'meta_pixel' as const, label: 'Meta Pixel', enabled: false, id: '' },
+                ]
+            ).map((prov) => (
+              <span
+                key={prov.key}
+                title={
+                  prov.enabled
+                    ? `${prov.label} ativo (${prov.id}) recebendo PageView, ViewContent e Lead / Contact`
+                    : `${prov.label} não configurado ou desativado em Integrações & API`
+                }
+                className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-[11px] font-bold ${
+                  prov.enabled
+                    ? 'border-emerald-500/35 bg-emerald-500/12 text-emerald-700 dark:text-emerald-300'
+                    : 'border-border bg-card/70 text-ink-muted'
+                }`}
+              >
+                <CheckCircle2
+                  className={`h-3.5 w-3.5 shrink-0 ${
+                    prov.enabled ? 'text-emerald-600 dark:text-emerald-300' : 'opacity-40'
+                  }`}
+                />
+                <span>{prov.label}:</span>
+                <span className={prov.enabled ? 'font-mono text-[10px]' : ''}>
+                  {prov.enabled ? prov.id : 'Inativo'}
+                </span>
+              </span>
+            ))}
+
+            <span className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-2.5 py-1 text-[11px] font-bold text-emerald-700 dark:text-emerald-300">
+              <ShieldCheck className="h-3.5 w-3.5 shrink-0" />
+              Acessos /gestor filtrados
+            </span>
+          </div>
+        </div>
+
+        <div className="mt-4 grid grid-cols-1 gap-3.5 md:grid-cols-3">
+          <div className="glass-soft rounded-xl border p-4">
+            <div className="flex items-center justify-between gap-2">
+              <div>
+                <p className="text-[11px] font-bold uppercase tracking-wider text-ink-muted">
+                  PageView
+                </p>
+                <p className="text-xs font-semibold text-ink">Visualização de Página</p>
+              </div>
+              <span className="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-blue-500/15 text-blue-700 dark:text-blue-300">
+                <Eye className="h-4 w-4" />
+              </span>
+            </div>
+            <p className="mt-2.5 font-display text-2xl font-extrabold tracking-tight text-ink tabular-nums sm:text-3xl">
+              {loading && !data
+                ? '—'
+                : (data?.standardEvents?.pageView ?? 0).toLocaleString('pt-BR')}
+            </p>
+            <p className="mt-1 text-[11px] text-ink-muted">
+              Visitas registradas somente nas rotas públicas do site
+            </p>
+          </div>
+
+          <div className="glass-soft rounded-xl border p-4">
+            <div className="flex items-center justify-between gap-2">
+              <div>
+                <p className="text-[11px] font-bold uppercase tracking-wider text-ink-muted">
+                  ViewContent
+                </p>
+                <p className="text-xs font-semibold text-ink">Visualização de Produto/Modelo</p>
+              </div>
+              <span className="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-brand-soft text-brand-text">
+                <Layers className="h-4 w-4" />
+              </span>
+            </div>
+            <p className="mt-2.5 font-display text-2xl font-extrabold tracking-tight text-ink tabular-nums sm:text-3xl">
+              {loading && !data
+                ? '—'
+                : (data?.standardEvents?.viewContent ?? 0).toLocaleString('pt-BR')}
+            </p>
+            <p className="mt-1 text-[11px] text-ink-muted">
+              Seleção de motos, troca de revisões e filtro de categorias
+            </p>
+          </div>
+
+          <div className="glass-soft rounded-xl border p-4">
+            <div className="flex items-center justify-between gap-2">
+              <div>
+                <p className="text-[11px] font-bold uppercase tracking-wider text-ink-muted">
+                  Lead / Contact
+                </p>
+                <p className="text-xs font-semibold text-ink">Conversão / Contato</p>
+              </div>
+              <span className="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-emerald-500/15 text-emerald-700 dark:text-emerald-300">
+                <MessageCircle className="h-4 w-4" />
+              </span>
+            </div>
+            <p className="mt-2.5 font-display text-2xl font-extrabold tracking-tight text-ink tabular-nums sm:text-3xl">
+              {loading && !data
+                ? '—'
+                : (data?.standardEvents?.leadContact ?? 0).toLocaleString('pt-BR')}
+            </p>
+            <p className="mt-1 text-[11px] text-ink-muted">
+              Cliques em Agendar no WhatsApp e Como chegar nas unidades
+            </p>
+          </div>
+        </div>
+      </section>
 
       {/* 4 KPI Cards */}
       <section className="grid grid-cols-1 gap-4 sm:grid-cols-2 xl:grid-cols-4">

@@ -2056,6 +2056,391 @@ test('34) Helpers SEO: alerta Base64 em og:image, sugestão otimizada e sincroni
   assert.doesNotMatch(sitemap, /revisoes\.rodaleve\.com\.br/);
 });
 
+test('35) Domínio personalizado: validação SSRF, inferência raiz/subdomínio, extração de host DNS e applyOfficialDomainToSeo', async () => {
+  const { INITIAL_SEO_SETTINGS } = await import('../src/server/seedData.ts');
+  const {
+    applyOfficialDomainToSeo,
+    buildJsonLdGraph,
+    extractSubdomainHostLabel,
+    inferDomainType,
+    normalizeCustomDomainUrl,
+    resolveCanonicalBaseUrl,
+  } = await import('../src/utils/seoSchema.ts');
+  const { isPrivateOrReservedIp, verifyDomainConnection } = await import(
+    '../src/server/domainCheck.ts'
+  );
+
+  // Normalização e bloqueio SSRF
+  assert.equal(
+    normalizeCustomDomainUrl('http://revisao.rodalevehonda.com.br/'),
+    'https://revisao.rodalevehonda.com.br'
+  );
+  assert.equal(normalizeCustomDomainUrl('rodalevehonda.com.br'), 'https://rodalevehonda.com.br');
+  assert.equal(normalizeCustomDomainUrl('localhost:3000'), '');
+  assert.equal(normalizeCustomDomainUrl('http://127.0.0.1/test'), '');
+  assert.equal(normalizeCustomDomainUrl('https://169.254.169.254/latest'), '');
+  assert.equal(normalizeCustomDomainUrl('https://intranet.local'), '');
+
+  assert.equal(isPrivateOrReservedIp('127.0.0.1'), true);
+  assert.equal(isPrivateOrReservedIp('10.0.0.5'), true);
+  assert.equal(isPrivateOrReservedIp('172.16.4.1'), true);
+  assert.equal(isPrivateOrReservedIp('192.168.1.20'), true);
+  assert.equal(isPrivateOrReservedIp('169.254.169.254'), true);
+  assert.equal(isPrivateOrReservedIp('::1'), true);
+  assert.equal(isPrivateOrReservedIp('216.239.32.21'), false);
+
+  // Inferência de tipo e extração de host para DNS
+  assert.equal(inferDomainType('revisao.rodalevehonda.com.br'), 'subdomain');
+  assert.equal(inferDomainType('rodalevehonda.com.br'), 'root');
+  assert.equal(inferDomainType('rodaleve.com'), 'root');
+  assert.equal(extractSubdomainHostLabel('revisao.rodalevehonda.com.br', 'subdomain'), 'revisao');
+  assert.equal(extractSubdomainHostLabel('rodalevehonda.com.br', 'root'), '@');
+
+  // Ativação oficial sincroniza URL canônica, robots.txt, sitemap.xml e Schema.org
+  const syncedSeo = applyOfficialDomainToSeo(INITIAL_SEO_SETTINGS, {
+    custom_domain: 'revisao.rodalevehonda.com.br',
+    domain_type: 'subdomain',
+    enabled: true,
+  });
+
+  assert.equal(syncedSeo.canonical_url, 'https://revisao.rodalevehonda.com.br');
+  assert.equal(resolveCanonicalBaseUrl(syncedSeo), 'https://revisao.rodalevehonda.com.br');
+  assert.match(syncedSeo.robots_txt, /Sitemap: https:\/\/revisao\.rodalevehonda\.com\.br\/sitemap\.xml/);
+  assert.match(syncedSeo.sitemap_xml, /<loc>https:\/\/revisao\.rodalevehonda\.com\.br\/<\/loc>/);
+
+  const jsonLd = buildJsonLdGraph(
+    syncedSeo,
+    [],
+    [
+      {
+        id: 1,
+        name: 'CG 160 Titan',
+        segment_slug: 'cub_scooter',
+        image_url: '/cg.png',
+        hidden: false,
+        sort_order: 1,
+      },
+    ]
+  ) as { '@graph': Array<Record<string, unknown>> };
+  const org = jsonLd['@graph'].find((node) => node['@type'] === 'Organization');
+  assert.equal(org?.url, 'https://revisao.rodalevehonda.com.br/');
+
+  // Desativação restaura domínio padrão
+  const revertedSeo = applyOfficialDomainToSeo(syncedSeo, {
+    custom_domain: 'https://revisao.rodalevehonda.com.br',
+    domain_type: 'subdomain',
+    enabled: false,
+  });
+  assert.equal(revertedSeo.canonical_url, 'https://oficinarodaleve.ai.studio');
+
+  // Verificador retorna not_configured para entrada vazia/inválida
+  const emptyCheck = await verifyDomainConnection('');
+  assert.equal(emptyCheck.status, 'not_configured');
+  const localCheck = await verifyDomainConnection('http://127.0.0.1');
+  assert.equal(localCheck.status, 'not_configured');
+});
+
+test('36) Mensagem de agendamento WhatsApp inclui o link oficial sincronizado quando informado', async () => {
+  const { buildWhatsAppScheduleMessage } = await import('../src/utils/whatsappSchedule.ts');
+  const { INITIAL_SEO_SETTINGS } = await import('../src/server/seedData.ts');
+
+  const msg = buildWhatsAppScheduleMessage({
+    model: {
+      id: 10,
+      name: 'CG 160 Titan',
+      segment_slug: 'cub_scooter',
+      image_url: '/cg.jpg',
+      hidden: false,
+      sort_order: 1,
+    },
+    revisionNumber: 1,
+    revisionLabel: '1ª Revisão',
+    revisionSubtitle: '1.000 km',
+    summary: {
+      items: [],
+      partsTotalWithOptionals: 85,
+      partsTotalWithoutOptionals: 85,
+      laborCost: 0,
+      hasDefinedLabor: true,
+      tmoHours: 0.4,
+      totalWithoutOptionals: 85,
+      totalWithOptionals: 85,
+      oilSurplusNotice: null,
+    },
+    includeOptionals: false,
+    unit: INITIAL_SEO_SETTINGS.units[0],
+    siteUrl: 'https://revisao.rodalevehonda.com.br/',
+  });
+
+  assert.match(msg, /🔗 \*Tabela oficial:\* https:\/\/revisao\.rodalevehonda\.com\.br\/#model-card-10/);
+});
+
+test('37) Telemetria padrão (PageView, ViewContent, Lead/Contact): bloqueio de /gestor e status externo', async () => {
+  const {
+    aggregateAnalyticsDashboard,
+    isRestrictedTelemetryPath,
+  } = await import('../src/utils/clickAnalytics.ts');
+  const { resolveExternalTelemetryStatus } = await import('../src/utils/metaPixel.ts');
+  const { INITIAL_SEO_SETTINGS } = await import('../src/server/seedData.ts');
+
+  // 1. Rotas administrativas e modos de edição bloqueados
+  assert.equal(isRestrictedTelemetryPath('/gestor'), true);
+  assert.equal(isRestrictedTelemetryPath('/gestor/dominio'), true);
+  assert.equal(isRestrictedTelemetryPath('/gestor?tab=cliques'), true);
+  assert.equal(isRestrictedTelemetryPath('/box'), true);
+  assert.equal(isRestrictedTelemetryPath('/relatorio'), true);
+  assert.equal(isRestrictedTelemetryPath('/', '?visual_editor=1'), true);
+  assert.equal(isRestrictedTelemetryPath('/', '?html_editor=1'), true);
+  assert.equal(isRestrictedTelemetryPath('/'), false);
+  assert.equal(isRestrictedTelemetryPath('/politica-de-privacidade'), false);
+
+  // 2. Agregação separa PageView/ViewContent/LeadContact e descarta registros de /gestor
+  const dashboard = aggregateAnalyticsDashboard(
+    [
+      {
+        sessionId: 's-public-1',
+        eventType: 'page_view',
+        modelId: null,
+        modelName: '',
+        revisionNumber: null,
+        channel: 'Google Ads',
+        utmSource: 'google',
+        utmMedium: 'cpc',
+        utmCampaign: 'campanha_cg',
+        utmContent: '',
+        referrerHost: 'google.com',
+        pagePath: '/',
+        createdAt: '2026-12-09T10:00:00.000Z',
+      },
+      {
+        sessionId: 's-admin-leak',
+        eventType: 'page_view',
+        modelId: null,
+        modelName: '',
+        revisionNumber: null,
+        channel: 'Acesso Direto',
+        utmSource: '',
+        utmMedium: '',
+        utmCampaign: '',
+        utmContent: '',
+        referrerHost: '',
+        pagePath: '/gestor',
+        createdAt: '2026-12-09T10:01:00.000Z',
+      },
+      {
+        sessionId: 's-public-1',
+        eventType: 'model_view',
+        modelId: 10,
+        modelName: 'Honda CG 160 Titan',
+        revisionNumber: 1,
+        channel: 'Google Ads',
+        utmSource: 'google',
+        utmMedium: 'cpc',
+        utmCampaign: 'campanha_cg',
+        utmContent: '',
+        referrerHost: 'google.com',
+        pagePath: '/',
+        createdAt: '2026-12-09T10:02:00.000Z',
+      },
+      {
+        sessionId: 's-public-1',
+        eventType: 'whatsapp_click',
+        modelId: 10,
+        modelName: 'Honda CG 160 Titan',
+        revisionNumber: 1,
+        channel: 'Google Ads',
+        utmSource: 'google',
+        utmMedium: 'cpc',
+        utmCampaign: 'campanha_cg',
+        utmContent: '',
+        referrerHost: 'google.com',
+        pagePath: '/',
+        createdAt: '2026-12-09T10:03:00.000Z',
+      },
+      {
+        sessionId: 's-public-1',
+        eventType: 'units_click',
+        modelId: null,
+        modelName: 'Como chegar: Vitória da Conquista',
+        revisionNumber: null,
+        channel: 'Google Ads',
+        utmSource: 'google',
+        utmMedium: 'cpc',
+        utmCampaign: 'campanha_cg',
+        utmContent: '',
+        referrerHost: 'google.com',
+        pagePath: '/',
+        createdAt: '2026-12-09T10:04:00.000Z',
+      },
+    ],
+    { period: '30d' }
+  );
+
+  assert.equal(dashboard.standardEvents.pageView, 1);
+  assert.equal(dashboard.standardEvents.viewContent, 1);
+  assert.equal(dashboard.standardEvents.leadContact, 2);
+  // totalClicks permanece focado em interações (não inflado por page_view)
+  assert.equal(dashboard.kpis.totalClicks, 3);
+  assert.equal(dashboard.kpis.modelClicks, 1);
+  assert.equal(dashboard.kpis.whatsappClicks, 1);
+  assert.equal(dashboard.kpis.unitsClicks, 1);
+
+  // 3. Status externo detecta "Apenas Interno" vs "Ativo"
+  const internalOnly = resolveExternalTelemetryStatus(INITIAL_SEO_SETTINGS, null);
+  assert.equal(internalOnly.externalActive, false);
+  assert.deepEqual(internalOnly.activeProviders, []);
+
+  const externalActive = resolveExternalTelemetryStatus(INITIAL_SEO_SETTINGS, {
+    gtm: { enabled: true, container_id: 'GTM-XYZ1234' },
+    ga4: { enabled: true, measurement_id: 'G-ABC12345' },
+    google_ads: { enabled: false, ads_id: '', conversion_label: '' },
+    meta_pixel: { enabled: true, pixel_id: '123456789012345', domain_verification: '' },
+    tiktok_pixel: { enabled: false, pixel_id: '' },
+    google_search_console: { verification_code: '' },
+  });
+  assert.equal(externalActive.externalActive, true);
+  assert.deepEqual(externalActive.activeProviders, [
+    'Google Tag Manager',
+    'GA4',
+    'Meta Pixel',
+  ]);
+  const gtmProvider = externalActive.providers.find((p) => p.key === 'gtm');
+  const ga4Provider = externalActive.providers.find((p) => p.key === 'ga4');
+  const metaProvider = externalActive.providers.find((p) => p.key === 'meta_pixel');
+  assert.equal(gtmProvider?.enabled, true);
+  assert.equal(gtmProvider?.id, 'GTM-XYZ1234');
+  assert.equal(ga4Provider?.enabled, true);
+  assert.equal(ga4Provider?.id, 'G-ABC12345');
+  assert.equal(metaProvider?.enabled, true);
+  assert.equal(metaProvider?.id, '123456789012345');
+});
+
+test('46) Telemetria unificada: providers retorna status individual e rotas internas são bloqueadas', async () => {
+  const { resolveExternalTelemetryStatus } = await import('../src/utils/metaPixel.ts');
+  const { isRestrictedTelemetryPath } = await import('../src/utils/clickAnalytics.ts');
+  const { INITIAL_SEO_SETTINGS } = await import('../src/server/seedData.ts');
+
+  assert.equal(isRestrictedTelemetryPath('/gestor'), true);
+  assert.equal(isRestrictedTelemetryPath('/gestor?tab=cliques_origem'), true);
+  assert.equal(isRestrictedTelemetryPath('/box'), true);
+  assert.equal(isRestrictedTelemetryPath('/relatorio'), true);
+  assert.equal(isRestrictedTelemetryPath('/'), false);
+
+  const partial = resolveExternalTelemetryStatus(INITIAL_SEO_SETTINGS, {
+    gtm: { enabled: true, container_id: 'GTM-TEST99' },
+    ga4: { enabled: false, measurement_id: 'G-DISABLED' },
+    google_ads: { enabled: false, ads_id: '', conversion_label: '' },
+    meta_pixel: { enabled: true, pixel_id: '998877665544', domain_verification: '' },
+    tiktok_pixel: { enabled: false, pixel_id: '' },
+    google_search_console: { verification_code: '' },
+  });
+
+  assert.equal(partial.externalActive, true);
+  assert.equal(partial.providers.find((p) => p.key === 'gtm')?.enabled, true);
+  assert.equal(partial.providers.find((p) => p.key === 'ga4')?.enabled, false);
+  assert.equal(partial.providers.find((p) => p.key === 'meta_pixel')?.enabled, true);
+});
+
+test('47) Configuração BOX & Relatório: validação SSRF, cabeçalhos seguros e templates JSON GET/POST', async () => {
+  const {
+    validateSafeExternalPanelUrl,
+    parseAndValidateHeadersJson,
+    interpolateJsonTemplate,
+    appendJsonParamsToUrl,
+    DEFAULT_BOX_GRID_BODY_TEMPLATE,
+    DEFAULT_RELATORIO_BODY_TEMPLATE,
+    SAMPLE_BOX_GRID_TEMPLATE_VARS,
+    SAMPLE_RELATORIO_TEMPLATE_VARS,
+  } = await import('../src/utils/panelModuleConfig.ts');
+
+  // Rejeita destinos internos / loopback / metadata
+  for (const blockedUrl of [
+    'http://localhost:3000/api',
+    'http://127.0.0.1/admin',
+    'http://169.254.169.254/latest/meta-data',
+    'http://10.0.0.5/internal',
+    'http://192.168.1.10/api',
+    'https://user:pass@microworkcloud.com.br/api',
+  ]) {
+    const check = validateSafeExternalPanelUrl(blockedUrl);
+    assert.equal(check.ok, false, `Deveria bloquear ${blockedUrl}`);
+  }
+
+  // Aceita URL válida externa com placeholders de O.S.
+  const okUrl = validateSafeExternalPanelUrl(
+    'https://microworkcloud.com.br/api/servico/os/apontamentos/{idOS}/{idEmpresa}',
+    { allowTemplatePlaceholders: true }
+  );
+  assert.equal(okUrl.ok, true);
+
+  // Cabeçalhos proibidos / inválidos são bloqueados
+  assert.equal(parseAndValidateHeadersJson('{"Host":"evil.com"}').ok, false);
+  assert.equal(parseAndValidateHeadersJson('{"Content-Length":"10"}').ok, false);
+  assert.equal(parseAndValidateHeadersJson('{"X-Bad:Key":"val"}').ok, false);
+  const validHeaders = parseAndValidateHeadersJson('{"X-Custom-Source":"rodaleve"}');
+  assert.equal(validHeaders.ok, true);
+  if (validHeaders.ok) {
+    assert.equal(validHeaders.headers['X-Custom-Source'], 'rodaleve');
+  }
+
+  // Template POST/GET preserva tipos e serializa query params no GET
+  const boxPayload = interpolateJsonTemplate(
+    DEFAULT_BOX_GRID_BODY_TEMPLATE,
+    SAMPLE_BOX_GRID_TEMPLATE_VARS
+  ) as Record<string, unknown>;
+  assert.equal(boxPayload.IdEmpresa, 3);
+  assert.equal(boxPayload.Take, 100);
+  assert.equal(boxPayload.PeriodoInicial, '2026-04-01T03:00:00.000Z');
+
+  const relPayload = interpolateJsonTemplate(
+    DEFAULT_RELATORIO_BODY_TEMPLATE,
+    SAMPLE_RELATORIO_TEMPLATE_VARS
+  ) as Record<string, unknown>;
+  assert.equal(relPayload.mes, '2026-04');
+  assert.equal(relPayload.consultor, null);
+  assert.equal(relPayload.IdEmpresa, 3);
+
+  const getUrl = appendJsonParamsToUrl(
+    'https://microworkcloud.com.br/api/servico/relatorio/consultar',
+    relPayload
+  );
+  const parsedGetUrl = new URL(getUrl);
+  assert.equal(parsedGetUrl.searchParams.get('mes'), '2026-04');
+  assert.equal(parsedGetUrl.searchParams.get('IdEmpresa'), '3');
+  assert.equal(parsedGetUrl.searchParams.get('consultor'), null);
+});
+
+test('48) Extração e filtro de Tipo de O.S. no BOX suporta OSTipoTexto, TipoOSTexto e AutoCompleteOSTipo', async () => {
+  const { parseSingleBoxRow, getBoxTipoFilterOptions, matchesTipoFilter } = await import(
+    '../src/utils/boxNormalize.ts'
+  );
+
+  const r1 = parseSingleBoxRow({ IdOS: 1, NumeroOS: '1001', OSTipoTexto: 'Revisão Programada' }, 0);
+  const r2 = parseSingleBoxRow(
+    { IdOS: 2, NumeroOS: '1002', AutoCompleteOSTipo: { Texto: 'Garantia Honda' } },
+    1
+  );
+  const r3 = parseSingleBoxRow({ IdOS: 3, NumeroOS: '1003', TipoOSTexto: 'Serviço Normal' }, 2);
+
+  assert.equal(r1?.tipo, 'Revisão Programada');
+  assert.equal(r2?.tipo, 'Garantia Honda');
+  assert.equal(r3?.tipo, 'Serviço Normal');
+
+  const options = getBoxTipoFilterOptions([r1!, r2!, r3!]);
+  assert.equal(options[0].value, 'GARANTIA');
+  assert.equal(options[0].count, 1);
+  assert.ok(options.some((o) => o.label === 'Revisão Programada' && o.count === 1));
+  assert.ok(options.some((o) => o.label === 'Serviço Normal' && o.count === 1));
+
+  assert.equal(matchesTipoFilter(r1!, 'TIPO:revisao programada'), true);
+  assert.equal(matchesTipoFilter(r2!, 'GARANTIA'), true);
+  assert.equal(matchesTipoFilter(r3!, 'GARANTIA'), false);
+});
+
+
+
+
+
 
 
 
