@@ -15,7 +15,9 @@ const PANEL_PASSWORD_UPDATED_AT_KEY = 'panel_access_password_updated_at';
 const PANEL_SESSION_VERSION_KEY = 'panel_access_session_version';
 const PANEL_LOCK_CONFIG_KEY = 'panel_box_relatorio_config';
 const PANEL_TOKEN_TTL_MS = 30 * 24 * 60 * 60 * 1000;
+const ADMIN_TOKEN_TTL_MS = 12 * 60 * 60 * 1000;
 export const PANEL_SESSION_COOKIE_NAME = 'rodaleve_panel_session';
+export const ADMIN_SESSION_COOKIE_NAME = 'rodaleve_admin_session';
 
 // Chave de assinatura HMAC mantida exclusivamente em memória (ou PANEL_SESSION_SECRET do ambiente)
 const EPHEMERAL_SIGNING_SECRET = crypto.randomBytes(32).toString('hex');
@@ -109,6 +111,34 @@ export function recordFailedAttempt(ip: string): void {
 
 export function clearFailedAttempts(ip: string): void {
   failedAttemptsByIp.delete(ip);
+}
+
+const failedAdminAttemptsByIp = new Map<string, { count: number; resetAt: number }>();
+const ADMIN_MAX_ATTEMPTS = 10;
+
+export function isAdminRateLimited(ip: string): boolean {
+  const now = Date.now();
+  const entry = failedAdminAttemptsByIp.get(ip);
+  if (!entry) return false;
+  if (now > entry.resetAt) {
+    failedAdminAttemptsByIp.delete(ip);
+    return false;
+  }
+  return entry.count >= ADMIN_MAX_ATTEMPTS;
+}
+
+export function recordAdminFailedAttempt(ip: string): void {
+  const now = Date.now();
+  const entry = failedAdminAttemptsByIp.get(ip);
+  if (!entry || now > entry.resetAt) {
+    failedAdminAttemptsByIp.set(ip, { count: 1, resetAt: now + WINDOW_MS });
+  } else {
+    entry.count += 1;
+  }
+}
+
+export function clearAdminFailedAttempts(ip: string): void {
+  failedAdminAttemptsByIp.delete(ip);
 }
 
 export async function isPanelLockEnabled(): Promise<boolean> {
@@ -297,6 +327,60 @@ export function verifyPanelToken(rawToken?: string | null): boolean {
   }
 }
 
+export function issueAdminPasswordToken(): string {
+  const now = Date.now();
+  const payloadObj = {
+    scope: 'admin_access',
+    ver: cachedSessionVersion,
+    iat: now,
+    exp: now + ADMIN_TOKEN_TTL_MS,
+  };
+  const payloadB64 = Buffer.from(JSON.stringify(payloadObj), 'utf8').toString('base64url');
+  const sigB64 = crypto
+    .createHmac('sha256', getSigningSecret())
+    .update(payloadB64)
+    .digest('base64url');
+  return `${payloadB64}.${sigB64}`;
+}
+
+export function verifyAdminPasswordToken(rawToken?: string | null): boolean {
+  if (!rawToken || typeof rawToken !== 'string') return false;
+  const parts = rawToken.trim().split('.');
+  if (parts.length !== 2) return false;
+  const [payloadB64, sigB64] = parts;
+  if (!payloadB64 || !sigB64) return false;
+
+  const expectedSig = crypto
+    .createHmac('sha256', getSigningSecret())
+    .update(payloadB64)
+    .digest();
+
+  let actualSig: Buffer;
+  try {
+    actualSig = Buffer.from(sigB64, 'base64url');
+  } catch {
+    return false;
+  }
+
+  if (actualSig.length !== expectedSig.length || !crypto.timingSafeEqual(actualSig, expectedSig)) {
+    return false;
+  }
+
+  try {
+    const decoded = JSON.parse(Buffer.from(payloadB64, 'base64url').toString('utf8')) as {
+      scope?: unknown;
+      ver?: unknown;
+      exp?: unknown;
+    };
+    if (decoded.scope !== 'admin_access') return false;
+    if (typeof decoded.exp !== 'number' || decoded.exp <= Date.now()) return false;
+    if (typeof decoded.ver === 'number' && decoded.ver !== cachedSessionVersion) return false;
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export function parseCookieHeader(cookieHeader?: string): Record<string, string> {
   const result: Record<string, string> = {};
   if (!cookieHeader || typeof cookieHeader !== 'string') return result;
@@ -345,6 +429,32 @@ export function clearPanelSessionCookie(res: Response): void {
     'Set-Cookie',
     `${PANEL_SESSION_COOKIE_NAME}=; Path=/; Max-Age=0; HttpOnly; Secure; SameSite=None; Partitioned`
   );
+}
+
+export function extractAdminCookieFromRequest(req: Request): string {
+  const cookies = parseCookieHeader(req.headers.cookie);
+  return (cookies[ADMIN_SESSION_COOKIE_NAME] || '').trim();
+}
+
+export function setAdminSessionCookie(res: Response, token: string): void {
+  const maxAgeSec = Math.floor(ADMIN_TOKEN_TTL_MS / 1000);
+  res.setHeader(
+    'Set-Cookie',
+    `${ADMIN_SESSION_COOKIE_NAME}=${encodeURIComponent(
+      token
+    )}; Path=/; Max-Age=${maxAgeSec}; HttpOnly; Secure; SameSite=None; Partitioned`
+  );
+}
+
+export function clearAdminSessionCookie(res: Response): void {
+  res.setHeader(
+    'Set-Cookie',
+    `${ADMIN_SESSION_COOKIE_NAME}=; Path=/; Max-Age=0; HttpOnly; Secure; SameSite=None; Partitioned`
+  );
+}
+
+export async function ensurePanelSessionVersionLoaded(): Promise<number> {
+  return getCurrentSessionVersion();
 }
 
 export function isSameOriginOrCustomHeader(req: Request): boolean {

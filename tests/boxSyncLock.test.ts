@@ -2437,6 +2437,83 @@ test('48) Extração e filtro de Tipo de O.S. no BOX suporta OSTipoTexto, TipoOS
   assert.equal(matchesTipoFilter(r3!, 'GARANTIA'), false);
 });
 
+test('49) decodeMicroWorkJwtMeta detecta sessão MicroWork expirada sem expor dados sensíveis', async () => {
+  const { decodeMicroWorkJwtMeta } = await import('../src/server/panelConfig.ts');
+
+  const encodeJwt = (payload: Record<string, unknown>) => {
+    const header = Buffer.from(JSON.stringify({ alg: 'HS256', typ: 'JWT' })).toString('base64url');
+    const body = Buffer.from(JSON.stringify(payload)).toString('base64url');
+    return `${header}.${body}.sig`;
+  };
+
+  // Sessão expirada em 04/12/2026 mesmo com exp futuro em 12/12/2026
+  const expiredSessionJwt = encodeJwt({
+    expiressession: '04/12/2026 23:45:01 -03:00',
+    exp: Math.floor(Date.parse('2026-12-12T02:13:30Z') / 1000),
+  });
+  const nowAfterSession = Date.parse('2026-12-10T15:00:00Z');
+  const expiredMeta = decodeMicroWorkJwtMeta(expiredSessionJwt, nowAfterSession);
+  assert.equal(expiredMeta.token_session_expired, true);
+  assert.equal(expiredMeta.token_expired, true);
+  assert.ok(expiredMeta.token_session_expires_at?.startsWith('2026-12-05'));
+
+  // Sessão ativa no futuro
+  const activeJwt = encodeJwt({
+    expiressession: '15/12/2026 23:45:01 -03:00',
+    exp: Math.floor(Date.parse('2026-12-20T02:13:30Z') / 1000),
+  });
+  const activeMeta = decodeMicroWorkJwtMeta(activeJwt, nowAfterSession);
+  assert.equal(activeMeta.token_session_expired, false);
+  assert.equal(activeMeta.token_expired, false);
+});
+
+test('50) Subdomínio oficina.rodaleve.com.br é composto e extraído corretamente para CNAME e SEO', async () => {
+  const {
+    composeSubdomainUrl,
+    extractSubdomainHostLabel,
+    inferDomainType,
+    applyOfficialDomainToSeo,
+  } = await import('../src/utils/seoSchema.ts');
+  const { INITIAL_SEO_SETTINGS } = await import('../src/server/seedData.ts');
+
+  assert.equal(composeSubdomainUrl('oficina', 'https://rodaleve.com.br'), 'https://oficina.rodaleve.com.br');
+  assert.equal(composeSubdomainUrl('oficina', 'rodaleve.com.br'), 'https://oficina.rodaleve.com.br');
+  assert.equal(inferDomainType('https://rodaleve.com.br'), 'root');
+  assert.equal(inferDomainType('https://oficina.rodaleve.com.br'), 'subdomain');
+  assert.equal(extractSubdomainHostLabel('https://oficina.rodaleve.com.br', 'subdomain'), 'oficina');
+
+  const synced = applyOfficialDomainToSeo(INITIAL_SEO_SETTINGS, {
+    custom_domain: 'https://oficina.rodaleve.com.br',
+    domain_type: 'subdomain',
+    enabled: true,
+  });
+  assert.equal(synced.canonical_url, 'https://oficina.rodaleve.com.br');
+  assert.match(synced.robots_txt, /Sitemap: https:\/\/oficina\.rodaleve\.com\.br\/sitemap\.xml/);
+  assert.match(synced.sitemap_xml, /<loc>https:\/\/oficina\.rodaleve\.com\.br\/<\/loc>/);
+});
+
+test('51) Tokens de senha única separam escopo admin_access e panel_access com segurança', async () => {
+  const {
+    issueAdminPasswordToken,
+    issuePanelToken,
+    verifyAdminPasswordToken,
+    verifyPanelToken,
+  } = await import('../src/server/panelAuth.ts');
+
+  const adminToken = issueAdminPasswordToken();
+  const panelToken = issuePanelToken();
+
+  assert.equal(verifyAdminPasswordToken(adminToken), true);
+  assert.equal(verifyPanelToken(panelToken), true);
+
+  // Escopos não devem ser intercambiáveis
+  assert.equal(verifyPanelToken(adminToken), false);
+  assert.equal(verifyAdminPasswordToken(panelToken), false);
+  assert.equal(verifyAdminPasswordToken('invalid.token'), false);
+});
+
+
+
 
 
 

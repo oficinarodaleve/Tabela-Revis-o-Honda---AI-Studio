@@ -477,6 +477,11 @@ export interface PanelCredentialsMeta {
   login_url: string;
   token_source: 'gestor' | 'env' | 'none';
   cookie_source: 'gestor' | 'env' | 'none';
+  token_expires_at?: string;
+  token_session_expires_at?: string;
+  token_expired?: boolean;
+  token_session_expired?: boolean;
+  login_url_has_path?: boolean;
 }
 
 export interface PanelModulesAdminConfig {

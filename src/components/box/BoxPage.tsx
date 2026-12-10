@@ -678,10 +678,26 @@ export function BoxPage({ logoUrl, seoConfig, onNavigate, onLogoutPanel }: BoxPa
               return;
             }
 
+            const isUpstreamTokenLock =
+              err instanceof Error &&
+              /token\s+locked\s+due\s+to\s+concurrent\s+access|renove\s+o\s+token\s+bearer/i.test(
+                err.message
+              );
+
             const isLockConflict =
               (err instanceof BoxSyncError && (err.isTokenLocked || err.status === 409)) ||
               (err instanceof Error &&
                 /token\s+locked\s+due\s+to\s+concurrent\s+access|HTTP\s+409/i.test(err.message));
+
+            if (isUpstreamTokenLock) {
+              setSyncNotice({
+                kind: "warning",
+                title: "Token do MicroWork bloqueado ou expirado (HTTP 409): ",
+                message:
+                  "O MicroWork recusou o token atual (Token locked due to concurrent access). Acesse Gestor → BOX & Relatório → Acesso, Senha & Credenciais, cole um novo Token Bearer (ou Token API) e evite manter o mesmo usuário logado em outra aba.",
+              });
+              return;
+            }
 
             if (isLockConflict) {
               if (attempt < MAX_409_RETRIES) {
@@ -734,7 +750,7 @@ export function BoxPage({ logoUrl, seoConfig, onNavigate, onLogoutPanel }: BoxPa
                 kind: "warning",
                 title: `${reasonLabel} `,
                 message:
-                  "Os dados exibidos na tela foram mantidos. Para renovar a integração, atualize as variáveis MICROWORK_TOKEN e MICROWORK_COOKIE nos segredos do servidor (Settings → Secrets) ou o Bearer Token no painel Gestor → Integrações → MicroWork.",
+                  "Os dados exibidos na tela foram mantidos. Para renovar a integração, atualize o Token Bearer (ou Token API) e o Cookie em Gestor → BOX & Relatório → Acesso, Senha & Credenciais (ou nas variáveis do servidor).",
               });
             } else {
               const msg =

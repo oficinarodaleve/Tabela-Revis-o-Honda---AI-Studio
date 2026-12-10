@@ -384,20 +384,13 @@ export function AdminPanel({
           }
         });
 
-        if (!auth.currentUser) {
-          clearAdminToken();
-          try {
-            window.localStorage?.removeItem('rodaleve_admin_hint');
-          } catch {
-            // Ignore storage errors
-          }
-          onAuthChange?.(false);
-          return;
-        }
         const res = await adminFetch('/api/auth/me');
         if (!active) return;
         if (res.ok) {
-          const json = await res.json();
+          const json = (await res.json()) as { user: AdminUser; token?: string };
+          if (json.token) {
+            setAdminToken(json.token);
+          }
           try {
             window.localStorage?.setItem('rodaleve_admin_hint', '1');
           } catch {

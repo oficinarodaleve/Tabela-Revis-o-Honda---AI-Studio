@@ -96,20 +96,27 @@ import {
 import { fetchMicroWorkRelatorio } from './src/server/relatorio.ts';
 import {
   claimInitialPanelPassword,
+  clearAdminFailedAttempts,
   clearAdminPanelPassword,
+  clearAdminSessionCookie,
   clearFailedAttempts,
   clearPanelSessionCookie,
+  extractAdminCookieFromRequest,
   extractBearerFromRequest,
   extractPanelTokenFromRequest,
+  isAdminRateLimited,
   isPanelLockEnabled,
   isPanelPasswordConfigured,
   isRateLimited,
   isSameOriginOrCustomHeader,
+  issueAdminPasswordToken,
   issuePanelToken,
+  recordAdminFailedAttempt,
   recordFailedAttempt,
   requirePanelAuth,
   revokeAllPanelSessions,
   setAdminPanelPassword,
+  setAdminSessionCookie,
   setPanelSessionCookie,
   verifyPanelPassword,
   verifyPanelToken,
@@ -506,13 +513,121 @@ app.get('/googlefeed0c0c9ebc374e.html', (_req, res) => {
     .send('google-site-verification: googlefeed0c0c9ebc374e.html');
 });
 
-// Auth endpoints (Firebase Authentication)
-app.post('/api/auth/logout', (_req, res) => {
+// Auth endpoints (Firebase Authentication + Senha Única compartilhada com BOX e Relatório)
+app.get('/api/auth/password-status', async (_req, res) => {
+  try {
+    const configured = await isPanelPasswordConfigured();
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({ configured });
+  } catch (err) {
+    console.error('Error in GET /api/auth/password-status:', err);
+    res.status(500).json({ error: 'Falha ao verificar status da senha única.' });
+  }
+});
+
+app.post('/api/auth/password-claim', async (req, res) => {
+  try {
+    const password = typeof req.body?.password === 'string' ? req.body.password : '';
+    const result = await claimInitialPanelPassword(password);
+    res.setHeader('Cache-Control', 'no-store');
+    if (!result.ok) {
+      res.status(result.status || 400).json({ error: result.error });
+      return;
+    }
+    const adminToken = issueAdminPasswordToken();
+    setAdminSessionCookie(res, adminToken);
+    res.json({
+      ok: true,
+      token: adminToken,
+      user: {
+        id: 1,
+        email: 'gestor@rodaleve.com.br',
+        name: 'Gestor Rodaleve',
+        role: 'admin',
+      },
+    });
+  } catch (err) {
+    console.error('Error in POST /api/auth/password-claim:', err);
+    res.status(500).json({ error: 'Falha ao definir a senha única de acesso.' });
+  }
+});
+
+app.post('/api/auth/password-login', async (req, res) => {
+  const clientIp = req.ip || req.socket.remoteAddress || 'unknown';
+  if (isAdminRateLimited(clientIp)) {
+    res.status(429).json({
+      error: 'Muitas tentativas incorretas. Aguarde alguns minutos antes de tentar novamente.',
+    });
+    return;
+  }
+
+  try {
+    const configured = await isPanelPasswordConfigured();
+    if (!configured) {
+      res.status(409).json({
+        code: 'PASSWORD_UNSET',
+        error: 'Senha única ainda não definida. Defina a senha de primeiro acesso para continuar.',
+      });
+      return;
+    }
+
+    const password = typeof req.body?.password === 'string' ? req.body.password : '';
+    if (!password) {
+      res.status(400).json({ error: 'Digite sua senha de acesso.' });
+      return;
+    }
+
+    const valid = await verifyPanelPassword(password);
+    res.setHeader('Cache-Control', 'no-store');
+    if (!valid) {
+      recordAdminFailedAttempt(clientIp);
+      res.status(401).json({ error: 'Senha incorreta. Verifique e tente novamente.' });
+      return;
+    }
+
+    clearAdminFailedAttempts(clientIp);
+    const adminToken = issueAdminPasswordToken();
+    setAdminSessionCookie(res, adminToken);
+    res.json({
+      ok: true,
+      token: adminToken,
+      user: {
+        id: 1,
+        email: 'gestor@rodaleve.com.br',
+        name: 'Gestor Rodaleve',
+        role: 'admin',
+      },
+    });
+  } catch (err) {
+    console.error('Error in POST /api/auth/password-login:', err);
+    res.status(500).json({ error: 'Falha ao autenticar com senha.' });
+  }
+});
+
+app.post('/api/auth/logout', (req, res) => {
+  const hasCookie = Boolean(extractAdminCookieFromRequest(req));
+  if (hasCookie && !extractBearerFromRequest(req) && !isSameOriginOrCustomHeader(req)) {
+    res.setHeader('Cache-Control', 'no-store');
+    res.status(403).json({
+      code: 'CSRF_CHECK_FAILED',
+      error: 'Origem da requisição não autorizada.',
+    });
+    return;
+  }
+  clearAdminSessionCookie(res);
+  res.setHeader('Cache-Control', 'no-store');
   res.json({ ok: true });
 });
 
 app.get('/api/auth/me', requireAuth, (req: AuthRequest, res: Response) => {
-  res.json({ user: req.adminUser });
+  res.setHeader('Cache-Control', 'no-store');
+  if (req.adminAuthMethod === 'password') {
+    const refreshedToken = issueAdminPasswordToken();
+    setAdminSessionCookie(res, refreshedToken);
+    res.json({ user: req.adminUser, token: refreshedToken, authMethod: 'password' });
+    return;
+  }
+  res.json({ user: req.adminUser, authMethod: 'firebase' });
 });
 
 async function buildPublicBootstrapPayload() {
@@ -3591,11 +3706,18 @@ app.post(
           return;
         }
         clearPanelSessionCookie(res);
+        let refreshedAdminToken: string | undefined;
+        if (req.adminAuthMethod === 'password') {
+          refreshedAdminToken = issueAdminPasswordToken();
+          setAdminSessionCookie(res, refreshedAdminToken);
+        }
         const config = await getAdminPanelModulesConfig();
         res.json({
           ok: true,
-          message: 'Senha de acesso de /box e /relatorio atualizada e sessões anteriores encerradas.',
+          message:
+            'Senha única de acesso (Gestor, /box e /relatorio) atualizada e sessões anteriores encerradas.',
           config,
+          ...(refreshedAdminToken ? { adminToken: refreshedAdminToken } : {}),
         });
         return;
       }
@@ -3603,6 +3725,7 @@ app.post(
       if (action === 'clear') {
         await clearAdminPanelPassword();
         clearPanelSessionCookie(res);
+        clearAdminSessionCookie(res);
         const config = await getAdminPanelModulesConfig();
         res.json({
           ok: true,
@@ -3615,11 +3738,17 @@ app.post(
       if (action === 'revoke') {
         await revokeAllPanelSessions();
         clearPanelSessionCookie(res);
+        let refreshedAdminToken: string | undefined;
+        if (req.adminAuthMethod === 'password') {
+          refreshedAdminToken = issueAdminPasswordToken();
+          setAdminSessionCookie(res, refreshedAdminToken);
+        }
         const config = await getAdminPanelModulesConfig();
         res.json({
           ok: true,
           message: 'Todas as sessões ativas de /box e /relatorio foram encerradas.',
           config,
+          ...(refreshedAdminToken ? { adminToken: refreshedAdminToken } : {}),
         });
         return;
       }
@@ -3758,6 +3887,10 @@ app.post(
         }
       }
 
+      const isTokenLocked409 =
+        resp.status === 409 && /token\s+locked\s+due\s+to\s+concurrent\s+access/i.test(rawText);
+      const isCloudflareHtml403 = resp.status === 403 && looksHtml;
+
       res.json({
         ok: resp.ok && !looksHtml,
         status: resp.status,
@@ -3771,7 +3904,11 @@ app.post(
           ? looksHtml
             ? `Endpoint respondeu HTTP ${resp.status} em HTML (verifique autenticação/URL).`
             : `Conexão validada com sucesso (HTTP ${resp.status} em ${latencyMs}ms).`
-          : `Endpoint retornou HTTP ${resp.status} (${resp.statusText || 'erro'}).`,
+          : isTokenLocked409
+            ? 'MicroWork bloqueou o token (HTTP 409 · Token locked due to concurrent access). A sessão do token está expirada ou em uso simultâneo — cole um novo Token Bearer / Token API em Acesso, Senha & Credenciais.'
+            : isCloudflareHtml403
+              ? 'MicroWork/Cloudflare retornou HTTP 403 em HTML. Atualize o Token Bearer e o Cookie de sessão na sub-aba Acesso, Senha & Credenciais.'
+              : `Endpoint retornou HTTP ${resp.status} (${resp.statusText || 'erro'}).`,
       });
     } catch (err) {
       const isTimeout = err instanceof Error && err.name === 'AbortError';

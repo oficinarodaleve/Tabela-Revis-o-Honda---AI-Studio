@@ -289,18 +289,13 @@ export default function App() {
           }
         });
 
-        if (!auth.currentUser) {
-          clearAdminToken();
-          writeAdminHint(false);
-          setIsAdminLoggedIn(false);
-          setIsEditMode(false);
-          setIsHtmlEditMode(false);
-          return;
-        }
-
         const res = await adminFetch('/api/auth/me');
         if (!active) return;
         if (res.ok) {
+          const json = (await res.json().catch(() => ({}))) as { token?: string };
+          if (json.token) {
+            setAdminToken(json.token);
+          }
           writeAdminHint(true);
           setIsAdminLoggedIn(true);
         } else if (res.status === 401 || res.status === 403) {

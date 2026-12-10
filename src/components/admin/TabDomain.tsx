@@ -19,6 +19,7 @@ import { adminFetch } from '../../utils/adminAuth';
 import { saveGestorDraftCache } from '../../utils/gestorBackup';
 import {
   applyOfficialDomainToSeo,
+  composeSubdomainUrl,
   DEFAULT_DOMAIN_CONFIG,
   DEFAULT_PUBLIC_ORIGIN,
   extractHostnameFromDomainInput,
@@ -183,6 +184,7 @@ export function TabDomain({
   const [checkResult, setCheckResult] = useState<DomainCheckResponse | null>(null);
 
   const [provider, setProvider] = useState<HostingProvider>('cloud_run');
+  const [subdomainPrefix, setSubdomainPrefix] = useState<string>('oficina');
   const [saving, setSaving] = useState<boolean>(false);
   const [checkingDns, setCheckingDns] = useState<boolean>(false);
   const [copiedId, setCopiedId] = useState<string | null>(null);
@@ -216,6 +218,12 @@ export function TabDomain({
   const normalizedDomainUrl = useMemo(() => normalizeCustomDomainUrl(domainInput), [domainInput]);
   const hasInputText = domainInput.trim().length > 0;
   const isDomainValid = hasInputText && Boolean(normalizedDomainUrl) && isValidPublicDomainHostname(parsedHostname);
+  const isRootEnteredAsSubdomain =
+    domainType === 'subdomain' && isDomainValid && inferDomainType(parsedHostname) === 'root';
+  const suggestedSubdomainUrl = useMemo(
+    () => (isRootEnteredAsSubdomain ? composeSubdomainUrl(subdomainPrefix || 'oficina', parsedHostname) : ''),
+    [isRootEnteredAsSubdomain, parsedHostname, subdomainPrefix]
+  );
 
   const liveFallbackOrigin = useMemo(() => {
     if (typeof window === 'undefined' || !window.location?.origin) return DEFAULT_PUBLIC_ORIGIN;
@@ -611,14 +619,60 @@ export function TabDomain({
             </div>
             {hasInputText && !isDomainValid ? (
               <p className="mt-1.5 text-[11px] font-medium text-red-700 dark:text-red-300">
-                Informe um domínio público válido (ex.: https://revisao.rodalevehonda.com.br ou
-                https://rodalevehonda.com.br). Endereços locais ou IPs não são permitidos.
+                Informe um domínio público válido (ex.: https://oficina.rodaleve.com.br ou
+                https://rodaleve.com.br). Endereços locais ou IPs não são permitidos.
               </p>
             ) : (
               <p className="mt-1.5 text-[11px] text-ink-muted">
-                Exemplo de subdomínio: <span className="font-mono">https://revisao.rodalevehonda.com.br</span>{' '}
-                · Domínio raiz: <span className="font-mono">https://rodalevehonda.com.br</span>
+                Exemplo de subdomínio: <span className="font-mono">https://oficina.rodaleve.com.br</span>{' '}
+                · Domínio raiz: <span className="font-mono">https://rodaleve.com.br</span>
               </p>
+            )}
+
+            {isRootEnteredAsSubdomain && (
+              <div className="mt-3 rounded-xl border border-amber-400/50 bg-amber-50/90 p-3.5 text-xs text-amber-950 dark:border-amber-500/40 dark:bg-amber-500/10 dark:text-amber-100">
+                <p className="font-bold">
+                  Você digitou o domínio raiz ({parsedHostname}) com a opção Subdomínio (CNAME) marcada.
+                </p>
+                <p className="mt-1 text-[11px] opacity-90">
+                  Para publicar em um subdomínio sem alterar seu site principal, informe o prefixo desejado (ex.:{' '}
+                  <span className="font-mono font-semibold">oficina</span>) para compor{' '}
+                  <span className="font-mono font-semibold">
+                    {suggestedSubdomainUrl || `https://oficina.${parsedHostname}`}
+                  </span>
+                  :
+                </p>
+                <div className="mt-2.5 flex flex-wrap items-center gap-2">
+                  <div className="flex items-center overflow-hidden rounded-lg border border-amber-400/60 bg-white/90 dark:bg-card">
+                    <input
+                      type="text"
+                      value={subdomainPrefix}
+                      onChange={(e) =>
+                        setSubdomainPrefix(e.target.value.toLowerCase().replace(/[^a-z0-9-]/g, ''))
+                      }
+                      aria-label="Prefixo do subdomínio"
+                      placeholder="oficina"
+                      className="w-28 px-2.5 py-1.5 font-mono text-xs font-semibold text-ink focus:outline-none"
+                    />
+                    <span className="border-l border-border/60 bg-surface px-2.5 py-1.5 font-mono text-xs text-ink-muted">
+                      .{parsedHostname}
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    disabled={!suggestedSubdomainUrl}
+                    onClick={() => {
+                      if (!suggestedSubdomainUrl) return;
+                      typeManuallyTouchedRef.current = true;
+                      setDomainType('subdomain');
+                      setDomainInput(suggestedSubdomainUrl);
+                    }}
+                    className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg bg-brand px-3 py-1.5 text-xs font-bold text-on-brand hover:bg-brand-hover disabled:opacity-50"
+                  >
+                    Aplicar {suggestedSubdomainUrl ? suggestedSubdomainUrl.replace('https://', '') : ''}
+                  </button>
+                </div>
+              </div>
             )}
           </div>
 

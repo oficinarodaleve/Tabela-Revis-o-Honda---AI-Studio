@@ -210,6 +210,86 @@ export async function getPublicPanelSeoConfig(): Promise<PublicPanelSeoConfig> {
   };
 }
 
+export interface MicroWorkJwtExpiryMeta {
+  token_expires_at?: string;
+  token_session_expires_at?: string;
+  token_expired: boolean;
+  token_session_expired: boolean;
+}
+
+function parseMicroWorkBrDateTime(raw: string): Date | null {
+  // Format examples: "04/12/2026 23:45:01 -03:00" or "04/12/2026 23:45:01"
+  const m = /^(\d{2})\/(\d{2})\/(\d{4})\s+(\d{2}):(\d{2}):(\d{2})(?:\s*([+-]\d{2}:\d{2}))?$/.exec(
+    raw.trim()
+  );
+  if (!m) {
+    const fallback = new Date(raw.trim());
+    return Number.isNaN(fallback.getTime()) ? null : fallback;
+  }
+  const [, dd, mm, yyyy, hh, min, ss, tz] = m;
+  const iso = `${yyyy}-${mm}-${dd}T${hh}:${min}:${ss}${tz || '-03:00'}`;
+  const parsed = new Date(iso);
+  return Number.isNaN(parsed.getTime()) ? null : parsed;
+}
+
+export function decodeMicroWorkJwtMeta(
+  token: string,
+  nowMs: number = Date.now()
+): MicroWorkJwtExpiryMeta {
+  const clean = (token || '').trim().replace(/^Bearer\s+/i, '').trim();
+  const parts = clean.split('.');
+  if (parts.length !== 3 || !parts[1]) {
+    return { token_expired: false, token_session_expired: false };
+  }
+  try {
+    const b64 = parts[1].replace(/-/g, '+').replace(/_/g, '/');
+    const padded = b64.padEnd(Math.ceil(b64.length / 4) * 4, '=');
+    const payload = JSON.parse(Buffer.from(padded, 'base64').toString('utf8')) as Record<
+      string,
+      unknown
+    >;
+
+    let tokenExpiresAt: string | undefined;
+    let jwtExpired = false;
+    if (typeof payload.exp === 'number' && Number.isFinite(payload.exp)) {
+      const expMs = payload.exp * 1000;
+      tokenExpiresAt = new Date(expMs).toISOString();
+      jwtExpired = expMs <= nowMs;
+    }
+
+    let sessionExpiresAt: string | undefined;
+    let sessionExpired = false;
+    const rawSessionExp = payload.expiressession ?? payload.expiresSession ?? payload.expires_session;
+    if (typeof rawSessionExp === 'string' && rawSessionExp.trim()) {
+      const parsedSession = parseMicroWorkBrDateTime(rawSessionExp);
+      if (parsedSession) {
+        sessionExpiresAt = parsedSession.toISOString();
+        sessionExpired = parsedSession.getTime() <= nowMs;
+      }
+    }
+
+    return {
+      ...(tokenExpiresAt ? { token_expires_at: tokenExpiresAt } : {}),
+      ...(sessionExpiresAt ? { token_session_expires_at: sessionExpiresAt } : {}),
+      token_expired: jwtExpired || sessionExpired,
+      token_session_expired: sessionExpired,
+    };
+  } catch {
+    return { token_expired: false, token_session_expired: false };
+  }
+}
+
+function hasNonRootUrlPath(rawUrl: string): boolean {
+  const trimmed = (rawUrl || '').trim();
+  if (!trimmed) return false;
+  try {
+    const parsed = new URL(trimmed);
+    return parsed.pathname.replace(/\/+$/, '').length > 0;
+  } catch {
+    return false;
+  }
+}
+
 export async function getAdminPanelModulesConfig(): Promise<PanelModulesAdminConfig> {
   const [doc, passwordMeta, secrets, mwRow] = await Promise.all([
     getStoredPanelModulesDocument(),
@@ -239,6 +319,8 @@ export async function getAdminPanelModulesConfig(): Promise<PanelModulesAdminCon
     process.env.MICROWORK_LOGIN_URL ||
     ''
   ).trim();
+  const effectiveLoginUrl = secrets.login_url || envLoginUrl;
+  const jwtMeta = decodeMicroWorkJwtMeta(effectiveToken);
 
   return {
     access: {
@@ -262,9 +344,14 @@ export async function getAdminPanelModulesConfig(): Promise<PanelModulesAdminCon
       has_username: Boolean(effectiveUser),
       username_masked: maskSecretValue(effectiveUser),
       has_password: Boolean(effectivePass),
-      login_url: secrets.login_url || envLoginUrl,
+      login_url: effectiveLoginUrl,
       token_source: dbToken ? 'gestor' : envToken ? 'env' : 'none',
       cookie_source: dbCookie ? 'gestor' : envCookie ? 'env' : 'none',
+      token_expires_at: jwtMeta.token_expires_at,
+      token_session_expires_at: jwtMeta.token_session_expires_at,
+      token_expired: jwtMeta.token_expired,
+      token_session_expired: jwtMeta.token_session_expired,
+      login_url_has_path: hasNonRootUrlPath(effectiveLoginUrl),
     },
   };
 }

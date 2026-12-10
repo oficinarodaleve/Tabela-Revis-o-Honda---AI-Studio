@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  AlertTriangle,
   CheckCircle2,
   ExternalLink,
   Eye,
@@ -26,7 +27,7 @@ import type {
   PanelRobotsPolicy,
   RelatorioModuleConfig,
 } from '../../types';
-import { adminFetch } from '../../utils/adminAuth';
+import { adminFetch, setAdminToken } from '../../utils/adminAuth';
 import {
   DEFAULT_BOX_CONSULTORES_BODY_TEMPLATE,
   DEFAULT_BOX_GRID_BODY_TEMPLATE,
@@ -137,6 +138,19 @@ function tryPrettyJson(raw: string): { ok: true; text: string } | { ok: false } 
   } catch {
     return { ok: false };
   }
+}
+
+function formatCredentialDatePt(iso?: string): string {
+  if (!iso) return '';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return '';
+  return d.toLocaleString('pt-BR', {
+    day: '2-digit',
+    month: '2-digit',
+    year: 'numeric',
+    hour: '2-digit',
+    minute: '2-digit',
+  });
 }
 
 export function TabBoxRelatorio({
@@ -400,9 +414,13 @@ export function TabBoxRelatorio({
         error?: string;
         message?: string;
         config?: PanelModulesAdminConfig;
+        adminToken?: string;
       };
       if (!res.ok) {
         throw new Error(json.error || 'Falha ao atualizar a senha de acesso.');
+      }
+      if (json.adminToken) {
+        setAdminToken(json.adminToken);
       }
       if (json.config) {
         applyServerConfig(json.config);
@@ -586,6 +604,71 @@ export function TabBoxRelatorio({
       {/* SUB-ABA 1: BOX */}
       {subTab === 'box' && (
         <div className="space-y-5">
+          {/* Diagnóstico rápido de autenticação MicroWork na própria aba BOX */}
+          <div
+            className={`glass-card rounded-2xl border p-4 ${
+              !credMeta.has_token || credMeta.token_expired
+                ? 'border-amber-500/40 bg-amber-500/10'
+                : 'border-emerald-500/30 bg-emerald-500/5'
+            }`}
+          >
+            <div className="flex flex-wrap items-start justify-between gap-3">
+              <div className="flex min-w-0 items-start gap-2.5">
+                {!credMeta.has_token || credMeta.token_expired ? (
+                  <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-600 dark:text-amber-300" />
+                ) : (
+                  <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0 text-emerald-600 dark:text-emerald-300" />
+                )}
+                <div className="min-w-0 text-xs">
+                  <p className="font-bold text-ink">
+                    {!credMeta.has_token
+                      ? 'Token Bearer MicroWork não configurado — o /box não conseguirá puxar as O.S.'
+                      : credMeta.token_expired
+                        ? `Sessão do Token Bearer expirada${
+                            credMeta.token_session_expires_at || credMeta.token_expires_at
+                              ? ` em ${formatCredentialDatePt(
+                                  credMeta.token_session_expires_at || credMeta.token_expires_at
+                                )}`
+                              : ''
+                          } — o MicroWork pode retornar HTTP 409/401.`
+                        : `Token Bearer MicroWork configurado (${credMeta.token_masked})${
+                            credMeta.has_cookie ? ' + Cookie ativo' : ' (sem Cookie salvo)'
+                          }.`}
+                  </p>
+                  <p className="mt-0.5 text-[11px] text-ink-muted">
+                    {!credMeta.has_token || credMeta.token_expired
+                      ? 'Cole um novo Token Bearer (ou Token API gerado no MicroWork) em Acesso, Senha & Credenciais. Evite manter o mesmo usuário logado em outra aba para não gerar erro HTTP 409 (Token locked due to concurrent access).'
+                      : 'Se o /box acusar HTTP 409 (Token locked due to concurrent access), renove o Token Bearer em Acesso, Senha & Credenciais e evite usar o mesmo login simultaneamente no navegador.'}
+                  </p>
+                </div>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  disabled={testingTarget !== null}
+                  onClick={() => void handleTestEndpoint('box_grid')}
+                  className="inline-flex cursor-pointer items-center gap-1.5 rounded-xl border border-border bg-card px-3 py-1.5 text-xs font-bold text-ink hover:border-brand hover:text-brand-text disabled:opacity-50"
+                >
+                  {testingTarget === 'box_grid' ? (
+                    <RefreshCw className="h-3.5 w-3.5 animate-spin" />
+                  ) : (
+                    <Play className="h-3.5 w-3.5 text-brand-text" />
+                  )}
+                  Testar Grade BOX
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setSubTab('acesso')}
+                  className="inline-flex cursor-pointer items-center gap-1.5 rounded-xl bg-brand px-3 py-1.5 text-xs font-bold text-on-brand hover:bg-brand-hover"
+                >
+                  <KeyRound className="h-3.5 w-3.5" />
+                  Renovar Token / Credenciais
+                </button>
+              </div>
+            </div>
+          </div>
+
           {/* Status & Base Compartilhada */}
           <div className="glass-card rounded-2xl border p-5">
             <div className="flex flex-wrap items-center justify-between gap-3 border-b border-border/70 pb-4">
@@ -1180,11 +1263,13 @@ export function TabBoxRelatorio({
                     <Unlock className="h-4 w-4 text-ink-muted" />
                   )}
                   <h3 className="font-display text-sm font-bold text-ink">
-                    Controle de Acesso e Senha (/box e /relatorio)
+                    Senha Única de Acesso (Gestor, /box e /relatorio)
                   </h3>
                 </div>
                 <p className="mt-1 text-xs text-ink-muted">
-                  Gerencie o bloqueio por senha das telas operacionais e os títulos exibidos no acesso.
+                  A mesma senha definida aqui libera os painéis <strong className="text-ink">/box</strong> e{' '}
+                  <strong className="text-ink">/relatorio</strong> e também permite entrar no{' '}
+                  <strong className="text-ink">Gestor (/gestor)</strong> via &ldquo;Entrar com Senha&rdquo;.
                 </p>
               </div>
               <span
@@ -1345,12 +1430,24 @@ export function TabBoxRelatorio({
                   <label className="text-[11px] font-bold uppercase tracking-wider text-ink-muted">
                     Token Bearer MicroWork
                   </label>
-                  <div className="flex items-center gap-2 text-[11px]">
+                  <div className="flex flex-wrap items-center gap-2 text-[11px]">
                     {credMeta.has_token ? (
-                      <span className="font-mono text-emerald-700 dark:text-emerald-300">
-                        Ativo ({credMeta.token_source === 'gestor' ? 'Gestor' : 'Servidor'} ·{' '}
-                        {credMeta.token_masked})
-                      </span>
+                      credMeta.token_expired ? (
+                        <span className="font-mono font-semibold text-amber-700 dark:text-amber-300">
+                          Sessão expirada
+                          {credMeta.token_session_expires_at || credMeta.token_expires_at
+                            ? ` em ${formatCredentialDatePt(
+                                credMeta.token_session_expires_at || credMeta.token_expires_at
+                              )}`
+                            : ''}{' '}
+                          ({credMeta.token_masked})
+                        </span>
+                      ) : (
+                        <span className="font-mono text-emerald-700 dark:text-emerald-300">
+                          Ativo ({credMeta.token_source === 'gestor' ? 'Gestor' : 'Servidor'} ·{' '}
+                          {credMeta.token_masked})
+                        </span>
+                      )
                     ) : (
                       <span className="text-ink-muted">Não configurado</span>
                     )}
@@ -1478,6 +1575,19 @@ export function TabBoxRelatorio({
                     </button>
                   </div>
                 </div>
+                {loginUrl.trim() && credMeta.login_url_has_path === false && (
+                  <p className="text-[11px] font-medium text-amber-700 dark:text-amber-300">
+                    A URL informada aponta apenas para a raiz do site (sem caminho de API de login). Além disso, o portal{' '}
+                    <code className="font-mono">login.microworkcloud.com.br</code> utiliza proteção Cloudflare contra login automático pelo servidor — para restaurar o BOX imediatamente, cole um novo{' '}
+                    <strong>Token Bearer / Token API</strong> acima.
+                  </p>
+                )}
+                {(!loginUrl.trim() || credMeta.login_url_has_path !== false) && (
+                  <p className="text-[11px] text-ink-muted">
+                    Observação: o login web do MicroWork (<code className="font-mono">login.microworkcloud.com.br</code>) utiliza verificação Cloudflare. Caso ocorra erro 409/401, gere um{' '}
+                    <strong>Token API / Token Bearer</strong> no MicroWork (sem manter a mesma sessão aberta no navegador) e cole no campo acima.
+                  </p>
+                )}
               </div>
             </div>
           </div>

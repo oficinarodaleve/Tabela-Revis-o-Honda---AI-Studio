@@ -149,7 +149,9 @@ export async function attemptMicroWorkAuthRecovery(ctx: {
       let targetLoginUrl = `${normalizeMicroWorkBaseUrl(ctx.baseUrl)}/api/autenticacao/login`;
       if (loginUrlRaw) {
         const parsed = new URL(loginUrlRaw);
+        const hasPath = parsed.pathname.replace(/\/+$/, '').length > 0;
         if (
+          hasPath &&
           (parsed.protocol === 'https:' || parsed.protocol === 'http:') &&
           !isBlockedMicroWorkHost(parsed.hostname)
         ) {
@@ -2378,12 +2380,16 @@ export async function fetchMicroWorkBoxOsGrid(params?: {
 
       if (!resp.ok) {
         const detail = extractErrorDetail(parsed, rawText);
+        const isUpstreamTokenLock =
+          resp.status === 409 && /token\s+locked\s+due\s+to\s+concurrent\s+access/i.test(detail || rawText);
         const authHint =
           resp.status === 401
             ? 'sessão/token do MicroWork expirado ou inválido'
             : resp.status === 403
               ? 'acesso restrito pelo MicroWork para este schema/empresa ou origem'
-              : '';
+              : isUpstreamTokenLock
+                ? 'token/sessão do MicroWork bloqueado por uso simultâneo ou sessão expirada — renove o Token Bearer no Gestor → BOX & Relatório'
+                : '';
         const statusLabel = `HTTP ${resp.status}${
           authHint ? ` (${authHint})` : resp.statusText ? ` (${resp.statusText})` : ''
         }`;

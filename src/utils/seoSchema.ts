@@ -207,6 +207,25 @@ export function extractSubdomainHostLabel(
   return parts.slice(0, parts.length - rootLabelCount).join('.');
 }
 
+export function composeSubdomainUrl(prefixInput: string, domainOrUrl: string): string {
+  const cleanPrefix = String(prefixInput || '')
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9-]/g, '');
+  const hostname = extractHostnameFromDomainInput(domainOrUrl);
+  if (!cleanPrefix || !hostname || !isValidPublicDomainHostname(hostname)) return '';
+
+  const parts = hostname.split('.');
+  const isTwoPartRegistry =
+    parts.length >= 3 &&
+    ((parts[parts.length - 1] === 'br' && BR_SECOND_LEVEL_TLDS.has(parts[parts.length - 2])) ||
+      (parts[parts.length - 1] === 'uk' &&
+        (parts[parts.length - 2] === 'co' || parts[parts.length - 2] === 'org')));
+  const rootLabelCount = isTwoPartRegistry ? 3 : 2;
+  const rootHost = parts.slice(-rootLabelCount).join('.');
+  return normalizeCustomDomainUrl(`${cleanPrefix}.${rootHost}`);
+}
+
 export function normalizeDomainConfig(raw?: Partial<DomainConfig> | null): DomainConfig {
   const customDomainRaw = typeof raw?.custom_domain === 'string' ? raw.custom_domain.trim() : '';
   const normalizedUrl = normalizeCustomDomainUrl(customDomainRaw);
